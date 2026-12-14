@@ -303,7 +303,15 @@ def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> Fre
     files = overrides.chain_files(project, res)
     rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
     if rules_text is not None:
-        writes[project.rules_file(name)] = rules_text
+        f = project.rules_file(name)
+        broken = overrides.analyze([(name, f)], project=project, texts={f: rules_text}).problems
+        if broken:
+            raise SnakemoltError(
+                f"Freezing {name} would leave {project.rel(f)} unusable:\n"
+                + "\n".join(f"  {x}" for x in broken)
+                + f"\nCheck how {project.rel(f)} is laid out (its '#: @module:' block, then the rules)."
+            )
+        writes[f] = rules_text
     event = dict(
         frozen_from=res.parent,
         keys=_leaf_pointers(own.data),

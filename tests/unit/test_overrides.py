@@ -120,3 +120,20 @@ def test_frozen_rules_text_nothing_to_copy(make_project):
 
     p = make_project()
     assert frozen_rules_text(p, "solo", [], None) is None
+
+
+def test_block_text_includes_multiline_strings_at_column_zero():
+    from snakemolt.overrides import block_text
+
+    text = ('rule a_k:\n    output: "x"\n    shell:\n        """\necho one > {output}\n"""\n\n'
+            'rule b_k:\n    shell: "true"\n')
+    block = block_text(text, 1)
+    assert "echo one" in block and "rule b_k" not in block
+
+
+def test_block_text_stops_before_the_next_rules_documentation():
+    from snakemolt.overrides import block_text
+
+    text = ('#: @summary: a\nrule a_k:\n    shell: "a"\n#: @summary: b\nrule b_k:\n    shell: "b"\n')
+    assert block_text(text, 2) == 'rule a_k:\n    shell: "a"\n'
+    assert block_text(text, 5) == 'rule b_k:\n    shell: "b"\n'

@@ -11,6 +11,9 @@ a rule is written in, never from parsing the name.
 from __future__ import annotations
 
 import hashlib
+import io
+import re
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +23,7 @@ from .resolve import Resolved
 from .scan import scan_file, scan_text
 
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
+_TAGGED = re.compile(r"^\s*#:\s*@[\w-]+\s*:")
 FROZEN_BLOCK_END = "# <<< snakemolt"
 
 
@@ -189,8 +193,9 @@ def _segments(text: str, origin: str) -> list[tuple[str, list[str]]]:
 def _split_header(text: str) -> tuple[str, str]:
     """The leading ``#: @module:`` comment block of a rule file, and the rest.
 
-    The block ends at the first blank line or the first line that is not a comment, as in
-    the docs generator: a rule may follow it directly.
+    The block ends at the first blank line or the first line that is not a comment: a rule
+    may follow it directly. Then the tagged ``#:`` lines after ``@module`` (``@summary``,
+    ``@supersedes``...) annotate that rule, and stay with it.
     """
     lines = text.splitlines(keepends=True)
     if not lines or not lines[0].startswith("#: @module"):
@@ -198,6 +203,11 @@ def _split_header(text: str) -> tuple[str, str]:
     n = 0
     while n < len(lines) and lines[n].strip() and lines[n].lstrip().startswith("#"):
         n += 1
+    if n < len(lines) and lines[n].strip():  # the comments run straight into a statement
+        m = 1
+        while m < n and not _TAGGED.match(lines[m]):
+            m += 1
+        n = m
     return "".join(lines[:n]), "".join(lines[n:])
 
 
@@ -229,18 +239,39 @@ def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Pa
     return text if text.endswith("\n") else text + "\n"
 
 
+def _statement_end(lines: list[str], line: int) -> int | None:
+    """Index of the first line after the statement at ``line`` (1-based), by Python's tokenizer.
+
+    A multi-line string or bracket may hold lines that start at column 0; only a token that
+    starts at column 0 outside them ends the statement. None if the text does not tokenize.
+    """
+    source = "".join(l + "\n" for l in lines[line - 1:])
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if (tok.start[0] > 1 and tok.start[1] == 0
+                    and tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT,
+                                         tokenize.DEDENT, tokenize.ENDMARKER)):
+                return line - 1 + tok.start[0] - 1
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    return len(lines)
+
+
 def block_text(text: str, line: int) -> str:
     """The ``use rule``/``rule`` statement starting at ``line`` (1-based), up to the next top-level one."""
     lines = text.splitlines()
+    end = _statement_end(lines, line)
     out = [lines[line - 1]]
-    for l in lines[line:]:
-        if l.strip() and not l[0].isspace() and not l.lstrip().startswith("#"):
+    for i, l in enumerate(lines[line:], start=line):
+        if end is not None and i >= end:
+            break
+        if end is None and l.strip() and not l[0].isspace() and not l.lstrip().startswith("#"):
             break
         if l.startswith(FROZEN_BLOCK_END):
             break
         out.append(l)
-    while out and not out[-1].strip():
-        out.pop()
+    while out and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
+        out.pop()  # trailing blank lines and the next statement's comments
     return "\n".join(out) + "\n"
 
 

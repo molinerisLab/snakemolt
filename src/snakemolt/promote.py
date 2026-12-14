@@ -290,6 +290,8 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     plan.parent_impact = _diff(parent, pres.config, after_p.config, pplan, after_pplan)
     landed = {v.name for vs in after_pplan.versions.values() for v in vs} | {r for r, _, _ in after_pplan.new_rules}
     lost = [f"{a} -> {b}" for a, b in plan.renames.items() if b not in landed]
+    plan.blocked += [f"{parent}'s rule file after promotion: {x}" for x in after_pplan.problems
+                     if x not in pplan.problems]
     if lost:
         plan.blocked.append(
             f"These rules would not reach {parent}'s rule file: {', '.join(lost)}. "

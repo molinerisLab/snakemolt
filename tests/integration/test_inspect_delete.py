@@ -196,7 +196,7 @@ def test_delete_refuses_an_ignored_file_git_never_saw(example):
     p.append(".git/info/exclude", "config/secret.yaml\n")
     p.append("config/secret.yaml", "stats: {top_n: 111}\n")
     r = p.sm("delete", "secret", check=False)
-    assert r.returncode == 2 and "config/secret.yaml" in r.stderr and "not committed" in r.stderr
+    assert r.returncode == 2 and "config/secret.yaml (ignored by Git, so in no commit)" in r.stderr
     assert (p.root / "config/secret.yaml").is_file()
 
 
@@ -233,3 +233,81 @@ def test_diff_sees_rules_each_analysis_adds(example):
     assert "  extra_kid: added | (none)" in out and "No differences" not in out
     out = p.sm("diff", "results/kid/results/extra.txt", "results/other/results/extra.txt").stdout
     assert "Producing rule (" in out and "extra_kid | extra_other" in out and "No differences" not in out
+
+
+def test_run_reading_an_ignored_file_is_recorded_as_dirty(example):
+    # A rule file Git ignores is in no commit: a clone of the recorded commit would run differently.
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    p.append(".git/info/exclude", "workflow/rules/base.smk\n")
+    p.write("workflow/rules/base.smk", "#: @module: b\n\n#: @summary: x\n"
+            "use rule stats_top_words as stats_top_words_base with:\n    params:\n        n=2\n")
+    r = p.snakemake("base")
+    assert "workflow/rules/base.smk is ignored by Git" in r.stderr
+    rec = p.records("base")[-1]
+    assert rec["git"]["dirty"] and rec["git"]["ignored_inputs"] == ["workflow/rules/base.smk"]
+    patch = p.read(f"results/base/.runs/{rec['git']['patch']}")
+    assert "stats_top_words_base" in patch
+    assert "+ uncommitted changes" in p.sm("trace", f"results/base/{TOP}").stdout
+    r = p.sm("derive", "base", "kid", check=False)
+    assert r.returncode == 2 and "workflow/rules/base.smk" in r.stderr
+
+
+def test_delete_refuses_changes_git_does_not_show(example):
+    p = example
+    p.sm("new", "a")
+    p.commit()
+    p.git("update-index", "--assume-unchanged", "config/a.yaml")
+    p.append("config/a.yaml", "stats: {top_n: 9}\n")
+    assert p.git("status", "--porcelain") == ""
+    r = p.sm("delete", "a", check=False)
+    assert r.returncode == 2 and "config/a.yaml" in r.stderr
+    assert (p.root / "config/a.yaml").is_file()
+
+
+def test_new_accepts_a_file_a_negated_pattern_unignores(example):
+    p = example
+    p.append(".gitignore", "config/*.yaml\n!config/kept.yaml\n")
+    p.commit()
+    p.sm("new", "kept")
+    assert (p.root / "config/kept.yaml").is_file()
+
+
+def test_older_record_without_added_rules_is_not_compared(example):
+    p = example
+    p.sm("new", "par")
+    p.write("workflow/rules/par.smk", '#: @module: par\n\n#: @summary: x\nrule extra_par:\n'
+            '    output: "results/extra.txt"\n    shell: "echo p > {output}"\n')
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.commit()
+    for a in ("par", "kid"):
+        p.snakemake(a, "results/extra.txt")
+    rec = sorted((p.root / "results/par/.runs").glob("*.yaml"))[-1]
+    data = yamlio.load(rec)
+    del data["added_rules"]  # as written before added-rule fingerprints
+    rec.write_text(yamlio.dumps(data))
+    out = p.sm("diff", "--recorded", "par", "kid").stdout
+    assert "Added rules" not in out and "predates added-rule fingerprints" in out
+
+
+def test_check_flags_analysis_files_git_ignores(example):
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    p.append(".git/info/exclude", "workflow/rules/base.smk\n")
+    p.write("workflow/rules/base.smk", "#: @module: b\n\n#: @summary: x\n"
+            "use rule stats_top_words as stats_top_words_base with:\n    params:\n        n=3\n")
+    r = p.sm("check", check=False)
+    assert r.returncode == 1 and "workflow/rules/base.smk: is ignored by Git" in r.stdout + r.stderr
+
+
+def test_delete_refuses_an_untracked_link_to_a_committed_file(example):
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    os.symlink("base.yaml", p.root / "config/alias.yaml")
+    r = p.sm("delete", "alias", check=False)
+    assert r.returncode == 2 and "config/alias.yaml" in r.stderr
+    assert (p.root / "config/alias.yaml").is_symlink()

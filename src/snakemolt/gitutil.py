@@ -30,6 +30,15 @@ def is_repo(root: Path) -> bool:
         return False
 
 
+def relpath(root: Path, path: Path) -> str:
+    """``path`` relative to ``root``, without following a link in its last component.
+
+    Resolving the whole path would check a link's committed target instead of the link.
+    """
+    p = Path(os.path.abspath(path))
+    return (p.parent.resolve().relative_to(Path(root).resolve()) / p.name).as_posix()
+
+
 def head(root: Path) -> str | None:
     out = git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).strip()
     return out or None
@@ -39,9 +48,11 @@ def dirty_paths(root: Path, paths: list[Path]) -> list[str]:
     """Paths among ``paths`` (files or directories) with uncommitted changes, including untracked."""
     if not paths or not is_repo(root):
         return []
-    rels = [str(Path(p).resolve().relative_to(Path(root).resolve())) for p in paths]
-    out = git(root, "status", "--porcelain", "--untracked-files=all", "--", *rels)
-    return [line[3:] for line in out.splitlines() if line.strip()]
+    rels = [relpath(root, p) for p in paths]
+    # --ignored: a file Git ignores is in no commit either
+    out = git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *rels)
+    return [line[3:] + (" (ignored by Git, so in no commit)" if line.startswith("!!") else "")
+            for line in out.splitlines() if line.strip()]
 
 
 def ignored(root: Path, paths: list[Path]) -> list[tuple[str, str]]:
@@ -52,13 +63,28 @@ def ignored(root: Path, paths: list[Path]) -> list[tuple[str, str]]:
     """
     if not paths or not is_repo(root):
         return []
-    rels = [str(Path(p).resolve().relative_to(Path(root).resolve())) for p in paths]
-    out = git(root, "check-ignore", "-v", "--", *rels, ok_codes=(0, 1))
+    rels = [relpath(root, p) for p in paths]
+    # Without -v Git lists only ignored paths; with -v it also lists those a '!' pattern keeps.
+    hidden = git(root, "check-ignore", "--", *rels, ok_codes=(0, 1)).splitlines()
+    if not hidden:
+        return []
     found = []
-    for line in out.splitlines():
+    for line in git(root, "check-ignore", "-v", "--", *hidden, ok_codes=(0, 1)).splitlines():
         source, _, path = line.partition("\t")
         found.append((path, source))
     return found
+
+
+def matches_head(root: Path, path: Path) -> bool:
+    """Whether ``path`` exists in HEAD with exactly this content (Git's own filters applied).
+
+    Stricter than ``git status``, which hides changes to files marked assume-unchanged or
+    skip-worktree, and never lists ignored files.
+    """
+    committed = blob_id(root, path)
+    if committed is None or Path(path).is_symlink():  # Git stores a link's target, not the file
+        return False
+    return git(root, "hash-object", "--", relpath(root, path), check=False).strip() == committed
 
 
 def is_dirty(root: Path) -> bool:
@@ -69,9 +95,9 @@ def is_dirty(root: Path) -> bool:
 
 def blob_id(root: Path, path: Path) -> str | None:
     """Git blob id of a file's committed content, or None if it is not committed."""
-    rel = Path(path).resolve().relative_to(Path(root).resolve())
+    rel = relpath(root, path)
     # "./": relative to root, which may be a subdirectory of the repository
-    out = git(root, "rev-parse", "--verify", "-q", f"HEAD:./{rel.as_posix()}", check=False).strip()
+    out = git(root, "rev-parse", "--verify", "-q", f"HEAD:./{rel}", check=False).strip()
     return out or None
 
 
@@ -83,9 +109,12 @@ def untracked(root: Path) -> list[str]:
     return [x for x in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if x]
 
 
-def patch(root: Path, cap: int = PATCH_CAP_BYTES) -> dict | None:
-    """Uncommitted changes, untracked files included; None when the tree is clean."""
-    if not is_repo(root) or not is_dirty(root):
+def patch(root: Path, cap: int = PATCH_CAP_BYTES, extra: list[str] = ()) -> dict | None:
+    """Uncommitted changes, untracked files included; None when the tree is clean.
+
+    ``extra``: more files to add as untracked, such as ignored files a run read.
+    """
+    if not is_repo(root) or not (is_dirty(root) or extra):
         return None
     # Keep raw diff bytes (including CRLF, non-UTF8 and Git binary patches).
     # Submodule worktrees are captured separately, not as "-dirty" gitlinks.
@@ -103,7 +132,8 @@ def patch(root: Path, cap: int = PATCH_CAP_BYTES) -> dict | None:
             append_diff("--cached")
             append_diff()
         over = False
-        for rel in untracked(root):
+        listed = untracked(root)
+        for rel in listed + [e for e in extra if e not in listed]:
             p = Path(root) / rel
             if p.is_symlink():
                 data = os.fsencode(os.readlink(p))

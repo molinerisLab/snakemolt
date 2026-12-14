@@ -141,14 +141,14 @@ class Transaction:
             )
 
     def require_committed(self, paths, why: str) -> None:
-        """Every path is in the last commit (with ``require_clean``: and unchanged since)."""
+        """Every path is in the last commit with exactly its current content."""
         self.require_repo()
-        missing = [self.project.rel(p) for p in paths if gitutil.blob_id(self.project.root, p) is None]
+        missing = [self.project.rel(p) for p in paths if not gitutil.matches_head(self.project.root, p)]
         if missing:
             listing = "\n".join(f"  {m}" for m in missing)
             raise SnakemoltError(
-                f"'{self.operation}' needs files that are not committed (Git does not track them, "
-                f"maybe because it ignores them):\n{listing}\nCommit them first ({why})."
+                f"'{self.operation}' needs files whose current content is not committed (Git may "
+                f"ignore them, or be told to overlook their changes):\n{listing}\nCommit them first ({why})."
             )
 
     def require_not_running(self, names) -> None:

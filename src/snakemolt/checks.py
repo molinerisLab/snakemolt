@@ -182,6 +182,22 @@ def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]
     ]
 
 
+def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
+    """Analysis files that Git ignores: no commit has them, so a clone runs differently."""
+    from . import gitutil
+
+    files = [project.settings_file, project.defaults_file]
+    for name in analyses:
+        files += [project.analysis_file(name), project.rules_file(name), project.lineage_file(name)]
+    try:
+        hidden = gitutil.ignored(project.root, [f for f in files if f.exists() or f.is_symlink()])
+    except SnakemoltError as e:
+        return [Problem("git", f"could not ask Git which files it ignores: {e}", "warning")]
+    return [Problem(path, f"is ignored by Git ({rule}), so no commit contains it: a clone of the "
+                    "project runs differently. Change the ignore rule and commit the file.")
+            for path, rule in hidden]
+
+
 def check(project: Project) -> list[Problem]:
     out = check_settings(project)
     composed = None
@@ -200,6 +216,7 @@ def check(project: Project) -> list[Problem]:
         out += check_analysis(project, name, composed, defaults)
     out += check_orphan_lineage(project, analyses)
     out += check_workdirs(project, analyses)
+    out += check_ignored(project, analyses)
     return out
 
 

@@ -364,6 +364,7 @@ class RunRecorder:
         root = ctx.project.root
         repo = gitutil.is_repo(root)
         modules = gitutil.submodules(root) if repo else []
+        ignored = self._ignored_inputs() if repo else []
         r = ctx.resolved
         self.record = {
             "schema_version": 1,
@@ -403,8 +404,10 @@ class RunRecorder:
             "added_rules": {name: fingerprint(text) for name, text in added_blocks(ctx.override_plan).items()},
             "git": {
                 "commit": gitutil.head(root) if repo else None,
-                "dirty": gitutil.is_dirty(root) if repo else None,
+                "dirty": (gitutil.is_dirty(root) or bool(ignored)) if repo else None,
                 "modules": modules,
+                # analysis files Git ignores: no commit has them, so the patch carries them
+                "ignored_inputs": [path for path, _rule in ignored],
             },
             "software": self._software(),
             "input_manifest": _jsonable(ctx.input_manifest(ctx.config)) if ctx.input_manifest else None,
@@ -414,20 +417,36 @@ class RunRecorder:
         self._planned_start = self._planned_outputs()
         if self._planned_start is not None:  # removed when the run ends: used to close a killed run
             self.record["planned_outputs"] = sorted(self._planned_start)
-        self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"))
+        for path, rule in ignored:
+            print(f"Snakemolt: {path} is ignored by Git ({rule}), so no commit contains it; "
+                  "the run's patch keeps its content.", file=sys.stderr)
+        self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"),
+                         extra=self.record["git"]["ignored_inputs"])
         for i, module in enumerate(modules):
             if module["dirty"]:
                 self._save_patch(root / module["path"], module, self.path.with_suffix(f".module-{i}.patch"))
         _write(self.path, self.record)
         self.close_interrupted()
 
+    def _ignored_inputs(self) -> list[tuple[str, str]]:
+        """(path, ignore rule) for the analysis files this run reads that Git ignores."""
+        ctx = self.ctx
+        project, r = ctx.project, ctx.resolved
+        files = [project.analysis_file(n) for n in r.chain] + [f for _, f in ctx.override_plan.files]
+        files += [project.defaults_file, project.settings_file]
+        try:
+            return gitutil.ignored(project.root, [f for f in files if f.exists()])
+        except SnakemoltError as e:
+            print(f"Snakemolt: could not ask Git which files it ignores: {e}", file=sys.stderr)
+            return []
+
     @staticmethod
-    def _save_patch(root: Path, info: dict, destination: Path) -> None:
+    def _save_patch(root: Path, info: dict, destination: Path, extra: list[str] = ()) -> None:
         info.update(patch=None, patch_truncated=False, untracked=[])
         if not info.get("dirty"):
             return
         try:
-            patch = gitutil.patch(root)
+            patch = gitutil.patch(root, extra=list(extra))
             if patch:
                 info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
                 for u in patch["untracked"]:

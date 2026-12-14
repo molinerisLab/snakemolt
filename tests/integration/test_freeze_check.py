@@ -301,3 +301,71 @@ def test_uncommitted_deletion_of_a_rule_file_is_refused(example, command):
     (p.root / "workflow/rules/k.smk").unlink()
     r = p.sm(*command, check=False)
     assert r.returncode == 2 and "workflow/rules/k.smk" in r.stderr
+
+
+def supersedes_family(p):
+    """kid replaces gp's version of stats_top_words, with @supersedes right below @module."""
+    p.sm("new", "gp")
+    p.commit()
+    p.sm("override", "gp", "stats_top_words")
+    p.append("workflow/rules/gp.smk", "    params:\n        n=3\n")
+    p.commit()
+    p.sm("derive", "gp", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.write("workflow/rules/kid.smk", "#: @module: kid\n#: @supersedes: stats_top_words_gp\n"
+            "use rule stats_top_words as stats_top_words_kid with:\n    params:\n        n=1\n")
+    p.commit()
+    p.snakemake("kid", "-n")
+
+
+def test_freeze_keeps_supersedes_right_below_the_module_comment(example):
+    p = example
+    supersedes_family(p)
+    p.sm("freeze", "kid")
+    p.commit()
+    p.sm("check")
+    p.snakemake("kid")
+    assert len(p.read("results/kid/results/stats/top_words.tsv").splitlines()) == 2
+
+
+def test_promote_keeps_supersedes_right_below_the_module_comment(example):
+    p = example
+    supersedes_family(p)
+    p.sm("promote", "kid")
+    assert "#: @supersedes: stats_top_words_gp\nuse rule stats_top_words as stats_top_words_par" in p.read(
+        "workflow/rules/par.smk")
+    p.commit()
+    p.sm("check")
+
+
+def old_split(text):
+    """The split of 8cae2ec: every comment line above the first statement went to the header."""
+    head, _, rest = text.partition("use rule")
+    return head, "use rule" + rest
+
+
+def test_freeze_refuses_to_write_a_rule_file_it_breaks(example, monkeypatch):
+    from snakemolt import lifecycle, overrides
+    from snakemolt.errors import SnakemoltError
+    from snakemolt.project import Project
+
+    p = example
+    supersedes_family(p)
+    before = p.read("workflow/rules/kid.smk")
+    monkeypatch.setattr(overrides, "_split_header", old_split)
+    with pytest.raises(SnakemoltError, match="would leave workflow/rules/kid.smk unusable"):
+        lifecycle.freeze(Project(p.root), "kid")
+    assert p.read("workflow/rules/kid.smk") == before
+
+
+def test_promote_blocks_a_parent_rule_file_it_breaks(example, monkeypatch):
+    from snakemolt import overrides, promote
+    from snakemolt.project import Project
+
+    p = example
+    supersedes_family(p)
+    monkeypatch.setattr(overrides, "_split_header", old_split)
+    monkeypatch.setattr(promote, "freeze_changes", lambda *a: type("F", (), {"writes": {}, "event": {}})())
+    plan = promote.make_plan(Project(p.root), "kid")
+    assert any(b.startswith("par's rule file after promotion: Competing overrides") for b in plan.blocked)

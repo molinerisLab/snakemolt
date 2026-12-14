@@ -61,8 +61,12 @@ def rules_diff(a: dict, b: dict) -> list[tuple[str, str, str]]:
 
 
 def added_diff(a: dict | None, b: dict | None) -> list[tuple[str, str, str]]:
-    """(rule, A, B) for rules that only one side adds, or that both add with different text."""
-    a, b = a or {}, b or {}
+    """(rule, A, B) for rules that only one side adds, or that both add with different text.
+
+    None stands for a run record older than added-rule fingerprints: nothing is compared.
+    """
+    if a is None or b is None:
+        return []
     out = []
     for name in sorted(set(a) | set(b)):
         if name not in b:
