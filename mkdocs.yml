@@ -11,18 +11,33 @@ exclude_docs: |
 
 theme:
   name: material
+  custom_dir: overrides
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
   features:
     - navigation.sections
     - navigation.footer
     - navigation.indexes
     - content.code.copy
   palette:
+    # Colours are set in stylesheets/extra.css.
     - media: "(prefers-color-scheme: light)"
       scheme: default
+      primary: custom
+      accent: custom
       toggle: {icon: material/brightness-4, name: Dark mode}
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+      primary: custom
+      accent: custom
       toggle: {icon: material/brightness-7, name: Light mode}
+
+# Reads the version and counts the chapters for overrides/main.html.
+hooks:
+  - overrides/hooks.py
 
 extra_css:
   - stylesheets/extra.css
@@ -30,9 +45,15 @@ extra_css:
 markdown_extensions:
   - admonition
   - attr_list
+  - md_in_html
   - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
       pygments_lang_class: true
+      # One span per line, so that stylesheets/extra.css can draw a "$" prompt before each command.
+      line_spans: __span
       # ```output blocks show what a command prints (tests/tutorial/mdrun.py checks them):
       # plain text, styled and labelled in stylesheets/extra.css.
       extend_pygments_lang:

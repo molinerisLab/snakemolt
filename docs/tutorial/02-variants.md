@@ -1,3 +1,7 @@
+---
+chapter: 2
+---
+
 # 2. Variants that follow their parent
 
 Say you want the same analysis, counting only words of four letters or more. Instead of copying `base`, *derive* a child from it.

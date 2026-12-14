@@ -1,3 +1,7 @@
+---
+chapter: 3
+---
+
 # 3. Changing a rule for one analysis
 
 Some variants need more than a different setting: a rule that reads another input, or an extra step. An analysis can override a shared rule in its own rule file. The shared workflow and the other analyses don't change.

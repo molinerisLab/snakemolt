@@ -1,3 +1,7 @@
+---
+chapter: 4
+---
+
 # 4. Freezing and checking
 
 ## Freeze an analysis

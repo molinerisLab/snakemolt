@@ -1,0 +1,129 @@
+<p align="center"><img src="docs/assets/logo.svg" width="72" alt=""></p>
+
+<h1 align="center">Snakemolt</h1>
+
+<p align="center"><b>One Snakemake workflow, many related analyses side by side.</b></p>
+
+<p align="center">
+  <a href="https://warrok97ao.github.io/snakemolt/"><b>Tutorial</b></a> ·
+  version 0.1, in early development: commands may still change
+</p>
+
+Try a stricter threshold, another aligner or a subset of the samples without copying the project. Snakemolt keeps every variant in one Git repository:
+
+- **One shared workflow.** Every analysis runs the same rules, so a fix reaches all of them.
+- **One small config file per analysis**, holding only what differs from its parent. `snakemolt show-config` prints the full configuration and where each value comes from.
+- **Analyses form a tree.** A child follows its parent's settings until you change them, and can override a shared rule without touching the other analyses.
+- **Freeze** an analysis when its results go into a figure: it keeps its full configuration and stops following its parent.
+- **Every run leaves a record**: the configuration it used, the Git commit, the software versions, and which rule wrote each output.
+- **Plain Snakemake underneath.** Each analysis has its own working directory under `results/`, where `snakemake` works as usual.
+
+## A quick look
+
+<!-- Every command and output below comes from the tutorial; tests/tutorial/test_examples.py checks it. -->
+
+Create a project with the example workflow and a first analysis, and run it:
+
+```bash
+snakemolt init demo --example
+cd demo
+git add -A
+git commit -qm "Snakemolt project skeleton"
+snakemolt new base
+git add config/base.yaml
+git commit -qm "New analysis base"
+snakemolt run base -c1
+```
+
+Derive a variant of `base`:
+
+```bash
+snakemolt derive base long_words
+```
+
+Its config file holds only what differs from `base`. Edit `config/long_words.yaml` so that it reads:
+
+```yaml
+parent: base
+# Settings of long_words that differ from base:
+count:
+  min_length: 4
+```
+
+Commit it, then look at the configuration a run of `long_words` will see:
+
+```bash
+git add config
+git commit -qm "Derive long_words from base"
+```
+
+```bash
+snakemolt show-config long_words
+```
+
+```output
+# long_words: live, parent base; chain: base > long_words
+data_dir: ../../data  # defaults
+samples: [s1, s2, s3]  # defaults
+count:
+  min_length: 4  # this analysis
+stats:
+  top_n: 5  # defaults
+```
+
+```bash
+snakemolt tree
+```
+
+```output
+base  [last run succeeded]
+└── long_words  [never run]
+```
+
+The [tutorial](https://warrok97ao.github.io/snakemolt/) goes on from here: overriding a rule for one analysis, freezing, checking the whole project, and run records.
+
+## Install
+
+Snakemolt needs macOS or Linux (on Windows, WSL), Git, Python 3.11 or newer and Snakemake 9.27. A separate conda environment keeps its Snakemake version apart from any other you have:
+
+<!-- tutorial: skip -->
+```bash
+mamba create -n snakemolt -c conda-forge -c bioconda python=3.12 git snakemake-minimal=9.27.2
+```
+
+<!-- tutorial: skip -->
+```bash
+mamba activate snakemolt
+```
+
+<!-- tutorial: skip -->
+```bash
+pip install "git+https://github.com/warrok97ao/snakemolt"
+```
+
+Snakemolt is not on PyPI or Bioconda yet.
+
+## Development
+
+```text
+src/snakemolt/   the package and the `snakemolt` command
+tests/           unit, integration and filesystem tests; tests/tutorial runs the tutorial
+docs/            the tutorial site (MkDocs); docs/design/ holds design notes and is not published
+```
+
+<!-- tutorial: skip -->
+```bash
+micromamba create -n snakemolt-dev -f environment-dev.yaml
+```
+
+<!-- tutorial: skip -->
+```bash
+pip install -e . --no-deps
+```
+
+<!-- tutorial: skip -->
+```bash
+pytest
+```
+
+Every push runs the tests, and runs every command of the tutorial on Linux and macOS. The site is published from `main` only when the tutorial passes on both.

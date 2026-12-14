@@ -1,23 +1,220 @@
-/* ```output blocks: what the command above prints. Labelled, dimmer, and without a copy
-   button, so that copying only ever picks up commands. */
-.language-output pre {
-  margin-top: -0.4em;
+/* Snakemolt's site. mkdocs.yml sets primary and accent to "custom"; the colours are here. */
+
+:root {
+  --sm-green: #1d6b4f;
+  --sm-green-light: #2f8a68;
+  --sm-green-dark: #134a37;
+  --sm-amber: #c7871f;
+  --sm-term-bg: #10201a;
+  --sm-term-out-bg: #0c1914;
+  --sm-term-fg: #e2ece7;
+  --sm-term-dim: #a3b8ae;
+  --sm-term-prompt: #f3c04f;
 }
-.language-output pre > code {
-  border-left: 0.2rem solid var(--md-default-fg-color--lighter);
-  color: var(--md-default-fg-color--light);
+
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: var(--sm-green);
+  --md-primary-fg-color--light: var(--sm-green-light);
+  --md-primary-fg-color--dark: var(--sm-green-dark);
+  --md-primary-bg-color: #fff;
+  --md-primary-bg-color--light: #ffffffb3;
 }
-.language-output pre > code::before {
-  content: "Output";
-  display: block;
-  margin-bottom: 0.6em;
-  font-size: 0.6rem;
+
+[data-md-color-accent="custom"] {
+  --md-accent-fg-color: var(--sm-amber);
+  --md-accent-fg-color--transparent: #c7871f1a;
+  --md-accent-bg-color: #fff;
+  --md-accent-bg-color--light: #ffffffb3;
+}
+
+[data-md-color-scheme="default"] {
+  --md-typeset-a-color: var(--sm-green);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-hue: 155;
+  --md-typeset-a-color: #62c79f;
+}
+
+.md-typeset h1 {
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--md-default-fg-color);
+}
+.md-typeset h2 {
+  font-weight: 600;
+}
+
+/* In the dark scheme the green of an outlined button is too dark to read. */
+[data-md-color-scheme="slate"] .md-typeset .md-button:not(.md-button--primary) {
+  color: var(--md-typeset-a-color);
+}
+
+.md-header__button.md-logo img {
+  border-radius: 0.3rem;
+  box-shadow: 0 0 0 1px #ffffff40;
+}
+
+/* Announcement bar (overrides/main.html): version and status. */
+.md-banner {
+  background-color: var(--sm-green-dark);
+  color: #fff;
+  font-size: 0.7rem;
+  text-align: center;
+}
+
+/* "Chapter N of M" above a tutorial chapter (overrides/main.html). */
+.md-typeset .sm-chapter {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  margin-bottom: 0.5rem;
+  font-size: 0.65rem;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--md-default-fg-color--lighter);
+  color: var(--md-default-fg-color--light);
 }
-.language-output .md-code__nav,
-.language-output .md-clipboard {
+.md-typeset .sm-chapter__bar {
+  position: relative;
+  flex: 0 0 7rem;
+  height: 0.25rem;
+  overflow: hidden;
+  border-radius: 0.25rem;
+  background: var(--md-default-fg-color--lightest);
+}
+.md-typeset .sm-chapter__bar::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--sm-progress);
+  background: var(--md-typeset-a-color);
+}
+
+/* Terminal cards. A ```bash block is a dark card with a "$" before each command (drawn here,
+   so the copy button copies the command only). The ```output block right after it joins the
+   same card: dimmer and without a copy button. tests/tutorial/mdrun.py checks that output. */
+.md-typeset .language-bash.highlight,
+.md-typeset .language-output.highlight {
+  --md-code-bg-color: var(--sm-term-bg);
+  --md-code-fg-color: var(--sm-term-fg);
+  --md-code-hl-color: #ffffff14;
+  --md-code-hl-number-color: #f2a37c;
+  --md-code-hl-special-color: #ff9ac1;
+  --md-code-hl-function-color: #e8c47c;
+  --md-code-hl-constant-color: #c7a6ff;
+  --md-code-hl-keyword-color: #84bdff;
+  --md-code-hl-string-color: #9ad9ae;
+  --md-code-hl-name-color: var(--sm-term-fg);
+  --md-code-hl-operator-color: #b9c9c1;
+  --md-code-hl-punctuation-color: #b9c9c1;
+  --md-code-hl-comment-color: #7f978c;
+  --md-code-hl-generic-color: #b9c9c1;
+  --md-code-hl-variable-color: #e8c47c;
+}
+.md-typeset .language-bash.highlight pre > code {
+  position: relative;
+  padding-top: 2.2em;
+  border-radius: 0.4rem;
+}
+.md-typeset .language-bash.highlight pre > code::before {
+  /* Three dots: the card's title bar. */
+  content: "";
+  position: absolute;
+  top: 0.9em;
+  left: 1.2em;
+  width: 0.55em;
+  height: 0.55em;
+  border-radius: 50%;
+  background: #e2675d;
+  box-shadow: 0.9em 0 #e3b34f, 1.8em 0 #5fb57b;
+  opacity: 0.8;
+}
+.md-typeset .language-bash.highlight .md-code__nav {
+  background-color: transparent;
+}
+.md-typeset .language-bash.highlight .md-code__button {
+  color: var(--sm-term-dim);
+}
+.md-typeset .language-bash.highlight .md-code__button:hover {
+  color: var(--sm-term-prompt);
+}
+.md-typeset .language-bash.highlight code > span[id^="__span"]::before {
+  content: "$ ";
+  color: var(--sm-term-prompt);
+  user-select: none;
+}
+
+.md-typeset .language-output.highlight {
+  --md-code-bg-color: var(--sm-term-out-bg);
+}
+.md-typeset .language-output.highlight pre > code {
+  border-radius: 0.4rem;
+  color: var(--sm-term-dim);
+}
+.md-typeset .language-output .md-code__nav,
+.md-typeset .language-output .md-clipboard {
   display: none;
+}
+
+/* On the dark page, an outline keeps the card's edge visible. */
+[data-md-color-scheme="slate"] .md-typeset .language-bash.highlight pre > code,
+[data-md-color-scheme="slate"] .md-typeset .language-output.highlight pre > code {
+  box-shadow: inset 0 0 0 1px #ffffff12;
+}
+
+/* Joined: no gap and no inner corners between a command and its output. */
+.md-typeset .language-bash.highlight:has(+ .language-output) pre {
+  margin-bottom: 0;
+}
+.md-typeset .language-bash.highlight:has(+ .language-output) pre > code {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.md-typeset .language-bash.highlight + .language-output.highlight pre {
+  margin-top: 0;
+}
+.md-typeset .language-bash.highlight + .language-output.highlight pre > code {
+  border-top: 1px solid #ffffff12;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* Landing page (docs/index.md). */
+.md-typeset .sm-hero {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 2.4rem;
+  align-items: center;
+  margin: 1.2rem 0 2.8rem;
+}
+.md-typeset .sm-hero > * {
+  min-width: 0; /* let the terminal card scroll instead of widening the column */
+}
+@media screen and (max-width: 60em) {
+  .md-typeset .sm-hero {
+    grid-template-columns: 1fr;
+    gap: 0.8rem;
+  }
+  .md-typeset .sm-hero h1 {
+    font-size: 1.6rem;
+  }
+}
+.md-typeset .sm-hero h1 {
+  margin: 0 0 0.8rem;
+  font-size: 2.1rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  color: var(--md-default-fg-color);
+}
+.md-typeset .sm-hero__text > p:first-of-type {
+  font-size: 0.95rem;
+  color: var(--md-default-fg-color--light);
+}
+.md-typeset .sm-hero .md-button {
+  margin: 0.3rem 0.4rem 0.3rem 0;
+}
+.md-typeset .sm-features .lg {
+  color: var(--md-typeset-a-color);
 }

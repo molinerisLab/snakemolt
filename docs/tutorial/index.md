@@ -55,6 +55,7 @@ snakemolt ...
 
 ## How to read the pages
 
-- Each box with a copy button in its corner holds a command. Copy it, paste it into your terminal and press Enter.
-- The **Output** box below a command shows what you should see. A `...` stands for lines that vary, such as timestamps and paths, or that don't matter here.
+- Each dark box is a terminal. The lines after `$` are commands: the copy button in the corner copies them, without the `$`. Paste them into your terminal and press Enter.
+- The lower, dimmer part of a box shows what you should see. A `...` stands for lines that vary, such as timestamps and paths, or that don't matter here.
+- A light box with a file name on top shows a file's whole content: make the file read exactly that.
 - Run everything in the same terminal, starting from an empty directory **outside** any Git repository. The pages build on each other.

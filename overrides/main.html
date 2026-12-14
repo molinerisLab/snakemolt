@@ -1,0 +1,17 @@
+{#- Theme overrides for Snakemolt's site. Values come from overrides/hooks.py. -#}
+{% extends "base.html" %}
+
+{% block announce %}
+  Snakemolt {{ config.extra.version }} is in early development: commands may still change.
+{% endblock %}
+
+{% block content %}
+  {% if page.meta and page.meta.chapter %}
+    {% set total = config.extra.chapters %}
+    <div class="sm-chapter" style="--sm-progress: {{ (100 * page.meta.chapter / total) | round }}%">
+      <span>Chapter {{ page.meta.chapter }} of {{ total }}</span>
+      <span class="sm-chapter__bar" aria-hidden="true"></span>
+    </div>
+  {% endif %}
+  {{ super() }}
+{% endblock %}

@@ -1,3 +1,7 @@
+---
+chapter: 1
+---
+
 # 1. A project and its first analysis
 
 ## Create the project
