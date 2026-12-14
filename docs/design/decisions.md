@@ -11,6 +11,7 @@
 > - `promote` refuses when there is nothing to move and points to `freeze`. The child's rule file moves to the end of the parent's, with the child's rule names renamed to the parent's suffix.
 > - Docs: rules listed under `[docs] no_summary` in `snakemolt.toml` (default `["all"]`) need no `@summary`; overrides without a summary, or still with the stub's TODO, only warn. Config lookups and input functions are shown as unresolved without a warning; positional, multi-line, `expand()` and `unpack()` entries warn, as the design says.
 > - `init` builds `docs/reference/`, so a new project passes `docs check`; lifecycle commands that change a rule file print a note when the reference becomes stale (they don't rebuild it).
+> - Run records: a run's start is measured on the filesystem's clock (the mtime of a probe file in `.snakemake/`), because Snakemake's `starttime` is a marker file's mtime. Writers are the jobs whose marker is at or after that time, with no tolerance; a 2 s tolerance had attributed the parent's copied results, or the previous run's last jobs, to the next run (found by CI on Linux).
 
 # Snakemolt template v1: review decisions and build plan
 

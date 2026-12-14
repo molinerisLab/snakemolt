@@ -18,6 +18,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,11 +27,28 @@ from .overrides import version_blocks
 
 RUNS_DIR = ".runs"
 INHERITED_DIR = "inherited"
-SLACK_S = 2.0  # tolerance between Snakemake's timestamps and ours
+SLACK_S = 2.0  # tolerance when comparing a recorded starttime (whole seconds) with Snakemake's metadata
 
 
 def _now() -> float:
     return time.time()
+
+
+def fs_now(workdir: Path) -> float:
+    """The filesystem's clock now, as seen in ``workdir/.snakemake``.
+
+    Snakemake's ``starttime`` is the mtime of the job's marker in ``.snakemake/incomplete``,
+    so a run's start must be measured on the same clock: file times can differ from
+    ``time.time()`` (coarse kernel clocks, a network filesystem's server clock).
+    """
+    d = Path(workdir) / ".snakemake"
+    d.mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".snakemolt-clock-", dir=d)
+    try:
+        os.close(fd)
+        return os.stat(name).st_mtime
+    finally:
+        os.unlink(name)
 
 
 def _iso(t: float | None) -> str | None:
@@ -53,7 +71,7 @@ def metadata_records(workdir: Path, since: float | None = None):
     for dirpath, _dirs, files in os.walk(root):
         for f in files:
             full = Path(dirpath) / f
-            if since is not None and full.stat().st_mtime < since - SLACK_S:
+            if since is not None and full.stat().st_mtime < since:
                 continue
             parts = list(full.relative_to(root).parts)
             try:
@@ -81,7 +99,7 @@ def writers_since(workdir: Path, start: float, end: float | None = None, touch: 
     out = []
     for path, rec in metadata_records(workdir, since=start):
         st = rec.get("starttime") or rec.get("endtime")
-        if st is None or st < start - SLACK_S or (end is not None and st > end + SLACK_S):
+        if st is None or st < start or (end is not None and st > end):
             continue
         if touch:
             state = "unknown"
@@ -186,9 +204,9 @@ class RunRecorder:
                 continue
             if rec.get("outcome") != "running":
                 continue
-            start = rec.get("start_epoch")
+            start = rec.get("start_fs", rec.get("start_epoch"))
             if start is not None:
-                rec["writers"] = writers_since(self._workdir(), start, end=self._start, touch=rec.get("mode") == "touch")
+                rec["writers"] = writers_since(self._workdir(), start, end=self._start_fs, touch=rec.get("mode") == "touch")
             rec["outcome"] = "interrupted"
             rec["closed_by"] = self.record.get("id") if self.record else None
             rec["end"] = None
@@ -205,6 +223,7 @@ class RunRecorder:
         ctx, wf = self.ctx, self.workflow
         self._start = _now()
         wd = self._workdir()
+        self._start_fs = fs_now(wd)  # writers are jobs whose marker is newer than this (see fs_now)
         runs_dir(wd).mkdir(exist_ok=True)
         stamp = dt.datetime.fromtimestamp(self._start, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         rid = f"{stamp}_{secrets.token_hex(3)}"
@@ -221,6 +240,7 @@ class RunRecorder:
             "outcome": "running",
             "start": _iso(self._start),
             "start_epoch": self._start,
+            "start_fs": self._start_fs,
             "end": None,
             "mode": "touch" if getattr(wf, "touch", False) else "normal",
             "nolock": not getattr(es, "lock", True),
@@ -273,7 +293,7 @@ class RunRecorder:
         self.record["outcome"] = outcome
         self.record["end"] = _iso(end)
         self.record["writers"] = writers_since(
-            self._workdir(), self.record["start_epoch"], end=end, touch=self.record["mode"] == "touch"
+            self._workdir(), self.record["start_fs"], end=fs_now(self._workdir()), touch=self.record["mode"] == "touch"
         )
         _write(self.path, self.record)
 
