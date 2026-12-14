@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from . import __version__, gitutil, yamlio
+from .overrides import version_blocks
 
 RUNS_DIR = ".runs"
 INHERITED_DIR = "inherited"
@@ -241,6 +242,10 @@ class RunRecorder:
             "divergent": r.divergent,
             "config": _jsonable(self.ctx.config),
             "overrides": [ctx.project.rel(f) for _, f in ctx.override_plan.files],
+            "rule_versions": {
+                root: [[name, hashlib.sha256(text.encode()).hexdigest()[:12]] for name, text in vs]
+                for root, vs in version_blocks(ctx.override_plan).items()
+            },
             "git": {
                 "commit": gitutil.head(root) if repo else None,
                 "dirty": bool(patch) if repo else None,

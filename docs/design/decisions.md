@@ -3,6 +3,14 @@
 > - Item 2 decided by Phase 0: **entry point (b)**, a `workflow -> ../../workflow` link in each working directory. See `phase0.md`.
 > - Snakemake pinned to **9.27.2** (has `--conda-prefix`; the `--software-deployment-prefix` rename is only on Snakemake's main branch).
 > - Shared env prefix: `../../.snakemolt/envs` in the workflow profile (Phase 0: relative prefixes resolve against the working directory).
+>
+> **Implementation choices (2026-12-14)**
+> - Override versions resolve relative paths (`script:`, `conda:`, `notebook:`) like the rule they extend, so overriding a module rule keeps the module's files; own files use `SM.path(...)`.
+> - `promote` compares per key, three ways, against the derivation baseline: parent unchanged → the child's value moves; child's value equals the baseline → nothing moves (the parent's later change stays); both changed differently → conflict.
+> - `promote --accept-conflicts` covers both kinds of conflict: it takes the child's value for conflicting keys, and goes ahead although other live analyses will stop on competing overrides (they are listed).
+> - `promote` refuses when there is nothing to move and points to `freeze`. The child's rule file moves to the end of the parent's, with the child's rule names renamed to the parent's suffix.
+> - Docs: rules listed under `[docs] no_summary` in `snakemolt.toml` (default `["all"]`) need no `@summary`; overrides without a summary, or still with the stub's TODO, only warn. Config lookups and input functions are shown as unresolved without a warning; positional, multi-line, `expand()` and `unpack()` entries warn, as the design says.
+> - `init` builds `docs/reference/`, so a new project passes `docs check`; lifecycle commands that change a rule file print a note when the reference becomes stale (they don't rebuild it).
 
 # Snakemolt template v1: review decisions and build plan
 
@@ -227,7 +235,7 @@ docs/design/     # design.md (merged plan), phase0.md (results), paper-deltas.md
 9. `promote`, with the full preview (item 8).
 10. `delete`, `diff`, `trace`.
 11. Docs generator and `docs build` / `docs check` with CI. This is independent of steps 3–10, so it can be pulled earlier.
-12. Port the RNA-seq application layer: input manifest, preflight, interface files, SnakeReferences.
+12. Port the RNA-seq application layer: input manifest, preflight, interface files, SnakeReferences. **Deferred (2026-12-14):** left out for now; the core keeps the `input_manifest` and `preflight` hooks it needs.
 13. *(Then)* Generate the tutorial from the fixture and the template.
 
 ---
@@ -246,3 +254,4 @@ docs/design/     # design.md (merged plan), phase0.md (results), paper-deltas.md
 
 ## 8. Still open (doesn't block anything)
 - The lab server's filesystem (decides whether reuse works there or needs `--copy`).
+- When to port the RNA-seq application layer from `snake-rna-seq` (step 12, deferred).

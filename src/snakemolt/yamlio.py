@@ -70,6 +70,10 @@ def render_preserving(old_text: str, new_data: dict) -> str:
         rt.preserve_quotes = True
         rt.width = 4096
         node = rt.load(old_text) if old_text.strip() else None
+        if node is None and old_text.strip() and all(
+            not l.strip() or l.lstrip().startswith("#") for l in old_text.splitlines()
+        ):  # comments only: keep them above the data
+            return old_text.rstrip("\n") + "\n" + (dumps(new_data) if new_data else "")
         if node is None or not hasattr(node, "items"):
             return dumps(new_data)
         node = _sync(node, new_data)

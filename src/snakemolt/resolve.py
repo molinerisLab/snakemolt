@@ -71,12 +71,14 @@ def read_analysis(project: Project, name: str) -> AnalysisFile:
     return parse_analysis(name, yamlio.load(path), project.rel(path))
 
 
-def chain(project: Project, name: str) -> list[AnalysisFile]:
+def chain(project: Project, name: str, loader=None) -> list[AnalysisFile]:
     """The analyses whose files make up ``name``'s configuration, base first.
 
     The chain stops at the first frozen analysis (whose snapshot is the base) or at a live root
-    (whose base is ``config/defaults.yaml``).
+    (whose base is ``config/defaults.yaml``). ``loader(project, name)`` replaces
+    :func:`read_analysis`, e.g. to see the result of a change before it is written.
     """
+    loader = loader or read_analysis
     files: list[AnalysisFile] = []
     seen: list[str] = []
     current = name
@@ -86,7 +88,7 @@ def chain(project: Project, name: str) -> list[AnalysisFile]:
             raise SnakemoltError(f"Cycle in analysis parents: {cycle}")
         seen.append(current)
         try:
-            f = read_analysis(project, current)
+            f = loader(project, current)
         except SnakemoltError:
             if current == name:
                 raise
@@ -156,8 +158,8 @@ class Resolved:
         return bool(self.cli)
 
 
-def resolve(project: Project, name: str, cli: dict | None = None) -> Resolved:
-    files = chain(project, name)
+def resolve(project: Project, name: str, cli: dict | None = None, loader=None) -> Resolved:
+    files = chain(project, name, loader)
     config: dict = {}
     origins: dict = {}
     first = files[0]

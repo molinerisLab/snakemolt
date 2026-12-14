@@ -67,6 +67,9 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
     dest.mkdir(parents=True, exist_ok=True)
     for layer in layers:
         _copy_tree(Path(str(layer)), dest, values)
+    from .docs import build as build_docs
+
+    build_docs(Project(dest))  # the reference pages are tracked, so CI's 'docs check' passes
     notes = []
     if not gitutil.is_repo(dest):
         gitutil.git(dest, "init", "-q", "-b", "main")
@@ -175,14 +178,24 @@ def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
             reuse_info = reuse(project, parent, child, stage)
         link_workdir(project, child, stage)
         data = lineage.empty(child)
+        notes = []
+        if reuse_info and reuse_info.get("warning"):
+            notes.append("Warning: " + reuse_info.pop("warning"))
         data["derived"] = lineage.derived(project, pres, reuse=reuse_info)
         tx.write(cfg, f"parent: {parent}\n# Settings of {child} that differ from {parent}:\n")
         tx.write(lin, lineage.dumps(data))
-    how = f", reusing {parent}'s results ({reuse_info['method']})" if reuse_info else ", with no outputs"
+    if reuse_info:
+        from .reuse import human
+
+        how = (f", reusing {parent}'s results by {reuse_info['method']} ({reuse_info['files']} files, "
+               f"{human(reuse_info['bytes'])}, {reuse_info['metadata_records']} metadata records)")
+    else:
+        how = ", with no outputs"
     return Outcome(
         f"Derived {child!r} from {parent!r}{how}.",
         changed=[cfg, lin],
         commit_message=f"Derive {child} from {parent}",
+        notes=notes,
     )
 
 
@@ -225,6 +238,36 @@ def live_children(project: Project, name: str) -> list[str]:
     return out
 
 
+@dataclass
+class FreezeChanges:
+    writes: dict  # Path -> text: the snapshot config and, if anything is copied, the rules file
+    event: dict  # fields of the lineage event (without type/date/commit)
+
+
+def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> FreezeChanges:
+    """What freezing ``name`` writes, computed from its current (pre-change) state."""
+    writes = {project.analysis_file(name): snapshot_text(name, res, lineage.today())}
+    files = overrides.chain_files(project, res)
+    rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
+    if rules_text is not None:
+        writes[project.rules_file(name)] = rules_text
+    event = dict(
+        frozen_from=res.parent,
+        keys=_leaf_pointers(own.data),
+        rules=sorted({v.name for vs in plan.versions.values() for v in vs if v.analysis == name}
+                     | {r for r, a, _ in plan.new_rules if a == name}),
+        copied=[project.rel(f) for a, f in files if a != name],
+    )
+    return FreezeChanges(writes, event)
+
+
+def ensure_link(project: Project, name: str) -> None:
+    """Add the modifications.smk link once an analysis has a rules file."""
+    link = project.workdir(name) / "modifications.smk"
+    if project.rules_file(name).exists() and project.workdir(name).is_dir() and not link.is_symlink():
+        link.symlink_to(f"../../workflow/rules/{name}.smk")
+
+
 def freeze(project: Project, name: str) -> Outcome:
     """Replace an analysis's deltas by its full effective configuration and overrides."""
     from . import schema, yamlio
@@ -244,25 +287,14 @@ def freeze(project: Project, name: str) -> Outcome:
         tx.require_clean(files_read_by(project, res) + [lin])
         tx.require_not_running([name])
 
-        date = lineage.today()
-        tx.write(cfg, snapshot_text(name, res, date))
-        files = overrides.chain_files(project, res)
-        rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
-        if rules_text is not None:
-            tx.write(rules, rules_text)
+        fc = freeze_changes(project, name, res, plan, own)
+        for path, text in fc.writes.items():
+            tx.write(path, text)
+        rules_text = fc.writes.get(rules)
         data = lineage.load(project, name) or lineage.empty(name)
-        data.setdefault("events", []).append(lineage.event(
-            project, "freeze",
-            frozen_from=res.parent,
-            keys=_leaf_pointers(own.data),
-            rules=sorted({v.name for vs in plan.versions.values() for v in vs if v.analysis == name}
-                         | {r for r, a, _ in plan.new_rules if a == name}),
-            copied=[project.rel(f) for a, f in files if a != name],
-        ))
+        data.setdefault("events", []).append(lineage.event(project, "freeze", **fc.event))
         tx.write(lin, lineage.dumps(data))
-    link = project.workdir(name) / "modifications.smk"
-    if rules.exists() and project.workdir(name).is_dir() and not link.is_symlink():
-        link.symlink_to(f"../../workflow/rules/{name}.smk")
+    ensure_link(project, name)
     changed = [cfg, lin] + ([rules] if rules_text is not None else [])
     notes = []
     kids = live_children(project, name)
@@ -277,6 +309,53 @@ def freeze(project: Project, name: str) -> Outcome:
         + (f", {project.rel(rules)} its full overrides." if rules_text is not None else "."),
         changed=changed,
         commit_message=f"Freeze {name}",
+        notes=notes,
+    )
+
+
+# --- delete ------------------------------------------------------------------------------
+
+
+def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
+    """Remove an analysis's tracked files (and, with ``workdir``, its results)."""
+    check_name(name)
+    with Transaction(project, f"delete {name}") as tx:  # recovers a crashed operation first
+        read_analysis(project, name)  # exists?
+        kids = live_children(project, name)
+        if kids:
+            raise SnakemoltError(
+                f"{name} has live children ({', '.join(kids)}), which inherit from it. Freeze them first "
+                f"('snakemolt freeze <child>') or delete them."
+            )
+        cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
+        files = [f for f in (cfg, rules, lin) if f.exists()]
+        tx.require_clean(files, why="deleted files must be recoverable from Git")
+        tx.require_not_running([name])
+        for f in files:
+            tx.delete(f)
+        if workdir:
+            tx.remove_workdir(name)
+    frozen = []
+    for a in project.analyses():
+        try:
+            if read_analysis(project, a).frozen_from == name:
+                frozen.append(a)
+        except SnakemoltError:
+            pass
+    notes = []
+    if frozen:
+        notes.append(f"Frozen analyses ({', '.join(frozen)}) keep 'frozen_from: {name}' as history.")
+    wd = project.workdir(name)
+    if not workdir and wd.is_dir():
+        notes.append(
+            f"results/{name} was kept, with its outputs; its links now point to nothing. Remove it "
+            f"by hand when you no longer need it (rm -rf results/{name})."
+        )
+    gone = "its tracked files" + (" and results/" + name if workdir else "")
+    return Outcome(
+        f"Deleted analysis {name!r}: {gone}. Git history keeps the files.",
+        changed=files,
+        commit_message=f"Delete analysis {name}",
         notes=notes,
     )
 

@@ -37,3 +37,24 @@ def make_project(tmp_path):
         return Project(tmp_path)
 
     return _make
+
+
+@pytest.fixture
+def reflinks(tmp_path):
+    """Skip unless tmp_path's filesystem can clone files (CI sets SNAKEMOLT_REQUIRE_REFLINK=1 where it must)."""
+    import os
+
+    from snakemolt import reuse
+
+    src, dst = tmp_path / ".reflink-probe", tmp_path / ".reflink-probe-2"
+    src.write_text("p")
+    try:
+        reuse.clone(src, dst)
+    except OSError as e:
+        if os.environ.get("SNAKEMOLT_REQUIRE_REFLINK") == "1":
+            raise
+        pytest.skip(f"filesystem without reflinks: {e.strerror}")
+    finally:
+        for p in (src, dst):
+            if p.exists():
+                p.unlink()

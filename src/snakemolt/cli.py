@@ -20,6 +20,15 @@ def _report(project: Project | None, outcome) -> None:
     print(outcome.message)
     for n in outcome.notes:
         print(n)
+    if project is not None and any(Path(c).suffix == ".smk" for c in outcome.changed):
+        from .docs import check as docs_check
+
+        try:
+            if docs_check(project).stale:
+                print("docs/reference/ is now out of date: run 'snakemolt docs build' and commit it "
+                      "(CI's 'snakemolt docs check' fails until you do).")
+        except Exception:
+            pass
     if project is not None:
         s = outcome.suggestion(project)
         if s:
@@ -155,17 +164,25 @@ def cmd_trace(args):
 
 
 def cmd_docs(args):
-    from .docs import build, check as docs_check
+    from .docs import REFERENCE, build, check as docs_check
 
     p = _project(args)
+    rep = build(p) if args.docs_command == "build" else docs_check(p)
+    for f in rep.findings:
+        print(f)
     if args.docs_command == "build":
-        print(build(p))
-        return 0
-    stale = docs_check(p)
-    if stale:
-        print("\n".join(stale))
+        changed = len(rep.written) + len(rep.removed)
+        print(f"{REFERENCE}: {len(rep.pages)} pages, {changed} written or removed.")
+    else:
+        for s in rep.stale:
+            print(f"stale: {s}")
+        if rep.stale:
+            print("Run 'snakemolt docs build' and commit docs/reference/.")
+    bad = len(rep.errors) + len(rep.stale)
+    if bad:
         return 1
-    print("The generated reference is up to date.")
+    if args.docs_command == "check":
+        print("The generated reference is up to date.")
     return 0
 
 
@@ -219,7 +236,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("analysis")
     s.add_argument("--preview", action="store_true", help="show what would change, change nothing")
     s.add_argument("--accept-conflicts", action="store_true",
-                   help="go ahead although some live descendants will stop on competing overrides")
+                   help="take the child's value where the parent also changed a key since the derivation, "
+                        "and go ahead although some live analyses will stop on competing overrides")
     s.set_defaults(func=cmd_promote)
 
     s = sub.add_parser("delete", help="delete an analysis that has no live children")

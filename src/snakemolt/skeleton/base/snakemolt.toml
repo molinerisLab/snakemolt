@@ -7,3 +7,7 @@ version = "@@SNAKEMOLT_VERSION@@"
 
 [snakemake]
 version = "@@SNAKEMAKE_VERSION@@"
+
+[docs]
+# Rules that need no @summary (docs check fails on any other rule without one).
+no_summary = ["all"]

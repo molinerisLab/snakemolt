@@ -201,6 +201,7 @@ class Transaction:
         fault("before-move")
         for orig, trash in self.trash:
             os.rename(orig, trash)
+            fault(f"after-trash:{orig.name}")
         for stage, final in self.stages:
             os.rename(stage, final)
             fault(f"after-move:{final.name}")

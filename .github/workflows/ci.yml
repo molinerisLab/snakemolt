@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    name: unit + integration (Linux)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment-dev.yaml
+      - run: pip install -e . --no-deps
+      - run: git config --global user.name ci && git config --global user.email ci@example.invalid
+      - run: pytest -q tests/unit tests/integration
+
+  fs-macos:
+    name: reflinks on APFS (macOS)
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      SNAKEMOLT_REQUIRE_REFLINK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment-dev.yaml
+      - run: pip install -e . --no-deps
+      - run: git config --global user.name ci && git config --global user.email ci@example.invalid
+      - run: pytest -q tests/fs tests/integration/test_reuse_run.py
+
+  fs-xfs:
+    name: reflinks on XFS (Linux loopback)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      SNAKEMOLT_REQUIRE_REFLINK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment-dev.yaml
+      - run: pip install -e . --no-deps
+      - run: git config --global user.name ci && git config --global user.email ci@example.invalid
+      - name: XFS image with reflinks
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xfsprogs
+          truncate -s 1G "$RUNNER_TEMP/xfs.img"
+          mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/xfs.img"
+          sudo mkdir -p /mnt/xfs
+          sudo mount -o loop "$RUNNER_TEMP/xfs.img" /mnt/xfs
+          sudo chown "$(id -u):$(id -g)" /mnt/xfs
+      - run: pytest -q tests/fs tests/integration/test_reuse_run.py --basetemp=/mnt/xfs/pytest

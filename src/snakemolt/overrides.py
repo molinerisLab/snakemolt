@@ -16,7 +16,7 @@ from pathlib import Path
 from .errors import SnakemoltError
 from .project import Project
 from .resolve import Resolved
-from .scan import scan_file
+from .scan import scan_file, scan_text
 
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
 FROZEN_BLOCK_END = "# <<< snakemolt"
@@ -54,13 +54,16 @@ class OverridePlan:
         return rule
 
 
-def chain_files(project: Project, resolved: Resolved) -> list[tuple[str, Path]]:
+def chain_files(project: Project, resolved: Resolved,
+                texts: dict[Path, str] | None = None) -> list[tuple[str, Path]]:
     names = [resolved.name] if resolved.frozen else resolved.chain
-    return [(n, project.rules_file(n)) for n in names if project.rules_file(n).is_file()]
+    texts = texts or {}
+    return [(n, project.rules_file(n)) for n in names
+            if project.rules_file(n).is_file() or project.rules_file(n) in texts]
 
 
-def plan(project: Project, resolved: Resolved) -> OverridePlan:
-    return analyze(chain_files(project, resolved), project=project)
+def plan(project: Project, resolved: Resolved, texts: dict[Path, str] | None = None) -> OverridePlan:
+    return analyze(chain_files(project, resolved, texts), project=project, texts=texts)
 
 
 def copied_ranges(text: str) -> list[tuple[int, int]]:
@@ -75,7 +78,9 @@ def copied_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def analyze(files: list[tuple[str, Path]], project: Project | None = None) -> OverridePlan:
+def analyze(files: list[tuple[str, Path]], project: Project | None = None,
+            texts: dict[Path, str] | None = None) -> OverridePlan:
+    """``texts`` replaces the content of some files (to check a change before writing it)."""
     p = OverridePlan(files=list(files))
     defined: dict[str, Path] = {}
     rel = (lambda f: project.rel(f)) if project else str
@@ -89,9 +94,11 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None) -> Ov
         defined[name] = f
         return True
 
+    texts = texts or {}
     for analysis, f in files:
-        res = scan_file(f)
-        copied = copied_ranges(f.read_text())
+        text = texts[f] if f in texts else f.read_text()
+        res = scan_text(text, f)
+        copied = copied_ranges(text)
 
         def own(line: int) -> bool:  # written by this analysis, not copied by freeze
             return not any(a <= line <= b for a, b in copied)
@@ -204,3 +211,31 @@ def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Pa
         parts.append("\n" + rest.lstrip("\n"))
     text = "".join(parts)
     return text if text.endswith("\n") else text + "\n"
+
+
+def block_text(text: str, line: int) -> str:
+    """The ``use rule``/``rule`` statement starting at ``line`` (1-based), up to the next top-level one."""
+    lines = text.splitlines()
+    out = [lines[line - 1]]
+    for l in lines[line:]:
+        if l.strip() and not l[0].isspace() and not l.lstrip().startswith("#"):
+            break
+        if l.startswith(FROZEN_BLOCK_END):
+            break
+        out.append(l)
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out) + "\n"
+
+
+def version_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, list[tuple[str, str]]]:
+    """For each overridden rule: (version name, statement text), oldest first."""
+    texts = texts or {}
+    cache: dict[Path, str] = {}
+
+    def read(f: Path) -> str:
+        if f not in cache:
+            cache[f] = texts[f] if f in texts else f.read_text()
+        return cache[f]
+
+    return {root: [(v.name, block_text(read(v.file), v.line)) for v in vs] for root, vs in p.versions.items()}

@@ -1,0 +1,156 @@
+import os
+
+import pytest
+
+from snakemolt import yamlio
+
+pytestmark = pytest.mark.integration
+
+TOP = "results/stats/top_words.tsv"
+
+
+def setup_par_kid(p, reuse=False):
+    p.sm("new", "par")
+    p.commit()
+    if reuse:
+        p.snakemake("par")
+        p.sm("derive", "par", "kid", "--copy")
+    else:
+        p.sm("derive", "par", "kid")
+    p.append("config/kid.yaml", "stats:\n  top_n: 2\n")
+    p.sm("override", "kid", "stats_top_words")
+    p.append("workflow/rules/kid.smk", "    params:\n        n=1\n")
+    p.commit()
+
+
+def lines(r):
+    return (r.stdout + r.stderr).splitlines()
+
+
+def test_diff_now_and_recorded(example):
+    p = example
+    setup_par_kid(p)
+    out = lines(p.sm("diff", "par", "kid"))
+    assert "  /stats/top_n: 5 | 2" in out
+    assert "  stats_top_words: stats_top_words (shared rule) | stats_top_words_kid" in out
+    p.sm("derive", "par", "twin")
+    p.commit()
+    assert "No differences" in p.sm("diff", "par", "twin").stdout
+
+    r = p.sm("diff", "par", "kid", "--recorded", check=False)
+    assert r.returncode == 2 and "par has no recorded run" in r.stderr
+    p.snakemake("par")
+    p.snakemake("kid")
+    out = lines(p.sm("diff", "par", "kid", "--recorded"))
+    assert out[0].startswith("par: run ") and out[1].startswith("kid: run ")
+    assert "  /stats/top_n: 5 | 2" in out
+
+
+def test_diff_sees_changed_text_of_a_frozen_copy(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("override", "par", "stats_top_words")
+    p.append("workflow/rules/par.smk", "    params:\n        n=3\n")
+    p.commit()
+    p.sm("derive", "par", "snap")
+    p.commit()
+    p.sm("freeze", "snap")
+    p.commit()
+    assert "No differences" in p.sm("diff", "par", "snap").stdout
+    p.write("workflow/rules/par.smk", p.read("workflow/rules/par.smk").replace("n=3", "n=4"))
+    p.commit()
+    out = lines(p.sm("diff", "par", "snap"))
+    assert "  stats_top_words: same versions | different text in stats_top_words_par" in out
+
+
+def test_trace_own_inherited_unrecorded_and_touched(example):
+    p = example
+    setup_par_kid(p, reuse=True)
+    p.snakemake("kid")
+    out = p.sm("trace", f"results/kid/{TOP}").stdout
+    assert "writer state: recorded" in out and "rule: stats_top_words_kid" in out
+    assert "results/kid/.runs/" in out and "inherited" not in out
+    # reused from the parent: the record comes from .runs/inherited
+    out = p.sm("trace", "results/kid/results/count/s1.counts.tsv").stdout
+    assert "inherited: written in par before its results were reused" in out
+    # given relative to the working directory
+    out = p.sm_in("results/kid", "trace", "results/count/s1.counts.tsv").stdout
+    assert "kid:results/count/s1.counts.tsv" in out
+
+    # a write without Snakemolt's hooks has no record
+    p.snakemake("par", "--no-hooks", "-R", "stats_top_words")
+    out = p.sm("trace", f"results/par/{TOP}").stdout
+    assert "warning: Snakemake's metadata shows a later write" in out
+
+    # --touch: the record knows it did not write content
+    p.snakemake("kid", "--touch", "--forceall")
+    out = p.sm("trace", f"results/kid/{TOP}").stdout
+    assert "writer state: unknown" in out and "--touch" in out
+
+    r = p.sm("trace", "config/par.yaml", check=False)
+    assert r.returncode == 2 and "not inside an analysis working directory" in r.stderr
+    out = p.sm("trace", "results/kid/nothing.txt").stdout
+    assert "does not exist now" in out and "Snakemake did not produce it here" in out
+
+
+def test_diff_two_outputs(example):
+    p = example
+    setup_par_kid(p)
+    p.snakemake("par")
+    p.snakemake("kid")
+    out = lines(p.sm("diff", f"results/par/{TOP}", f"results/kid/{TOP}"))
+    assert out[0].startswith(f"par:{TOP} written by: run ")
+    assert any(l.endswith("/stats/top_n: 5 | 2") for l in out)
+
+
+def test_delete(example):
+    p = example
+    setup_par_kid(p)
+    p.snakemake("kid")
+    r = p.sm("delete", "par", check=False)
+    assert r.returncode == 2 and "live children (kid)" in r.stderr
+    out = p.sm("delete", "kid").stdout
+    assert "Deleted analysis 'kid'" in out and "results/kid was kept" in out
+    for rel in ("config/kid.yaml", "workflow/rules/kid.smk", "config/lineage/kid.yaml"):
+        assert not (p.root / rel).exists()
+    assert (p.root / "results/kid" / TOP).exists()
+    p.commit()
+    r = p.sm("check")
+    assert any(l.startswith("warning: results/kid: is a working directory of no analysis") for l in lines(r))
+
+    # frozen children keep their history; --workdir removes the results too
+    p.sm("derive", "par", "f")
+    p.commit()
+    p.sm("freeze", "f")
+    p.commit()
+    out = p.sm("delete", "par", "--workdir").stdout
+    assert "Frozen analyses (f) keep 'frozen_from: par'" in out
+    assert not (p.root / "results/par").exists()
+    p.commit()
+    assert "from par, deleted" in p.sm("tree").stdout
+    assert yamlio.load(p.root / "config/f.yaml")["frozen_from"] == "par"
+
+
+def test_delete_refuses_dirty_and_running_and_rolls_back(example):
+    p = example
+    p.sm("new", "a")
+    p.commit()
+    p.snakemake("a")
+    p.append("config/a.yaml", "# edit\n")
+    r = p.sm("delete", "a", check=False)
+    assert r.returncode == 2 and "uncommitted changes" in r.stderr
+    p.git("checkout", "--", "config/a.yaml")
+    r = p.sm("delete", "a", "--workdir", check=False, extra_env={"SNAKEMOLT_FAULT_AT": "after-trash:a"})
+    assert r.returncode != 0 and "injected fault" in r.stderr
+    assert (p.root / "config/a.yaml").exists() and (p.root / "results/a" / TOP).exists()
+    r = p.sm("delete", "a", "--workdir", check=False,
+             extra_env={"SNAKEMOLT_FAULT_AT": "after-trash:a", "SNAKEMOLT_FAULT_MODE": "crash"})
+    assert r.returncode == 99 and not (p.root / "results/a").exists()
+    p.sm("new", "b")  # recovers
+    assert (p.root / "config/a.yaml").exists() and (p.root / "results/a" / TOP).exists()
+    assert p.git("status", "--porcelain").strip() == "?? config/b.yaml"
+    os.makedirs(p.root / "results/a/.snakemake/locks", exist_ok=True)
+    (p.root / "results/a/.snakemake/locks/0.input.lock").write_text("x")
+    r = p.sm("delete", "a", check=False)
+    assert r.returncode == 2 and "snakemake --unlock" in r.stderr

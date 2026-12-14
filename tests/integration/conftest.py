@@ -35,6 +35,10 @@ class Proj:
     def sm(self, *args, check=True, extra_env=None):
         return run([sys.executable, "-m", "snakemolt", *args], self.root, check, extra_env)
 
+    def sm_in(self, rel, *args, check=True, extra_env=None):
+        """Run snakemolt from a subdirectory of the project (no -C)."""
+        return run([sys.executable, "-m", "snakemolt", *args], self.root / rel, check, extra_env)
+
     def snakemake(self, analysis, *args, check=True, extra_env=None):
         return run([sys.executable, "-m", "snakemake", "-c1", *args], self.root / "results" / analysis, check, extra_env)
 
@@ -70,3 +74,15 @@ def example(tmp_path):
     p = Proj(root)
     p.commit("skeleton")
     return p
+
+
+@pytest.fixture
+def init_project(tmp_path):
+    """``init_project(*flags)``: a fresh ``snakemolt init`` project (not committed)."""
+
+    def _init(*flags):
+        root = tmp_path / "proj"
+        run([sys.executable, "-m", "snakemolt", "init", str(root), *flags], tmp_path)
+        return Proj(root)
+
+    return _init
