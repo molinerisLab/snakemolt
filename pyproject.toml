@@ -31,7 +31,7 @@ version = { attr = "snakemolt.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-snakemolt = ["skeleton/**/*", "skeleton/**/.*"]
+snakemolt = ["skeleton/**/*", "skeleton/**/.*", "skeleton/base/.github/workflows/*.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

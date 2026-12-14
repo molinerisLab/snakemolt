@@ -126,3 +126,116 @@ def test_unsupported_reflink_explains_the_options(example, monkeypatch):
     assert "--copy" in msg and "--hardlink" in msg and "--dry-run" in msg
     nothing_created(p)
     assert "reflink  does not work here" in reuse.report(Project(p.root), "par")
+
+
+def test_hardlink_promotion_preserves_parent_metadata(example):
+    p = ran_par(example)
+    p.sm("derive", "par", "kid", "--hardlink")
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    metadata = ".snakemake/metadata/" + base64.urlsafe_b64encode(TOP.encode()).decode()
+    parent = p.root / "results/par" / metadata
+    before = parent.read_bytes()
+    assert not parent.samefile(p.root / "results/kid" / metadata)
+    p.snakemake("kid")
+    assert parent.read_bytes() == before
+    p.sm("promote", "kid")
+    p.commit()
+    p.snakemake("par")
+    assert p.read("results/par/" + TOP) == p.read("results/kid/" + TOP)
+    assert len(p.read("results/par/" + TOP).splitlines()) == 3
+
+
+def meta_path(out):
+    return ".snakemake/metadata/" + base64.urlsafe_b64encode(out.encode()).decode()
+
+
+def test_outputs_without_metadata_stay_behind_and_are_rebuilt(example):
+    # Snakemake keeps an output that has no metadata record even when its params change,
+    # so reuse leaves such a file behind and the child's run rebuilds it.
+    p = ran_par(example)
+    p.sm("derive", "par", "kid", "--copy")
+    p.commit()
+    p.snakemake("kid", "--cleanup-metadata", TOP)
+    note = f"1 file(s) without current Snakemake metadata stay behind ({TOP})"
+    assert note in p.sm("derive", "kid", "grand", "--copy", "--dry-run").stdout
+    for method in ("--copy", "--hardlink"):
+        p.sm("delete", "grand", "--workdir", check=False)
+        out = p.sm("derive", "kid", "grand", method).stdout
+        assert note in out
+        g = p.root / "results/grand"
+        assert not (g / TOP).exists() and (g / "results/count/s1.counts.tsv").is_file()
+        assert jobs(p.snakemake("grand", "-n")) == ["all", "stats_top_words"]
+        p.commit()
+
+
+def test_rewritten_output_with_a_stale_record_stays_behind(example):
+    # --drop-metadata rewrites TOP for top_n 2 but leaves par's record (top_n 5) in place;
+    # reused into an analysis with top_n 5, that record would make the top-2 file look current.
+    p = ran_par(example)
+    p.sm("derive", "par", "kid", "--copy")
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    p.snakemake("kid", "--drop-metadata")
+    assert p.read("results/kid/" + TOP) != p.read("results/par/" + TOP)
+    assert f"stay behind ({TOP})" in p.sm("derive", "kid", "back", "--copy").stdout
+    p.write("config/back.yaml", p.read("config/back.yaml") + "stats: {top_n: 5}\n")
+    p.commit()
+    p.snakemake("back")
+    assert p.read("results/back/" + TOP) == p.read("results/par/" + TOP)
+
+
+def test_unreadable_metadata_blocks_reuse(example):
+    p = ran_par(example)
+    p.write("results/par/" + meta_path(TOP), "{")
+    r = p.sm("derive", "par", "kid", "--copy", check=False)
+    assert r.returncode == 2 and "unreadable" in r.stderr
+    nothing_created(p)
+    assert "Blocked:" in p.sm("derive", "par", "kid", "--copy", "--dry-run").stdout
+
+
+def test_run_without_metadata_reuses_no_outputs(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "--drop-metadata")
+    assert "stay behind" in p.sm("derive", "par", "kid", "--copy").stdout
+    assert sorted(f for f in (p.root / "results/kid/results").rglob("*") if f.is_file()) == []
+    assert "count_words" in jobs(p.snakemake("kid", "-n"))
+
+
+def test_benchmarks_stay_behind_without_blocking_reuse(example):
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule bench_copy:
+    input: "results/count/all.counts.tsv"
+    output: "results/bench/out.txt"
+    benchmark: "results/bench/bench.tsv"
+    shell: "cp {input} {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "all", "results/bench/out.txt")
+    assert (p.root / "results/par/results/bench/bench.tsv").is_file()
+    p.sm("derive", "par", "kid", "--copy")
+    k = p.root / "results/kid/results/bench"
+    assert (k / "out.txt").is_file() and not (k / "bench.tsv").exists()
+    assert "Nothing to be done" in p.snakemake("kid", "-n", "all", "results/bench/out.txt").stdout
+
+
+def test_params_snakemake_cannot_serialize_do_not_force_reruns(example):
+    # Snakemolt leaves Snakemake's params check alone: a fingerprint of every param value
+    # made a job with such a param rerun on every invocation.
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule settings:
+    output: "results/settings.txt"
+    params:
+        n=1,
+        helper=object(),
+    shell: "echo {params.n} > {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "settings")
+    assert "Nothing to be done" in p.snakemake("par", "-n", "settings").stdout

@@ -19,6 +19,13 @@ jobs:
       - run: pip install -e . --no-deps
       - run: git config --global user.name ci && git config --global user.email ci@example.invalid
       - run: pytest -q tests/unit tests/integration
+      - name: Check the project template from the distributed wheel
+        run: |
+          python -m pip wheel --no-deps . -w "$RUNNER_TEMP/dist"
+          python -m pip install --no-deps --target "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt init demo --example
+          cmp demo/.github/workflows/snakemolt.yml "$GITHUB_WORKSPACE/src/snakemolt/skeleton/base/.github/workflows/snakemolt.yml"
 
   fs-macos:
     name: reflinks on APFS (macOS)

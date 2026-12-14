@@ -221,6 +221,87 @@ def _preconditions(project: Project, parent: str) -> Path:
     return wd
 
 
+def _record_format() -> int | None:
+    try:
+        from snakemake.persistence import RECORD_FORMAT_VERSION
+    except Exception:  # not importable here: accept any version
+        return None
+    return RECORD_FORMAT_VERSION
+
+
+def _unchanged(path: Path, rec: dict) -> bool:
+    """Whether ``path`` still has the mtime Snakemake stored as the record's ``endtime``.
+
+    A later write that left the record alone (``--drop-metadata``, ``--touch``, an edit by
+    hand) changes the mtime: the record then describes content that is gone. Snakemake takes
+    a directory's mtime from its ``.snakemake_timestamp``, and a symlink's from the link or
+    its target.
+    """
+    end = rec.get("endtime")
+    if not isinstance(end, (int, float)):
+        return False
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return True  # gone (a temp() output): nothing of it is transferred
+    candidates = [st.st_mtime]
+    for extra in (path, path / ".snakemake_timestamp"):
+        try:
+            candidates.append(os.stat(extra).st_mtime)
+        except OSError:
+            pass
+    return any(abs(m - end) < 1e-3 for m in candidates)
+
+
+def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path]]:
+    """Split ``inv`` into what reuse transfers and the files it leaves behind.
+
+    Snakemake reruns a job for changed params, code or input only when every output has a
+    current metadata record; for an output without one it only logs "missing metadata" and
+    keeps the file. A record is current if Snakemake's format is current, the output is complete
+    and its mtime is still the one the record stored. Reuse transfers the outputs that have a
+    current record, the files inside
+    a directory() output that has one, and the logs a record lists. Everything else stays behind:
+    if it is an output, the child's run rebuilds it. Benchmarks have no records and stay behind.
+    """
+    metadata = dict(runs.metadata_records(wd))
+    if len(metadata) != inv.metadata_records or any(p.parts[0] == ".snakemake" for p in inv.links):
+        raise SnakemoltError(
+            f"Cannot reuse results/{wd.name}: some of its Snakemake metadata records are unreadable "
+            "or are links. Rebuild the parent's outputs, or derive without --reuse-results."
+        )
+    current = _record_format()
+    ok = {path for path, rec in metadata.items()
+          if not rec.get("incomplete")
+          and (current is None or (rec.get("record_format_version") or 0) >= current)
+          and _unchanged(wd / path, rec)}
+    logs = {x for path in ok for x in (metadata[path].get("log") or []) if isinstance(x, str)}
+
+    def keep(rel: Path) -> bool:
+        name = rel.as_posix()
+        return (rel.parts[0] == ".snakemake" or name in ok or name in logs
+                or any(d.as_posix() in ok for d in rel.parents))
+
+    kept = Inventory(dirs=list(inv.dirs), metadata_records=inv.metadata_records, records=list(inv.records))
+    left: list[Path] = []
+    for rel in inv.files:
+        if keep(rel):
+            kept.files.append(rel)
+            kept.bytes += (wd / rel).stat().st_size
+        else:
+            left.append(rel)
+    for rel in inv.links:
+        (kept.links if keep(rel) else left).append(rel)
+    return kept, left
+
+
+def _left_behind(left: list[Path]) -> str:
+    shown = ", ".join(p.as_posix() for p in left[:3]) + (", ..." if len(left) > 3 else "")
+    return (f"{len(left)} file(s) without current Snakemake metadata stay behind ({shown}): "
+            "Snakemake could not tell whether they are up to date, so the child's run rebuilds "
+            "the ones that are outputs.")
+
+
 def report(project: Project, parent: str, method: str = "reflink") -> str:
     """What ``derive --reuse-results`` would transfer, and which methods work here."""
     from .txn import running_analyses
@@ -228,7 +309,10 @@ def report(project: Project, parent: str, method: str = "reflink") -> str:
     wd = project.workdir(parent)
     if not wd.is_dir():
         return f"results/{parent} does not exist: there are no results to reuse."
-    inv = inventory(wd)
+    try:
+        inv, left = checkable(wd, inventory(wd))
+    except SnakemoltError as e:
+        return f"Reusing the results of {parent!r} (results/{parent}):\n  Blocked: {e}"
     lines = [
         f"Reusing the results of {parent!r} (results/{parent}):",
         f"  {len(inv.files)} files ({human(inv.bytes)}), {len(inv.links)} links, "
@@ -254,6 +338,8 @@ def report(project: Project, parent: str, method: str = "reflink") -> str:
         lines.append(f"  Blocked: {len(pending)} incomplete output(s) in results/{parent}.")
     if running_analyses(project, [parent]):
         lines.append(f"  Blocked: Snakemake holds a lock in results/{parent}.")
+    if left:
+        lines.append("  " + _left_behind(left))
     return "\n".join(lines)
 
 
@@ -275,7 +361,7 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
 
     parent_wd = _preconditions(project, parent)
     child_wd = project.workdir(child)
-    inv = inventory(parent_wd)
+    inv, left = checkable(parent_wd, inventory(parent_wd))
     why = probe(project, parent_wd, stage, method, inv)
     if why is not None:
         free = shutil.disk_usage(project.results_dir).free
@@ -291,8 +377,10 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
         (stage / rel).mkdir(parents=True, exist_ok=True)
     for i, rel in enumerate(inv.files):
         (stage / rel).parent.mkdir(parents=True, exist_ok=True)
-        transfer(method, parent_wd / rel, stage / rel)
-        if method != "hardlink":  # a hard link already shares the inode's times
+        # Snakemake updates JSON in place, unlike ordinary rule outputs.
+        file_method = "copy" if rel.parts[:2] == (".snakemake", "metadata") else method
+        transfer(file_method, parent_wd / rel, stage / rel)
+        if file_method != "hardlink":  # a hard link already shares the inode's times
             keep_times(parent_wd / rel, stage / rel)
         if i == 0:
             fault("reuse-after-first-file")
@@ -319,7 +407,10 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
         "links_rebased": rebased,
         "metadata_records": inv.metadata_records,
         "inherited_records": sum(p.suffix == ".yaml" for p in inv.records),
+        "left_behind": len(left),
     }
+    if left:
+        info["note"] = _left_behind(left)
     if method == "hardlink":
         info["warning"] = (
             f"results/{child} shares its files with results/{parent} through hard links: Snakemake "

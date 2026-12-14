@@ -1,0 +1,84 @@
+import subprocess
+import sys
+import time
+
+import pytest
+
+from .conftest import env
+
+pytestmark = pytest.mark.integration
+
+
+def test_dirty_submodule_patch_roundtrip_and_inheritance(example, tmp_path):
+    p = example
+    src = tmp_path / "module"
+    src.mkdir()
+    p.git("-C", str(src), "init", "-q")
+    (src / "script.py").write_text("print('original')\n")
+    p.git("-C", str(src), "add", ".")
+    p.git("-C", str(src), "commit", "-qm", "module")
+    rel = "workflow/modules/extra module"
+    p.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(src), rel)
+    p.sm("new", "base")
+    p.commit()
+    module = p.root / rel
+    script = module / "script.py"
+    script.write_bytes(b"print('staged')\r\n")
+    p.git("-C", rel, "add", "script.py")
+    script.write_bytes(b"print('final')\r\n")
+    binary = module / "new file.bin"
+    binary.write_bytes(b"\x00\x01\xff\xfe")
+    p.snakemake("base")
+    record = p.records("base")[0]["git"]["modules"][0]
+    assert record["dirty"] and record["path"] == rel
+    assert record["untracked"][0]["path"] == "new file.bin"
+    assert not record["patch_truncated"]
+    p.sm("derive", "base", "kid", "--copy")
+    patch = p.root / "results/kid/.runs/inherited" / record["patch"]
+    restored = tmp_path / "restored"
+    p.git("clone", "-q", str(src), str(restored))
+    p.git("-C", str(restored), "checkout", "-q", record["commit"])
+    p.git("-C", str(restored), "apply", "--binary", str(patch))
+    assert (restored / "script.py").read_bytes() == script.read_bytes()
+    assert (restored / binary.name).read_bytes() == binary.read_bytes()
+
+
+def test_concurrent_runs_claim_only_their_own_jobs(example):
+    # Snakemake lets runs with disjoint outputs share a working directory; each run's record
+    # claims only outputs of its own jobs, even when another run (with or without hooks)
+    # writes during its time window. Inspecting the analysis keeps working meanwhile.
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule slow:
+    output: "results/slow.txt"
+    shell: "touch ready && while [ ! -f release ]; do sleep 0.1; done && echo slow > {output}"
+
+rule fast:
+    output: "results/fast.txt"
+    shell: "echo fast > {output}"
+
+rule quiet:
+    output: "results/quiet.txt"
+    shell: "echo quiet > {output}"
+""")
+    p.sm("new", "base")
+    p.commit()
+    wd = p.root / "results/base"
+    with (wd / "driver.log").open("w") as log:
+        driver = subprocess.Popen([sys.executable, "-m", "snakemake", "-c1", "slow"],
+                                  cwd=wd, env=env(), stdout=log, stderr=subprocess.STDOUT)
+        try:
+            until = time.monotonic() + 30
+            while not (wd / "ready").exists() and driver.poll() is None and time.monotonic() < until:
+                time.sleep(0.1)
+            assert (wd / "ready").exists(), (wd / "driver.log").read_text()
+            assert "fast" in p.snakemake("base", "-n", "fast").stdout
+            p.sm("run", "base", "-c1", "fast")
+            p.snakemake("base", "--no-hooks", "quiet")
+            assert p.sm("derive", "base", "kid", "--copy", check=False).returncode == 2
+        finally:
+            (wd / "release").touch()
+            driver.wait(timeout=30)
+    assert driver.returncode == 0, (wd / "driver.log").read_text()
+    assert [[w["path"] for w in r["writers"]] for r in p.records("base")] == [
+        ["results/slow.txt"], ["results/fast.txt"]]

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, gitutil, lineage, overrides
+from . import __version__, gitutil, lineage, overrides, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import SETTINGS_FILE, Project
@@ -179,10 +179,12 @@ def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
         link_workdir(project, child, stage)
         data = lineage.empty(child)
         notes = []
+        if reuse_info and reuse_info.get("note"):
+            notes.append(reuse_info.pop("note"))
         if reuse_info and reuse_info.get("warning"):
             notes.append("Warning: " + reuse_info.pop("warning"))
         data["derived"] = lineage.derived(project, pres, reuse=reuse_info)
-        tx.write(cfg, f"parent: {parent}\n# Settings of {child} that differ from {parent}:\n")
+        tx.write(cfg, yamlio.dumps({"parent": parent}) + f"# Settings of {child} that differ from {parent}:\n")
         tx.write(lin, lineage.dumps(data))
     if reuse_info:
         from .reuse import human
@@ -226,14 +228,17 @@ def snapshot_text(name: str, res: Resolved, date: str) -> str:
     return head + yamlio.dumps({"frozen_from": res.parent, **res.config})
 
 
-def live_children(project: Project, name: str) -> list[str]:
+def live_children(project: Project, name: str, *, strict: bool = False) -> list[str]:
     out = []
     for a in project.analyses():
         try:
             f = read_analysis(project, a)
         except SnakemoltError:
+            if strict:
+                raise
             continue
-        if f.parent == name:
+        if f.parent == name or (strict and f.parent and project.analysis_file(f.parent).is_file()
+                                and project.analysis_file(f.parent).samefile(project.analysis_file(name))):
             out.append(a)
     return out
 
@@ -321,7 +326,7 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
     check_name(name)
     with Transaction(project, f"delete {name}") as tx:  # recovers a crashed operation first
         read_analysis(project, name)  # exists?
-        kids = live_children(project, name)
+        kids = live_children(project, name, strict=True)
         if kids:
             raise SnakemoltError(
                 f"{name} has live children ({', '.join(kids)}), which inherit from it. Freeze them first "

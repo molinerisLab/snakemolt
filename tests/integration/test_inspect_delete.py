@@ -91,7 +91,7 @@ def test_trace_own_inherited_unrecorded_and_touched(example):
     r = p.sm("trace", "config/par.yaml", check=False)
     assert r.returncode == 2 and "not inside an analysis working directory" in r.stderr
     out = p.sm("trace", "results/kid/nothing.txt").stdout
-    assert "does not exist now" in out and "Snakemake did not produce it here" in out
+    assert "does not exist now" in out and "No run record and no Snakemake metadata" in out
 
 
 def test_diff_two_outputs(example):
@@ -154,3 +154,37 @@ def test_delete_refuses_dirty_and_running_and_rolls_back(example):
     (p.root / "results/a/.snakemake/locks/0.input.lock").write_text("x")
     r = p.sm("delete", "a", check=False)
     assert r.returncode == 2 and "snakemake --unlock" in r.stderr
+
+
+def test_delete_requires_exact_spelling_and_readable_children(example):
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    p.sm("derive", "base", "kid")
+    p.commit()
+    for name in ("BASE", "Defaults"):
+        assert p.sm("delete", name, "--workdir", check=False).returncode == 2
+    assert (p.root / "config/defaults.yaml").exists()
+    p.write("config/kid.yaml", "parent: [\n")
+    assert p.sm("delete", "base", "--workdir", check=False).returncode == 2
+    assert (p.root / "config/base.yaml").exists() and (p.root / "results/base").exists()
+
+
+@pytest.mark.parametrize("flag", ["--no-hooks", "--touch", "--drop-metadata"])
+def test_diff_rejects_unconfirmed_writer(example, flag):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par")
+    p.sm("derive", "par", "kid", "--copy")
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    a, b = [f"results/{name}/{TOP}" for name in ("par", "kid")]
+    assert "inherited" in p.sm("diff", a, b).stdout
+    p.snakemake("kid", flag)
+    result = p.sm("diff", a, b, check=False)
+    assert result.returncode == 2 and "writer state: unknown" in result.stderr
+    assert "written by:" not in result.stderr
+    # reuse needs Snakemake metadata, not a confirmed writer: outputs without a record stay behind
+    out = p.sm("derive", "kid", "other", "--copy").stdout
+    assert ("stay behind" in out) == (flag == "--drop-metadata")

@@ -103,8 +103,8 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
     found = []
     for x in (a, b):
         t = find_writer(project, x)
-        if t.record is None:
-            raise SnakemoltError(f"No run record covers {x}:\n" + trace(project, x))
+        if t.record is None or t.problem:
+            raise SnakemoltError(f"Cannot confirm the producer of {x}:\n" + trace(project, x))
         found.append(t)
     ta, tb = found
     la, lb = ta.label(), tb.label()
@@ -126,7 +126,7 @@ class Trace:
     writer: dict | None
     metadata: dict | None
     inherited: bool
-    incomplete: bool
+    problem: str | None
 
     def label(self) -> str:
         return f"{self.analysis}:{self.output}"
@@ -160,23 +160,12 @@ def find_writer(project: Project, path: str) -> Trace:
         raise SnakemoltError(f"results/{analysis} does not exist.")
     meta = next((rec for p, rec in runs.metadata_records(wd) if p == out), None)
     incomplete = out in set(runs.incomplete_outputs(wd))
-    for inherited in (False, True):
-        for f in reversed(runs.list_records(wd, inherited=inherited)):
-            try:
-                rec = runs.load_record(f)
-            except Exception:
-                continue
-            for w in rec.get("writers") or []:
-                if w.get("path") == out:
-                    return Trace(analysis, out, rec, f, w, meta, inherited, incomplete)
-    return Trace(analysis, out, None, None, None, meta, False, incomplete)
-
-
-STATES = {
-    "recorded": "written by this run, confirmed by Snakemake's metadata",
-    "incomplete": "the run started writing it but did not finish it",
-    "unknown": "the run used --touch: Snakemake changed the file time, not its content",
-}
+    for f, rec, writer, inherited in runs.latest_writers(wd):
+        if writer["path"] == out:
+            problem = ("Snakemake marks this output incomplete" if incomplete
+                       else runs.writer_problem(wd / out, writer, meta))
+            return Trace(analysis, out, rec, f, writer, meta, inherited, problem)
+    return Trace(analysis, out, None, None, None, meta, False, "no recorded writer")
 
 
 def trace(project: Project, path: str) -> str:
@@ -184,46 +173,42 @@ def trace(project: Project, path: str) -> str:
     wd = project.workdir(t.analysis)
     exists = (wd / t.output).exists()
     out = [f"{t.label()}" + ("" if exists else "  (the file does not exist now)")]
-    meta_time = (t.metadata or {}).get("starttime")
     if t.record is None:
         if t.metadata:
             out.append(
-                f"  No run record covers it. Snakemake's metadata: rule {t.metadata.get('rule')}, written "
-                f"{runs._iso(meta_time)}. It was written by a run without Snakemolt's hooks "
-                "(e.g. --no-hooks) or before the analysis used Snakemolt."
+                f"  No run record covers it. Snakemake metadata lists rule {t.metadata.get('rule')}. "
+                "The producer is unknown."
             )
         else:
-            out.append("  No run record and no Snakemake metadata: Snakemake did not produce it here.")
+            out.append("  No run record and no Snakemake metadata: no evidence that Snakemake produced it here.")
     else:
         rec, w = t.record, t.writer
-        state = "incomplete" if t.incomplete else w.get("state")
-        out.append(f"  writer state: {state} ({STATES.get(state, state)})")
-        out.append(f"  rule: {w.get('rule')}, written {w.get('starttime')} -> {w.get('endtime')}")
-        out.append("  " + _record_header("run", rec, t.inherited_note()))
+        if t.problem:
+            out.append("  writer state: unknown")
+            out.append(f"  warning: {t.problem}.")
+            label = "last recorded run for this path"
+        else:
+            out.append("  writer state: recorded (matches Snakemake metadata and output stamp)")
+            label = "run"
+        out.append(f"  rule: {w.get('rule')}, recorded {w.get('starttime')} -> {w.get('endtime')}")
+        out.append("  " + _record_header(label, rec, t.inherited_note() if not t.problem else ""))
         out.append(f"  record: {project.rel(t.record_path)}")
         if rec.get("nolock"):
-            out.append("  note: the run used --nolock, so another run could have written in the same window.")
+            out.append("  note: the run used --nolock.")
         git = rec.get("git") or {}
         if git.get("patch"):
             out.append(f"  uncommitted changes at run time: {project.rel(t.record_path.with_name(git['patch']))}")
         v = rec.get("versions") or {}
         out.append(f"  Snakemake {v.get('snakemake')}, Snakemolt {v.get('snakemolt')}"
                    + ("" if v.get("checked", True) else " (version check skipped)"))
-        w_time = _epoch(w.get("starttime"))
-        if meta_time is not None and w_time is not None and meta_time > w_time + runs.SLACK_S:
-            out.append(
-                f"  warning: Snakemake's metadata shows a later write ({runs._iso(meta_time)}, rule "
-                f"{t.metadata.get('rule')}) that no run record covers."
-            )
+        if git.get("patch_truncated"):
+            out.append("  warning: project patch exceeds the capture limit.")
+        if git.get("patch_error"):
+            out.append(f"  warning: failed to capture project patch: {git['patch_error']}")
+        for module in git.get("modules", []):
+            if module.get("patch"):
+                patch = project.rel(t.record_path.with_name(module["patch"]))
+                out.append(f"  uncommitted changes in {module['path']}: {patch}")
+            if module.get("patch_truncated") or module.get("patch_error"):
+                out.append(f"  warning: incomplete patch for {module['path']}.")
     return "\n".join(out) + "\n"
-
-
-def _epoch(iso: str | None) -> float | None:
-    if not iso:
-        return None
-    import datetime as dt
-
-    try:
-        return dt.datetime.fromisoformat(iso).timestamp()
-    except ValueError:
-        return None

@@ -187,3 +187,33 @@ def test_fault_rolls_back_both(example, point):
     out = p.sm("promote", "kid")
     assert "rolled back the unfinished operation 'promote kid'" in out.stderr
     assert yamlio.load(p.root / "config/kid.yaml")["frozen_from"] == "par"
+
+
+def test_promote_keeps_literals_and_renames_rule_references(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.append("config/kid.yaml", "snakemolt: {targets: [results/note_kid.txt]}\n")
+    p.write("workflow/rules/kid.smk", '''
+rule make_kid:
+    output: "results/make_kid.txt"
+    shell: "echo make_kid > {output}"
+
+# note_kid is a file label
+rule note_kid:
+    input: rules.make_kid.output
+    output: "results/note_kid.txt"
+    shell:
+        """cat {input} > {output}
+        echo note_kid >> {output}"""
+''')
+    p.commit()
+    p.snakemake("kid")
+    p.sm("promote", "kid")
+    p.commit()
+    text = p.read("workflow/rules/par.smk")
+    assert "rule note_par:" in text and "rules.make_par.output" in text
+    assert "# note_kid is a file label" in text
+    p.snakemake("par")
+    assert p.read("results/par/results/note_kid.txt") == p.read("results/kid/results/note_kid.txt")

@@ -99,7 +99,10 @@ class Project:
         return names
 
     def exists(self, name: str) -> bool:
-        return self.analysis_file(name).is_file()
+        # A case-insensitive filesystem can resolve BASE.yaml to base.yaml.
+        # Lineage and rule names, however, always use exact spelling.
+        path = self.analysis_file(name)
+        return path.is_file() and any(p.name == path.name for p in self.config_dir.iterdir())
 
     def rel(self, path: Path) -> str:
         try:

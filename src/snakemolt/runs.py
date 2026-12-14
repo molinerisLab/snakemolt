@@ -20,14 +20,15 @@ import secrets
 import sys
 import tempfile
 import time
+from itertools import groupby
 from pathlib import Path
 
 from . import __version__, gitutil, yamlio
+from .errors import SnakemoltError
 from .overrides import version_blocks
 
 RUNS_DIR = ".runs"
 INHERITED_DIR = "inherited"
-SLACK_S = 2.0  # tolerance when comparing a recorded starttime (whole seconds) with Snakemake's metadata
 
 
 def _now() -> float:
@@ -79,7 +80,8 @@ def metadata_records(workdir: Path, since: float | None = None):
                 rec = json.loads(full.read_text())
             except (ValueError, OSError):
                 continue
-            yield out, rec
+            if isinstance(rec, dict):
+                yield out, rec
 
 
 def incomplete_outputs(workdir: Path) -> list[str]:
@@ -93,6 +95,46 @@ def incomplete_outputs(workdir: Path) -> list[str]:
                 except ValueError:
                     pass
     return sorted(found)
+
+
+def metadata_digest(record: dict) -> str:
+    # Include the unrounded Snakemake timestamps, rule, parameters and inputs.
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def output_stamp(path: Path) -> dict | None:
+    """Cheap evidence of replacement even when --drop-metadata leaves old JSON."""
+    try:
+        if path.is_symlink():
+            return {"link_mtime_ns": path.lstat().st_mtime_ns}
+        if path.is_dir():
+            path = path / ".snakemake_timestamp"
+        st = path.stat()
+        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    except OSError:
+        return None
+
+
+def writer_problem(path: Path, writer: dict, meta: dict | None) -> str | None:
+    """Shared evidence policy for trace and output comparisons."""
+    if writer.get("state") != "recorded":
+        return ("--touch changed metadata without producing content" if writer.get("state") == "unknown"
+                else "the writer is incomplete")
+    if not meta:
+        return "missing or unreadable Snakemake metadata"
+    if meta.get("incomplete"):
+        return "Snakemake marks this output incomplete"
+    if not writer.get("metadata_sha256"):
+        return "legacy record lacks a metadata fingerprint"
+    if metadata_digest(meta) != writer["metadata_sha256"]:
+        if (isinstance(meta.get("starttime"), (float, int))
+                and isinstance(writer.get("start_epoch"), (float, int))
+                and meta["starttime"] > writer["start_epoch"]):
+            return "Snakemake's metadata shows a later write that no run record covers"
+        return "Snakemake metadata differs from the recorded writer"
+    if not writer.get("output_stamp") or output_stamp(path) != writer["output_stamp"]:
+        return "the output is missing or has changed since it was recorded"
+    return None
 
 
 def writers_since(workdir: Path, start: float, end: float | None = None, touch: bool = False) -> list[dict]:
@@ -111,6 +153,9 @@ def writers_since(workdir: Path, start: float, end: float | None = None, touch: 
             "path": path,
             "rule": rec.get("rule"),
             "state": state,
+            "metadata_sha256": metadata_digest(rec),
+            "output_stamp": output_stamp(workdir / path),
+            "start_epoch": st,
             "starttime": _iso(rec.get("starttime")),
             "endtime": _iso(rec.get("endtime")),
         })
@@ -127,7 +172,29 @@ def runs_dir(workdir: Path) -> Path:
 
 def list_records(workdir: Path, inherited: bool = False) -> list[Path]:
     d = runs_dir(workdir) / INHERITED_DIR if inherited else runs_dir(workdir)
-    return sorted(d.glob("*.yaml")) if d.is_dir() else []
+    files = sorted(d.glob("*.yaml")) if d.is_dir() else []
+    # The random suffix has no chronological meaning within one second.
+    ordered = []
+    for _, group in groupby(files, key=lambda p: p.stem.split("_")[0]):
+        batch = list(group)
+        if len(batch) > 1:
+            batch.sort(key=lambda p: load_record(p).get("start_epoch", 0))
+        ordered.extend(batch)
+    return ordered
+
+
+def latest_writers(workdir: Path):
+    """Yield the most recent recorded claim per output, own before inherited."""
+    seen = set()
+    for inherited in (False, True):
+        for path in reversed(list_records(workdir, inherited=inherited)):
+            rec = load_record(path)
+            for writer in rec.get("writers") or []:
+                if not isinstance(writer, dict) or not isinstance(writer.get("path"), str):
+                    raise SnakemoltError(f"Malformed writer in {path}")
+                if writer["path"] not in seen:
+                    seen.add(writer["path"])
+                    yield path, rec, writer, inherited
 
 
 def load_record(path: Path) -> dict:
@@ -180,6 +247,8 @@ class RunRecorder:
             if env is not None and not callable(env):
                 p = env.get_path_or_uri(secret_free=True) if hasattr(env, "get_path_or_uri") else str(env)
                 if str(p).endswith((".yaml", ".yml")) and not str(p).startswith(("http:", "https:")):
+                    if not Path(p).is_absolute():
+                        p = rule.basedir.join(p).get_path_or_uri(secret_free=True)
                     path = Path(p).resolve()
                     envs[self.ctx.project.rel(path)] = _sha256(path)
             img = getattr(rule, "container_img", None)
@@ -192,6 +261,19 @@ class RunRecorder:
         files = sorted(str(f) for f in getattr(dag, "targetfiles", []) or [])
         rules = sorted(getattr(r, "name", str(r)) for r in getattr(dag, "targetrules", []) or [])
         return {"files": files, "rules": rules}
+
+    def _planned_outputs(self) -> set[str] | None:
+        """Outputs of the jobs this run scheduled (checkpoint jobs included), None if unknown.
+
+        Snakemake lets runs with disjoint outputs share a working directory, and a run with
+        --no-hooks records nothing: a write that falls in this run's time window is this
+        run's only if one of its own jobs produces that file.
+        """
+        dag = getattr(self.workflow, "dag", None) or getattr(self.workflow, "_dag", None)
+        try:
+            return {str(f) for job in dag.needrun_jobs(exclude_finished=False) for f in job.output}
+        except Exception:
+            return None
 
     def close_interrupted(self) -> None:
         """Close records left 'running' by a killed run, attributing only evidenced outputs."""
@@ -231,7 +313,7 @@ class RunRecorder:
         es = getattr(wf, "execution_settings", None)
         root = ctx.project.root
         repo = gitutil.is_repo(root)
-        patch = gitutil.patch(root) if repo else None
+        modules = gitutil.submodules(root) if repo else []
         r = ctx.resolved
         self.record = {
             "schema_version": 1,
@@ -268,23 +350,38 @@ class RunRecorder:
             },
             "git": {
                 "commit": gitutil.head(root) if repo else None,
-                "dirty": bool(patch) if repo else None,
-                "patch": None,
-                "patch_truncated": bool(patch and patch["truncated"]),
-                "untracked": patch["untracked"] if patch else [],
-                "modules": gitutil.submodules(root) if repo else [],
+                "dirty": gitutil.is_dirty(root) if repo else None,
+                "modules": modules,
             },
             "software": self._software(),
             "input_manifest": _jsonable(ctx.input_manifest(ctx.config)) if ctx.input_manifest else None,
             "snakemake_log": [str(x) for x in (log if isinstance(log, (list, tuple)) else [log] if log else [])],
             "writers": [],
         }
-        if patch and patch["text"]:
-            pp = self.path.with_suffix(".patch")
-            pp.write_text(patch["text"])
-            self.record["git"]["patch"] = pp.name
+        self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"))
+        for i, module in enumerate(modules):
+            if module["dirty"]:
+                self._save_patch(root / module["path"], module, self.path.with_suffix(f".module-{i}.patch"))
         _write(self.path, self.record)
         self.close_interrupted()
+
+    @staticmethod
+    def _save_patch(root: Path, info: dict, destination: Path) -> None:
+        info.update(patch=None, patch_truncated=False, untracked=[])
+        if not info.get("dirty"):
+            return
+        try:
+            patch = gitutil.patch(root)
+            if patch:
+                info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
+                if patch["truncated"]:
+                    print(f"Snakemolt: patch for {root} exceeds 5 MiB. Changes cannot be restored.", file=sys.stderr)
+                elif patch["data"]:
+                    destination.write_bytes(patch["data"])
+                    info["patch"] = destination.name
+        except (OSError, SnakemoltError, UnicodeError) as e:
+            info["patch_error"] = str(e)
+            print(f"Snakemolt: could not capture changes in {root}: {e}", file=sys.stderr)
 
     def _finish(self, outcome: str) -> None:
         if self.record is None or self.path is None:
@@ -292,9 +389,11 @@ class RunRecorder:
         end = _now()
         self.record["outcome"] = outcome
         self.record["end"] = _iso(end)
-        self.record["writers"] = writers_since(
+        writers = writers_since(
             self._workdir(), self.record["start_fs"], end=fs_now(self._workdir()), touch=self.record["mode"] == "touch"
         )
+        planned = self._planned_outputs()
+        self.record["writers"] = writers if planned is None else [w for w in writers if w["path"] in planned]
         _write(self.path, self.record)
 
     def onsuccess(self, log=None) -> None:

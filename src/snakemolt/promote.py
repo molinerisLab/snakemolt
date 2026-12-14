@@ -14,14 +14,15 @@ extends a version the parent owns (the two ``with:`` blocks have to be merged by
 
 The preview lists the parent and every other analysis whose effective configuration or rules
 change, and those that would stop on competing overrides. The child freezes at its pre-promotion
-state (``frozen_from: <parent>``), so its outputs stay valid. No outputs are copied.
+state (``frozen_from: <parent>``). No outputs are copied or validated.
 """
 
 from __future__ import annotations
 
 import copy
+import io
 import json
-import re
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -111,10 +112,32 @@ class Plan:
 
 
 def _rename(text: str, renames: dict[str, str]) -> str:
+    """Edit rule identifiers at token offsets, leaving literal paths and commands intact."""
     if not renames:
         return text
-    pattern = re.compile(r"(?<![\w])(" + "|".join(map(re.escape, sorted(renames, key=len, reverse=True))) + r")(?![\w])")
-    return pattern.sub(lambda m: renames[m.group(1)], text)
+    lines = text.splitlines(keepends=True)
+    edits = []
+    statement = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.NEWLINE:
+                statement.clear()
+                continue
+            if token.type in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+                continue
+            if token.type == tokenize.NAME and token.string in renames:
+                if (statement in (["rule"], ["checkpoint"], ["use", "rule"])
+                        or (statement[:2] == ["use", "rule"] and statement[-1] == "as")
+                        or statement[-2:] in (["rules", "."], ["checkpoints", "."])
+                        or statement[:2] in (["ruleorder", ":"], ["localrules", ":"])):
+                    row, col = token.start
+                    edits.append((row - 1, col, token.end[1], renames[token.string]))
+            statement.append(token.string)
+    except (tokenize.TokenError, SyntaxError) as e:
+        raise SnakemoltError(f"Cannot safely rename the promoted rules: {e}") from None
+    for row, start, end, new in reversed(edits):
+        lines[row] = lines[row][:start] + new + lines[row][end:]
+    return "".join(lines)
 
 
 def _diff(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan) -> Impact:
@@ -129,6 +152,8 @@ def _diff(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan)
         if nb != na:
             imp.rules.append((root, nb, na))
     imp.problems = [x for x in after_plan.problems if x not in before_plan.problems]
+    added = {r for r, _, _ in after_plan.new_rules} - {r for r, _, _ in before_plan.new_rules}
+    imp.rules.extend((r, "absent", r) for r in sorted(added))
     return imp
 
 
@@ -150,7 +175,7 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         )
     lin = lineage.load(project, child) or {}
     derived = lin.get("derived") or {}
-    if derived.get("parent") != parent or not (derived.get("baseline") or {}).get("config"):
+    if derived.get("parent") != parent or not isinstance((derived.get("baseline") or {}).get("config"), dict):
         raise SnakemoltError(
             f"{project.rel(project.lineage_file(child))} has no derivation baseline from {parent}, so "
             f"changes cannot be told apart from {parent}'s own. Promote works on analyses made with "
@@ -301,7 +326,7 @@ def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
     if plan.kept:
         out.append(f"  Not moved ({C}'s value is the one {P} had when {C} was derived; {P} changed it since):")
         out += [f"    {m.pointer}: {P} keeps {_show(m.parent)} ({C} has {_show(m.child)})" for m in plan.kept]
-    out.append(f"  {C} freezes at its current state (frozen_from: {P}); its outputs stay valid.")
+    out.append(f"  {C} freezes at its current state (frozen_from: {P}); its outputs are left unchanged.")
     if plan.conflicts:
         verdict = f"{C}'s value is taken" if accept_conflicts else "blocks the promotion"
         out.append(f"  Conflicts: {P} also changed these keys since {C} was derived ({verdict}):")

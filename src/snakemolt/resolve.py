@@ -66,7 +66,7 @@ def parse_analysis(name: str, raw: dict, source: str = "") -> AnalysisFile:
 def read_analysis(project: Project, name: str) -> AnalysisFile:
     check_name(name)
     path = project.analysis_file(name)
-    if not path.is_file():
+    if not project.exists(name):
         raise SnakemoltError(f"Analysis {name!r} does not exist (no {project.rel(path)}).")
     return parse_analysis(name, yamlio.load(path), project.rel(path))
 

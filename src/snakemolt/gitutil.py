@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .errors import SnakemoltError
@@ -65,22 +67,35 @@ def patch(root: Path, cap: int = PATCH_CAP_BYTES) -> dict | None:
     """Uncommitted changes, untracked files included; None when the tree is clean."""
     if not is_repo(root) or not is_dirty(root):
         return None
-    diff = git(root, "diff", "HEAD", "--binary") if head(root) else ""
-    new = untracked(root)
-    parts = [diff]
+    # Keep raw diff bytes (including CRLF, non-UTF8 and Git binary patches).
+    # Submodule worktrees are captured separately, not as "-dirty" gitlinks.
     files = []
-    for rel in new:
-        p = Path(root) / rel
-        try:
-            data = p.read_bytes()
-        except OSError:
-            continue
-        files.append({"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
-        parts.append(git(root, "diff", "--binary", "--no-index", "/dev/null", rel, ok_codes=(0, 1)))
-    text = "".join(parts)
-    if len(text.encode()) > cap:
-        return {"truncated": True, "untracked": files, "text": None}
-    return {"truncated": False, "untracked": files, "text": text}
+    with tempfile.TemporaryFile() as output:
+        def append_diff(*args: str, ok=(0,)):
+            cmd = ["git", "-C", str(root), "diff", "--binary", "--no-ext-diff", "--no-textconv", *args]
+            result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE)
+            if result.returncode not in ok:
+                raise SnakemoltError(result.stderr.decode(errors="replace").strip())
+
+        if head(root):
+            append_diff("--ignore-submodules=dirty", "HEAD")
+        else:
+            append_diff("--cached")
+            append_diff()
+        for rel in untracked(root):
+            p = Path(root) / rel
+            if p.is_symlink():
+                data = os.fsencode(os.readlink(p))
+                size, sha = len(data), hashlib.sha256(data).hexdigest()
+            else:
+                with p.open("rb") as f:
+                    size, sha = p.stat().st_size, hashlib.file_digest(f, "sha256").hexdigest()
+            files.append({"path": rel, "sha256": sha, "size": size})
+            if output.tell() <= cap:
+                append_diff("--no-index", "--", "/dev/null", rel, ok=(0, 1))
+        truncated = output.tell() > cap
+        output.seek(0)
+        return {"truncated": truncated, "untracked": files, "data": None if truncated else output.read()}
 
 
 def submodules(root: Path) -> list[dict]:
@@ -91,8 +106,10 @@ def submodules(root: Path) -> list[dict]:
     for line in out.splitlines():
         if not line.strip():
             continue
-        flag, rest = line[0], line[1:].split()
-        sha, path = rest[0], rest[1]
+        flag = line[0]
+        sha, path = line[1:].split(" ", 1)
+        if flag != "-" and path.endswith(")"):
+            path = path.rsplit(" (", 1)[0]
         dirty = bool(git(Path(root) / path, "status", "--porcelain", check=False).strip()) if flag != "-" else None
         subs.append({"path": path, "commit": sha, "state": {" ": "ok", "+": "differs", "-": "uninitialized", "U": "conflict"}.get(flag, flag), "dirty": dirty})
     return subs

@@ -25,3 +25,20 @@ def test_writers_exclude_jobs_started_before_the_run(tmp_path):
 def test_fs_now_leaves_nothing_behind(tmp_path):
     runs.fs_now(tmp_path)
     assert list((tmp_path / ".snakemake").iterdir()) == []
+
+
+def test_same_second_order_and_subsecond_rewrite(tmp_path):
+    d = tmp_path / ".runs"
+    d.mkdir()
+    for suffix, epoch in [("fff", 1.1), ("aaa", 1.2)]:
+        (d / f"19700101T000001Z_{suffix}.yaml").write_text(f"start_epoch: {epoch}\n")
+    assert [runs.load_record(f)["start_epoch"] for f in runs.list_records(tmp_path)] == [1.1, 1.2]
+
+    output = tmp_path / "out"
+    output.write_text("unchanged")
+    write_meta(tmp_path, "out", 1.1)
+    writer, = runs.writers_since(tmp_path, 1)
+    meta = dict(runs.metadata_records(tmp_path))["out"]
+    assert runs.writer_problem(output, writer, meta) is None
+    meta["starttime"] = 1.2
+    assert "later write" in runs.writer_problem(output, writer, meta)
