@@ -188,3 +188,48 @@ def test_diff_rejects_unconfirmed_writer(example, flag):
     # reuse, like diff, needs a run record that vouches for the output
     out = p.sm("derive", "kid", "other", "--copy").stdout
     assert f"stay behind ({TOP})" in out
+
+
+def test_delete_refuses_an_ignored_file_git_never_saw(example):
+    p = example
+    p.sm("new", "secret")
+    p.append(".git/info/exclude", "config/secret.yaml\n")
+    p.append("config/secret.yaml", "stats: {top_n: 111}\n")
+    r = p.sm("delete", "secret", check=False)
+    assert r.returncode == 2 and "config/secret.yaml" in r.stderr and "not committed" in r.stderr
+    assert (p.root / "config/secret.yaml").is_file()
+
+
+@pytest.mark.parametrize("where", ["gitignore", "global"])
+def test_new_refuses_a_file_git_ignores(example, tmp_path, where):
+    p = example
+    if where == "gitignore":
+        p.append(".gitignore", "config/hidden.yaml\n")
+        p.commit()
+    else:
+        (tmp_path / "global-ignore").write_text("hidden.yaml\n")
+        p.git("config", "core.excludesFile", str(tmp_path / "global-ignore"))
+    r = p.sm("new", "hidden", check=False)
+    assert r.returncode == 2 and "config/hidden.yaml" in r.stderr and "ignored by Git" in r.stderr
+    assert not (p.root / "config/hidden.yaml").exists()
+
+
+def test_diff_sees_rules_each_analysis_adds(example):
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    for a in ("kid", "other"):
+        p.sm("derive", "base", a)
+        p.write(f"workflow/rules/{a}.smk", f'#: @module: {a}\n\n#: @summary: x\nrule extra_{a}:\n'
+                f'    output: "results/extra.txt"\n    shell: "echo {a} > {{output}}"\n')
+    p.sm("restore")
+    p.commit()
+    out = p.sm("diff", "kid", "other").stdout
+    assert "Added rules (kid | other):" in out and "No differences" not in out
+    assert "  extra_kid: added | (none)" in out and "  extra_other: (none) | added" in out
+    for a in ("kid", "other"):
+        p.snakemake(a, "results/extra.txt")
+    out = p.sm("diff", "--recorded", "kid", "other").stdout
+    assert "  extra_kid: added | (none)" in out and "No differences" not in out
+    out = p.sm("diff", "results/kid/results/extra.txt", "results/other/results/extra.txt").stdout
+    assert "Producing rule (" in out and "extra_kid | extra_other" in out and "No differences" not in out

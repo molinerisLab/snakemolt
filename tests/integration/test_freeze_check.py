@@ -266,3 +266,38 @@ def test_freeze_refuses_an_uncommitted_deletion(example):
     (p.root / "config/lineage/k.yaml").unlink()
     r = p.sm("freeze", "k", check=False)
     assert r.returncode == 2 and "config/lineage/k.yaml" in r.stderr
+
+
+def test_freeze_keeps_an_override_below_copied_versions_without_a_blank_line(example):
+    p = example
+    p.sm("new", "p")
+    p.commit()
+    p.sm("override", "p", "stats_top_words")
+    p.append("workflow/rules/p.smk", "    params:\n        n=3\n")
+    p.commit()
+    p.sm("derive", "p", "k")
+    p.write("workflow/rules/k.smk", "#: @module: Child\nuse rule stats_top_words_p as stats_top_words_k with:\n"
+            "    params:\n        n=2\n")
+    p.commit()
+    p.sm("freeze", "k")
+    text = p.read("workflow/rules/k.smk")
+    assert text.index("use rule stats_top_words as stats_top_words_p") < text.index("as stats_top_words_k")
+    p.commit()
+    p.snakemake("k")
+    assert len(p.read("results/k/results/stats/top_words.tsv").splitlines()) == 3
+
+
+@pytest.mark.parametrize("command", [["derive", "k", "g"], ["freeze", "k"], ["override", "g2", "count_words"]])
+def test_uncommitted_deletion_of_a_rule_file_is_refused(example, command):
+    p = example
+    p.sm("new", "p")
+    p.commit()
+    p.sm("derive", "p", "k")
+    p.write("workflow/rules/k.smk", '#: @module: k\n\n#: @summary: x\nrule extra_k:\n'
+            '    output: "results/extra.txt"\n    shell: "echo k > {output}"\n')
+    p.commit()
+    p.sm("derive", "k", "g2")
+    p.commit()
+    (p.root / "workflow/rules/k.smk").unlink()
+    r = p.sm(*command, check=False)
+    assert r.returncode == 2 and "workflow/rules/k.smk" in r.stderr

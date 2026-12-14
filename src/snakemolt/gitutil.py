@@ -44,6 +44,23 @@ def dirty_paths(root: Path, paths: list[Path]) -> list[str]:
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
+def ignored(root: Path, paths: list[Path]) -> list[tuple[str, str]]:
+    """(path, rule) for each of ``paths`` that Git ignores and does not track.
+
+    ``rule`` is where the pattern comes from, as ``git check-ignore -v`` gives it:
+    ``.gitignore``, ``.git/info/exclude`` or ``core.excludesFile``, with line and pattern.
+    """
+    if not paths or not is_repo(root):
+        return []
+    rels = [str(Path(p).resolve().relative_to(Path(root).resolve())) for p in paths]
+    out = git(root, "check-ignore", "-v", "--", *rels, ok_codes=(0, 1))
+    found = []
+    for line in out.splitlines():
+        source, _, path = line.partition("\t")
+        found.append((path, source))
+    return found
+
+
 def is_dirty(root: Path) -> bool:
     # Ignore dirty submodule worktrees (captured separately in each submodule's patch),
     # while still reporting moved submodule gitlinks and superproject changes.

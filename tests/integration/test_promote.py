@@ -217,3 +217,36 @@ rule note_kid:
     assert "# note_kid is a file label" in text
     p.snakemake("par")
     assert p.read("results/par/results/note_kid.txt") == p.read("results/kid/results/note_kid.txt")
+
+
+def test_rule_right_below_the_module_comment_is_promoted(example):
+    # With no blank line after '#: @module:', the whole file was taken as its header and dropped.
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.append("config/kid.yaml", "snakemolt: {targets: [results/extra.txt]}\n")
+    p.write("workflow/rules/kid.smk",
+            '#: @module: Child\nrule extra_kid:\n    output: "results/extra.txt"\n    shell: "echo hi > {output}"\n')
+    p.commit()
+    p.sm("promote", "kid")
+    assert "rule extra_par:" in p.read("workflow/rules/par.smk")
+    p.commit()
+    p.sm("check")
+    assert "extra_par" in jobs(p.snakemake("par", "-n"))
+
+
+def test_promote_blocks_when_a_renamed_rule_would_not_reach_the_parent(example, monkeypatch):
+    from snakemolt import overrides, promote
+    from snakemolt.project import Project
+
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.write("workflow/rules/kid.smk",
+            '#: @module: Child\n\nrule extra_kid:\n    output: "results/extra.txt"\n    shell: "echo hi > {output}"\n')
+    p.commit()
+    monkeypatch.setattr(overrides, "_split_header", lambda text: (text, ""))  # loses every rule
+    plan = promote.make_plan(Project(p.root), "kid")
+    assert any("would not reach par's rule file: extra_kid -> extra_par" in b for b in plan.blocked)

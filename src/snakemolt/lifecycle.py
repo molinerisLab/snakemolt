@@ -142,7 +142,7 @@ def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
     files = [project.analysis_file(n) for n in resolved.chain]
     if resolved.base == "defaults":
         files.append(project.defaults_file)
-    files += [f for _, f in overrides.chain_files(project, resolved)]
+    files += [f for _, f in overrides.candidate_files(project, resolved)]  # deleted ones too
     return files
 
 
@@ -383,6 +383,7 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
         cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
         files = [f for f in (cfg, rules, lin) if f.exists()]
         tx.require_clean(files, why="deleted files must be recoverable from Git")
+        tx.require_committed(files, why="deleted files must be recoverable from Git")
         tx.require_not_running([name])
         for f in files:
             tx.delete(f)
@@ -436,7 +437,7 @@ def override(project: Project, analysis: str, rule: str) -> Outcome:
         # The analysis's own file may hold unfinished edits (adding several stubs in a row is
         # normal), but the version the stub extends must come from committed ancestor files.
         tx.require_clean(
-            [f for a, f in overrides.chain_files(project, res) if a != analysis],
+            [f for a, f in overrides.candidate_files(project, res) if a != analysis],
             why="the stub extends the newest committed version of the rule",
         )
         plan = overrides.plan(project, res)

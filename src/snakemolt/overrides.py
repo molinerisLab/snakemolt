@@ -10,6 +10,7 @@ a rule is written in, never from parsing the name.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,6 +38,7 @@ class OverridePlan:
     files: list[tuple[str, Path]] = field(default_factory=list)  # (analysis, file), include order
     versions: dict[str, list[Version]] = field(default_factory=dict)  # shared rule -> oldest..newest
     new_rules: list[tuple[str, str, Path]] = field(default_factory=list)  # (rule, analysis, file)
+    lines: dict[str, int] = field(default_factory=dict)  # rule or version -> line in its file
     problems: list[str] = field(default_factory=list)
 
     def ruleorder_groups(self) -> list[list[str]]:
@@ -55,12 +57,20 @@ class OverridePlan:
         return rule
 
 
+def candidate_files(project: Project, resolved: Resolved) -> list[tuple[str, Path]]:
+    """Every rule file the analysis would include, whether it exists or not.
+
+    Clean checks need the missing ones too: an uncommitted deletion changes what runs.
+    """
+    names = [resolved.name] if resolved.frozen else resolved.chain
+    return [(n, project.rules_file(n)) for n in names]
+
+
 def chain_files(project: Project, resolved: Resolved,
                 texts: dict[Path, str] | None = None) -> list[tuple[str, Path]]:
-    names = [resolved.name] if resolved.frozen else resolved.chain
+    """The rule files the analysis includes, ancestors first."""
     texts = texts or {}
-    return [(n, project.rules_file(n)) for n in names
-            if project.rules_file(n).is_file() or project.rules_file(n) in texts]
+    return [(n, f) for n, f in candidate_files(project, resolved) if f.is_file() or f in texts]
 
 
 def plan(project: Project, resolved: Resolved, texts: dict[Path, str] | None = None) -> OverridePlan:
@@ -93,6 +103,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
             )
             return False
         defined[name] = f
+        p.lines[name] = line
         return True
 
     texts = texts or {}
@@ -176,12 +187,16 @@ def _segments(text: str, origin: str) -> list[tuple[str, list[str]]]:
 
 
 def _split_header(text: str) -> tuple[str, str]:
-    """The leading ``#: @module:`` comment block of a rule file, and the rest."""
+    """The leading ``#: @module:`` comment block of a rule file, and the rest.
+
+    The block ends at the first blank line or the first line that is not a comment, as in
+    the docs generator: a rule may follow it directly.
+    """
     lines = text.splitlines(keepends=True)
     if not lines or not lines[0].startswith("#: @module"):
         return "", text
     n = 0
-    while n < len(lines) and lines[n].strip():
+    while n < len(lines) and lines[n].strip() and lines[n].lstrip().startswith("#"):
         n += 1
     return "".join(lines[:n]), "".join(lines[n:])
 
@@ -240,3 +255,20 @@ def version_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dic
         return cache[f]
 
     return {root: [(v.name, block_text(read(v.file), v.line)) for v in vs] for root, vs in p.versions.items()}
+
+
+def added_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, str]:
+    """For each rule or checkpoint the chain adds (not an override): its statement text."""
+    texts = texts or {}
+    cache: dict[Path, str] = {}
+
+    def read(f: Path) -> str:
+        if f not in cache:
+            cache[f] = texts[f] if f in texts else f.read_text()
+        return cache[f]
+
+    return {name: block_text(read(f), p.lines[name]) for name, _a, f in p.new_rules}
+
+
+def fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]

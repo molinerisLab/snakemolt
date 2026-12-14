@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import __version__, gitutil, yamlio
 from .errors import SnakemoltError
-from .overrides import version_blocks
+from .overrides import added_blocks, fingerprint, version_blocks
 
 RUNS_DIR = ".runs"
 INHERITED_DIR = "inherited"
@@ -400,6 +400,7 @@ class RunRecorder:
                 root: [[name, hashlib.sha256(text.encode()).hexdigest()[:12]] for name, text in vs]
                 for root, vs in version_blocks(ctx.override_plan).items()
             },
+            "added_rules": {name: fingerprint(text) for name, text in added_blocks(ctx.override_plan).items()},
             "git": {
                 "commit": gitutil.head(root) if repo else None,
                 "dirty": gitutil.is_dirty(root) if repo else None,

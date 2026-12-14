@@ -38,10 +38,12 @@ def config_diff(a: dict, b: dict) -> list[tuple[str, object, object]]:
     return out
 
 
-def _versions_now(project: Project, name: str) -> dict[str, list[list[str]]]:
+def _rules_now(project: Project, name: str) -> tuple[dict[str, list[list[str]]], dict[str, str]]:
+    """(override versions, added rules) of an analysis as its files define them now."""
     plan = overrides.plan(project, resolve(project, name))
-    return {root: [[n, hashlib.sha256(t.encode()).hexdigest()[:12]] for n, t in vs]
-            for root, vs in overrides.version_blocks(plan).items()}
+    versions = {root: [[n, hashlib.sha256(t.encode()).hexdigest()[:12]] for n, t in vs]
+                for root, vs in overrides.version_blocks(plan).items()}
+    return versions, {n: overrides.fingerprint(t) for n, t in overrides.added_blocks(plan).items()}
 
 
 def rules_diff(a: dict, b: dict) -> list[tuple[str, str, str]]:
@@ -58,19 +60,46 @@ def rules_diff(a: dict, b: dict) -> list[tuple[str, str, str]]:
     return out
 
 
+def added_diff(a: dict | None, b: dict | None) -> list[tuple[str, str, str]]:
+    """(rule, A, B) for rules that only one side adds, or that both add with different text."""
+    a, b = a or {}, b or {}
+    out = []
+    for name in sorted(set(a) | set(b)):
+        if name not in b:
+            out.append((name, "added", "(none)"))
+        elif name not in a:
+            out.append((name, "(none)", "added"))
+        elif a[name] != b[name]:
+            out.append((name, "added", "added, different text"))
+    return out
+
+
 def _render(title_a: str, title_b: str, cfg_a: dict, cfg_b: dict, ver_a: dict, ver_b: dict,
-            header: list[str] | None = None) -> str:
+            add_a: dict | None = None, add_b: dict | None = None,
+            header: list[str] | None = None, producers: tuple[str, str] | None = None) -> str:
+    """``add_a``/``add_b`` are None for a run record older than the added-rule fingerprints."""
     out = list(header or [])
     cd = config_diff(cfg_a, cfg_b)
     rd = rules_diff(ver_a, ver_b)
+    ad = added_diff(add_a, add_b)
+    pd = producers if producers and producers[0] != producers[1] else None
+    if pd:
+        out.append(f"Producing rule ({title_a} | {title_b}): {pd[0]} | {pd[1]}")
     if cd:
         out.append(f"Configuration ({title_a} | {title_b}):")
         out += [f"  {ptr}: {_show(a)} | {_show(b)}" for ptr, a, b in cd]
     if rd:
         out.append(f"Rules ({title_a} | {title_b}):")
         out += [f"  {root}: {a} | {b}" for root, a, b in rd]
-    if not cd and not rd:
+    if ad:
+        out.append(f"Added rules ({title_a} | {title_b}):")
+        out += [f"  {name}: {a} | {b}" for name, a, b in ad]
+    if not (cd or rd or ad or pd):
         out.append(f"No differences in configuration or rule versions between {title_a} and {title_b}.")
+    old = [t for t, added in ((title_a, add_a), (title_b, add_b)) if added is None]
+    if old:
+        out.append(f"Note: the run record of {' and '.join(old)} predates added-rule fingerprints; "
+                   "rules an analysis adds are not compared.")
     return "\n".join(out) + "\n"
 
 
@@ -89,7 +118,8 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
     if project.exists(a) and project.exists(b):
         if not recorded:
             ra, rb = resolve(project, a), resolve(project, b)
-            return _render(a, b, ra.config, rb.config, _versions_now(project, a), _versions_now(project, b))
+            (va, aa), (vb, ab) = _rules_now(project, a), _rules_now(project, b)
+            return _render(a, b, ra.config, rb.config, va, vb, aa, ab)
         recs = {}
         for n in (a, b):
             files = runs.list_records(project.workdir(n))
@@ -98,6 +128,7 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
             recs[n] = runs.load_record(files[-1])
         return _render(a, b, recs[a].get("config") or {}, recs[b].get("config") or {},
                        recs[a].get("rule_versions") or {}, recs[b].get("rule_versions") or {},
+                       recs[a].get("added_rules"), recs[b].get("added_rules"),
                        header=[_record_header(a, recs[a]), _record_header(b, recs[b])])
     if recorded:
         raise SnakemoltError("--recorded compares two analyses' last runs; give two analysis names.")
@@ -111,8 +142,10 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
     la, lb = ta.label(), tb.label()
     return _render(la, lb, ta.record.get("config") or {}, tb.record.get("config") or {},
                    ta.record.get("rule_versions") or {}, tb.record.get("rule_versions") or {},
+                   ta.record.get("added_rules"), tb.record.get("added_rules"),
                    header=[_record_header(f"{la} written by", ta.record, ta.inherited_note()),
-                           _record_header(f"{lb} written by", tb.record, tb.inherited_note())])
+                           _record_header(f"{lb} written by", tb.record, tb.inherited_note())],
+                   producers=(str(ta.writer.get("rule")), str(tb.writer.get("rule"))))
 
 
 # --- trace --------------------------------------------------------------------------------

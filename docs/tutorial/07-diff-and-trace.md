@@ -18,7 +18,7 @@ snakemolt diff base top10
 No differences in configuration or rule versions between base and top10.
 ```
 
-`diff` compares the configuration each analysis would run with now, every value resolved, and the version of each rule it uses, so rule overrides count too. After the promotion, `base` and `top10` agree.
+`diff` compares the configuration each analysis would run with now, every value resolved, the version of each rule it uses, so rule overrides count too, and the rules it adds. After the promotion, `base` and `top10` agree.
 
 Compare `base` with `long_words`:
 

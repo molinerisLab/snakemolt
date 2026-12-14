@@ -286,8 +286,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         return read_analysis(proj, name)
 
     after_p = resolve(project, parent, loader=loader)
-    plan.parent_impact = _diff(parent, pres.config, after_p.config, pplan,
-                               overrides.plan(project, after_p, texts))
+    after_pplan = overrides.plan(project, after_p, texts)
+    plan.parent_impact = _diff(parent, pres.config, after_p.config, pplan, after_pplan)
+    landed = {v.name for vs in after_pplan.versions.values() for v in vs} | {r for r, _, _ in after_pplan.new_rules}
+    lost = [f"{a} -> {b}" for a, b in plan.renames.items() if b not in landed]
+    if lost:
+        plan.blocked.append(
+            f"These rules would not reach {parent}'s rule file: {', '.join(lost)}. "
+            f"Check how {project.rel(crules)} is laid out (its '#: @module:' block, then the rules)."
+        )
     defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
     try:
         composed = schema.compose(project)

@@ -140,6 +140,17 @@ class Transaction:
                 f"Commit them first ({why})."
             )
 
+    def require_committed(self, paths, why: str) -> None:
+        """Every path is in the last commit (with ``require_clean``: and unchanged since)."""
+        self.require_repo()
+        missing = [self.project.rel(p) for p in paths if gitutil.blob_id(self.project.root, p) is None]
+        if missing:
+            listing = "\n".join(f"  {m}" for m in missing)
+            raise SnakemoltError(
+                f"'{self.operation}' needs files that are not committed (Git does not track them, "
+                f"maybe because it ignores them):\n{listing}\nCommit them first ({why})."
+            )
+
     def require_not_running(self, names) -> None:
         busy = running_analyses(self.project, names)
         if busy:
@@ -198,8 +209,20 @@ class Transaction:
         return plan
 
     # --- apply / rollback -------------------------------------------------------------
+    def _refuse_ignored(self) -> None:
+        """Snakemolt's files belong in Git: refuse to create one that Git would ignore."""
+        new = [p for p in self.writes if not p.exists()]
+        hidden = gitutil.ignored(self.project.root, new)
+        if hidden:
+            listing = "\n".join(f"  {path} (ignored by {rule})" for path, rule in hidden)
+            raise SnakemoltError(
+                f"'{self.operation}' would create files that are ignored by Git:\n{listing}\n"
+                "Snakemolt records analyses in Git; change the ignore rule or choose another name."
+            )
+
     def _apply(self) -> None:
         root = self.project.root
+        self._refuse_ignored()
         plan = self._write_journal("applying")
         backup = self.journal / "backup"
         for rel in plan["modify"] + plan["delete"]:
