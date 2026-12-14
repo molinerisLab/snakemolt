@@ -37,11 +37,11 @@ Install Snakemolt into it:
 
 <!-- tutorial: skip -->
 ```bash
-pip install "git+https://github.com/molinerisLab/snakemolt"
+pip install "git+https://github.com/warrok97ao/snakemolt"
 ```
 
-!!! tip "Installing from a local copy"
-    Snakemolt is not on PyPI or Bioconda yet. If you have a copy of its repository, install that instead: `pip install -e path/to/snakemolt`.
+!!! tip "No access to the repository?"
+    Snakemolt is not on PyPI or Bioconda yet, and its GitHub repository is private for now, so the command above works only if you have access to it. If you have a copy of the repository, install that instead: `pip install -e path/to/snakemolt`.
 
 Check that the `snakemolt` command works:
 

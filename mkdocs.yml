@@ -2,8 +2,8 @@
 # src/snakemolt/skeleton/base/mkdocs.yml, which `snakemolt init` writes into new projects.
 site_name: Snakemolt
 site_description: One Snakemake workflow, many related analyses side by side.
-repo_url: https://github.com/molinerisLab/snakemolt
-repo_name: molinerisLab/snakemolt
+repo_url: https://github.com/warrok97ao/snakemolt
+repo_name: warrok97ao/snakemolt
 docs_dir: docs
 exclude_docs: |
   design/
