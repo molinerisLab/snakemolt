@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/logo.svg" width="72" alt=""></p>
+<p align="center"><img src="docs/assets/logo.png" width="72" alt=""></p>
 
 <h1 align="center">Snakemolt</h1>
 
