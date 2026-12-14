@@ -51,7 +51,8 @@ def is_dirty(root: Path) -> bool:
 def blob_id(root: Path, path: Path) -> str | None:
     """Git blob id of a file's committed content, or None if it is not committed."""
     rel = Path(path).resolve().relative_to(Path(root).resolve())
-    out = git(root, "rev-parse", "--verify", "-q", f"HEAD:{rel}", check=False).strip()
+    # "./": relative to root, which may be a subdirectory of the repository
+    out = git(root, "rev-parse", "--verify", "-q", f"HEAD:./{rel.as_posix()}", check=False).strip()
     return out or None
 
 
@@ -82,18 +83,24 @@ def patch(root: Path, cap: int = PATCH_CAP_BYTES) -> dict | None:
         else:
             append_diff("--cached")
             append_diff()
+        over = False
         for rel in untracked(root):
             p = Path(root) / rel
             if p.is_symlink():
                 data = os.fsencode(os.readlink(p))
                 size, sha = len(data), hashlib.sha256(data).hexdigest()
+            elif p.is_dir():  # an untracked repository: Git lists the directory, not its files
+                files.append({"path": rel, "repository": True})
+                continue
             else:
                 with p.open("rb") as f:
                     size, sha = p.stat().st_size, hashlib.file_digest(f, "sha256").hexdigest()
             files.append({"path": rel, "sha256": sha, "size": size})
-            if output.tell() <= cap:
-                append_diff("--no-index", "--", "/dev/null", rel, ok=(0, 1))
-        truncated = output.tell() > cap
+            if over or output.tell() + size > cap:  # don't encode a file that cannot fit
+                over = True
+                continue
+            append_diff("--no-index", "--", "/dev/null", rel, ok=(0, 1))
+        truncated = over or output.tell() > cap
         output.seek(0)
         return {"truncated": truncated, "untracked": files, "data": None if truncated else output.read()}
 

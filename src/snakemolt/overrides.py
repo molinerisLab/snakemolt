@@ -29,6 +29,7 @@ class Version:
     file: Path
     line: int
     extends: str
+    copied: bool = False  # in a block that freeze copied from an ancestor's file
 
 
 @dataclass
@@ -144,7 +145,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
                         f"'#: @supersedes: {newest.name}' on the line above."
                     )
             if define(u.new, f, u.line):
-                versions.append(Version(u.new, analysis, f, u.line, u.base))
+                versions.append(Version(u.new, analysis, f, u.line, u.base, copied=not own(u.line)))
     return p
 
 

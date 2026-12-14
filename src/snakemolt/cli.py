@@ -56,6 +56,13 @@ def cmd_new(args):
     _report(p, new(p, args.name))
 
 
+def cmd_restore(args):
+    from .lifecycle import restore
+
+    p = _project(args)
+    _report(p, restore(p, args.analyses or None))
+
+
 def cmd_derive(args):
     from .lifecycle import derive
 
@@ -82,7 +89,8 @@ def cmd_run(args):
     if not p.exists(args.analysis):
         raise SnakemoltError(f"Analysis {args.analysis!r} does not exist.")
     if not wd.is_dir():
-        raise SnakemoltError(f"results/{args.analysis} does not exist; recreate it with 'snakemolt new' or restore it.")
+        raise SnakemoltError(f"results/{args.analysis} does not exist (a clone has no results/): "
+                             f"create it with 'snakemolt restore {args.analysis}'.")
     cmd = [sys.executable, "-m", "snakemake", "--snakefile", str(p.workflow_dir / "Snakefile"),
            "--directory", str(wd), *args.snakemake_args]
     return subprocess.call(cmd)
@@ -204,6 +212,10 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("new", help="create an analysis over config/defaults.yaml")
     s.add_argument("name")
     s.set_defaults(func=cmd_new)
+
+    s = sub.add_parser("restore", help="create missing working directories of tracked analyses (e.g. after a clone)")
+    s.add_argument("analyses", nargs="*", help="default: every analysis")
+    s.set_defaults(func=cmd_restore)
 
     s = sub.add_parser("derive", help="create a live child analysis")
     s.add_argument("parent")

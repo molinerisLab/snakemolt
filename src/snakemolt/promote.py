@@ -118,15 +118,24 @@ def _rename(text: str, renames: dict[str, str]) -> str:
     lines = text.splitlines(keepends=True)
     edits = []
     statement = []
+    opens_block = in_block = False  # the indented body of 'ruleorder:' or 'localrules:'
     try:
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
             if token.type == tokenize.NEWLINE:
+                opens_block = statement in (["ruleorder", ":"], ["localrules", ":"])
                 statement.clear()
                 continue
-            if token.type in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+            if token.type == tokenize.INDENT:
+                in_block, opens_block = opens_block, False
                 continue
+            if token.type == tokenize.DEDENT:
+                in_block = False
+                continue
+            if token.type in (tokenize.NL, tokenize.COMMENT):
+                continue
+            opens_block = False
             if token.type == tokenize.NAME and token.string in renames:
-                if (statement in (["rule"], ["checkpoint"], ["use", "rule"])
+                if (in_block or statement in (["rule"], ["checkpoint"], ["use", "rule"])
                         or (statement[:2] == ["use", "rule"] and statement[-1] == "as")
                         or statement[-2:] in (["rules", "."], ["checkpoints", "."])
                         or statement[:2] in (["ruleorder", ":"], ["localrules", ":"])):

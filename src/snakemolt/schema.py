@@ -62,8 +62,8 @@ def _load_schema(path: Path) -> dict:
 def compose(project: Project) -> dict:
     props: dict[str, Any] = {"snakemolt": SNAKEMOLT_KEY_SCHEMA}
     owner: dict[str, str] = {"snakemolt": "snakemolt"}
-    defs: dict[str, Any] = {}
-    defs_owner: dict[str, str] = {}
+    defs: dict[str, dict[str, Any]] = {"$defs": {}, "definitions": {}}  # kept under their own key,
+    defs_owner: dict[tuple[str, str], str] = {}  # so "#/definitions/x" refs still resolve
     required: set[str] = set()
     for path in schema_files(project):
         s = _load_schema(path)
@@ -75,13 +75,14 @@ def compose(project: Project) -> dict:
                 )
             props[k] = v
             owner[k] = src
-        for k, v in (s.get("$defs") or s.get("definitions") or {}).items():
-            if k in defs and defs[k] != v:
-                raise SnakemoltError(
-                    f"Schema definition {k!r} differs between {defs_owner[k]} and {src}."
-                )
-            defs[k] = v
-            defs_owner[k] = src
+        for key in defs:
+            for k, v in (s.get(key) or {}).items():
+                if k in defs[key] and defs[key][k] != v:
+                    raise SnakemoltError(
+                        f"Schema definition {k!r} differs between {defs_owner[key, k]} and {src}."
+                    )
+                defs[key][k] = v
+                defs_owner[key, k] = src
         required.update(s.get("required") or [])
     schema: dict[str, Any] = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -90,8 +91,9 @@ def compose(project: Project) -> dict:
         "required": sorted(required),
         "additionalProperties": False,
     }
-    if defs:
-        schema["$defs"] = defs
+    for key, found in defs.items():
+        if found:
+            schema[key] = found
     return schema
 
 

@@ -225,3 +225,44 @@ def test_check_warnings_do_not_fail(example):
     r = p.sm("check")
     assert r.returncode == 0
     assert any(l.startswith("warning: analysis hand: has parent a but no config/lineage/hand.yaml") for l in lines(r))
+
+
+def test_override_in_a_frozen_analysis_extends_the_copied_version(example):
+    p = example
+    p.sm("new", "p")
+    p.commit()
+    p.sm("override", "p", "count_words")
+    p.commit()
+    p.sm("derive", "p", "k")
+    p.commit()
+    p.sm("freeze", "k")
+    p.commit()
+    out = p.sm("override", "k", "count_words").stdout
+    assert "use rule count_words_p as count_words_k with:" in out
+    assert p.sm("override", "k", "count_words", check=False).returncode == 2  # now k owns one
+
+
+def test_tree_shows_a_cycle_made_by_a_reused_name(example):
+    p = example
+    for cmd in (("new", "a"), ("derive", "a", "b"), ("freeze", "b"), ("delete", "a", "--workdir"),
+                ("derive", "b", "a")):
+        p.sm(*cmd)
+        p.commit()
+    lines = p.sm("tree").stdout.splitlines()
+    assert lines[0].startswith("b  [lineage cycle") and lines[1].startswith("└── a")
+
+
+def test_init_skips_finder_files(init_project):
+    p = init_project()
+    assert list(p.root.rglob(".DS_Store")) == []
+
+
+def test_freeze_refuses_an_uncommitted_deletion(example):
+    p = example
+    p.sm("new", "p")
+    p.commit()
+    p.sm("derive", "p", "k")
+    p.commit()
+    (p.root / "config/lineage/k.yaml").unlink()
+    r = p.sm("freeze", "k", check=False)
+    assert r.returncode == 2 and "config/lineage/k.yaml" in r.stderr

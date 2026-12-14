@@ -76,7 +76,7 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 - `--touch` (`workflow.touch`): the record says `mode: touch`, and touched outputs get writer state **unknown**.
 - `--nolock`: the record says `nolock: true`, and its attributions are flagged as unreliable, because another run could have written in the same time window.
 
-**Killed runs.** The next `onstart` finds a record with outcome `running` and checks that no Snakemake lock is held. It then closes the record as `interrupted`, attributing outputs from metadata and incomplete markers.
+**Killed runs.** The next `onstart` finds a record with outcome `running` and checks that its run is gone: the record's process id no longer exists on this host, or, for a record written on another machine (or without a process id), no Snakemake lock other than the current run's is held. It then closes the record as `interrupted`, attributing outputs from metadata and incomplete markers, limited to the outputs that run had planned at its start.
 
 **Input manifest.** RNA-seq-specific fields don't belong in the core record. The project Snakefile passes a hook instead: `snakemolt.setup(workflow, config, input_manifest=fn)`. `fn(config)` returns a dict, which the RNA-seq layer fills with samples, FASTQ size and mtime, and the metadata-table checksum. The core stores the dict without interpreting it.
 

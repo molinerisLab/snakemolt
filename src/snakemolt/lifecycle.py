@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, gitutil, lineage, overrides, yamlio
+from . import REPOSITORY, __version__, gitutil, lineage, overrides, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import SETTINGS_FILE, Project
@@ -61,6 +61,7 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
         "@@PROJECT@@": name,
         "@@SNAKEMOLT_VERSION@@": __version__,
         "@@SNAKEMAKE_VERSION@@": _snakemake_pin(),
+        "@@SNAKEMOLT_REPO@@": REPOSITORY,
     }
     skel = resources.files("snakemolt") / "skeleton"
     layers = [skel / "base"] + ([skel / "example"] if example else [])
@@ -85,7 +86,7 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
 def _copy_tree(src: Path, dest: Path, values: dict) -> None:
     for p in sorted(src.rglob("*")):
         rel = p.relative_to(src)
-        if "__pycache__" in rel.parts:
+        if "__pycache__" in rel.parts or p.name == ".DS_Store":
             continue
         target = dest / rel
         if p.is_dir():
@@ -127,9 +128,12 @@ def ensure_unused(project: Project, name: str) -> None:
         if p.exists() or p.is_symlink()
     ]
     if taken:
+        hint = " (A project rule file workflow/rules/<name>.smk also reserves the name.)"
+        if project.exists(name) and not project.workdir(name).exists():
+            hint = (f" To create its working directory (a clone has no results/), run "
+                    f"'snakemolt restore {name}'.")
         raise SnakemoltError(
-            f"Name {name!r} is already used: " + ", ".join(project.rel(p) for p in taken)
-            + ". (A project rule file workflow/rules/<name>.smk also reserves the name.)"
+            f"Name {name!r} is already used: " + ", ".join(project.rel(p) for p in taken) + "." + hint
         )
 
 
@@ -140,6 +144,48 @@ def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
         files.append(project.defaults_file)
     files += [f for _, f in overrides.chain_files(project, resolved)]
     return files
+
+
+# --- restore -----------------------------------------------------------------------------
+
+
+def restore(project: Project, names: list[str] | None = None) -> Outcome:
+    """Create missing working directories of tracked analyses, e.g. in a fresh clone.
+
+    ``results/`` is not tracked, so a clone has the analyses' files but none of their working
+    directories. Each gets its entry-point links and no outputs; existing directories only get
+    the links they lack.
+    """
+    for n in names or []:
+        check_name(n)
+        if not project.exists(n):
+            raise SnakemoltError(f"Analysis {n!r} does not exist (no {project.rel(project.analysis_file(n))}).")
+    wanted = list(dict.fromkeys(names or project.analyses()))
+    created, relinked = [], []
+    with Transaction(project, "restore " + " ".join(wanted)) as tx:  # recovers a crashed operation first
+        for n in wanted:
+            if not project.workdir(n).exists() and not project.workdir(n).is_symlink():
+                link_workdir(project, n, tx.stage_workdir(n))
+                created.append(n)
+    for n in wanted:
+        d = project.workdir(n)
+        if n in created or not d.is_dir():
+            continue
+        links = {"workflow": "../../workflow", "config.yaml": f"../../config/{n}.yaml"}
+        if project.rules_file(n).exists():
+            links["modifications.smk"] = f"../../workflow/rules/{n}.smk"
+        missing = [k for k in links if not (d / k).exists() and not (d / k).is_symlink()]
+        for k in missing:
+            (d / k).symlink_to(links[k])
+        if missing:
+            relinked.append(f"results/{n}/ ({', '.join(missing)})")
+    parts = []
+    if created:
+        parts.append("Created " + ", ".join(f"results/{n}/" for n in created)
+                     + ": no outputs yet, the first run builds them.")
+    if relinked:
+        parts.append("Added missing links in " + "; ".join(relinked) + ".")
+    return Outcome(" ".join(parts) or "Every analysis already has its working directory.")
 
 
 # --- new / derive ------------------------------------------------------------------------
@@ -369,31 +415,15 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
 
 
 def known_rules(project: Project) -> set[str]:
-    """Rule names the project defines, found statically (modules get their import prefix)."""
-    import re
+    """Rule names the project's workflow defines, found statically (modules get their import prefix).
 
-    from .scan import scan_file
+    Read like the reference documentation: every Snakefile and ``.smk`` file under ``workflow/``,
+    rules inside ``if``/``else`` blocks included; analysis rule files are left out.
+    """
+    from .docs import collect, rule_index
 
-    names: set[str] = set()
-    main = project.workflow_dir / "Snakefile"
-    analyses = set(project.analyses())
-    if project.rules_dir.is_dir():
-        for f in project.rules_dir.glob("*.smk"):
-            if f.stem not in analyses:
-                names.update(r.name for r in scan_file(f).rules)
-    if main.is_file():
-        res = scan_file(main)
-        names.update(r.name for r in res.rules)
-        text = main.read_text()
-        for u in res.use_rules:
-            if u.module and u.base == "*" and u.new and u.new.endswith("*"):
-                prefix = u.new[:-1]
-                m = re.search(rf"module\s+{u.module}\s*:\s*\n\s*snakefile\s*:\s*SM\.path\(\s*['\"]([^'\"]+)['\"]", text)
-                if m:
-                    mod = project.workflow_dir / m.group(1)
-                    if mod.is_file():
-                        names.update(prefix + r.name for r in scan_file(mod).rules)
-    return names
+    docs, _findings = collect(project)
+    return {name for name, (fd, r) in rule_index(docs).items() if fd.group != "analysis" and r.kind != "override"}
 
 
 def override(project: Project, analysis: str, rule: str) -> Outcome:
@@ -412,7 +442,7 @@ def override(project: Project, analysis: str, rule: str) -> Outcome:
         root = plan.root_of(rule)
         base = plan.newest(root)
         for v in plan.versions.get(root, []):
-            if v.analysis == analysis:
+            if v.analysis == analysis and not v.copied:
                 raise SnakemoltError(
                     f"{analysis} already overrides {root!r} as {v.name!r} "
                     f"({project.rel(v.file)}:{v.line}); edit that block instead."

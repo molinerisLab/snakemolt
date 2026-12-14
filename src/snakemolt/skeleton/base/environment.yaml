@@ -1,6 +1,7 @@
 # The environment that runs Snakemake and Snakemolt for this project.
 #   micromamba create -n @@PROJECT@@ -f environment.yaml && micromamba activate @@PROJECT@@
-# Keep the pins equal to snakemolt.toml (`snakemolt check` verifies it).
+# Keep the pins equal to snakemolt.toml (`snakemolt check` verifies it). Snakemolt is not on
+# PyPI yet: it is installed from its Git repository, at the tag of the pinned version.
 name: @@PROJECT@@
 channels: [conda-forge, bioconda, nodefaults]
 dependencies:
@@ -9,4 +10,4 @@ dependencies:
   - snakemake-minimal ==@@SNAKEMAKE_VERSION@@
   - pip
   - pip:
-      - snakemolt ==@@SNAKEMOLT_VERSION@@
+      - "snakemolt @ git+@@SNAKEMOLT_REPO@@@v@@SNAKEMOLT_VERSION@@"

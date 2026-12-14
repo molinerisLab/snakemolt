@@ -200,3 +200,48 @@ def test_build_check_and_cleanup(make_project):
     assert rep.removed == ["rules/align.md"] and not (p.root / "docs/reference/rules").exists()
     (p.root / "docs/reference/index.md").write_text("edited by hand")
     assert docs.check(p).stale == ["docs/reference/index.md is out of date"]
+
+
+def test_rules_inside_if_blocks_and_raw_expand():
+    fd, _ = parse('''#: @module: Conditional rules.
+
+if config["paired"]:
+
+    #: @summary: Paired
+    rule paired:
+        output:
+            #: Pairs.
+            out=expand(r"results/{s}.pairs", s=config["samples"]),
+        shell: "true"
+else:
+    rule single:
+        output: "results/single.txt"
+        shell: "true"
+''')
+    assert [r.name for r in fd.rules] == ["paired", "single"]
+    assert fd.rules[0].summary == "Paired" and fd.rules[0].entries[0].pattern == "results/{s}.pairs"
+
+
+def test_module_prefix_follows_the_module_name_not_its_directory(make_project):
+    p = make_project({
+        "workflow/Snakefile": '''module align:
+    config: config
+    snakefile: SM.path("modules/rna-align/workflow/Snakefile")
+
+use rule * from align as align_*
+''',
+        "workflow/modules/rna-align/workflow/Snakefile": 'include: "rules/star.smk"\n',
+        "workflow/modules/rna-align/workflow/rules/star.smk": "rule star:\n    shell: 'true'\n",
+        "workflow/rules/extra/qc.smk": "rule qc:\n    shell: 'true'\n",
+    })
+    from snakemolt.lifecycle import known_rules
+
+    assert "align_star" in docs.rule_index(docs.collect(p)[0])
+    assert {"align_star", "qc"} <= known_rules(p)
+
+
+def test_coverage_counts_warned_entries(make_project):
+    p = project_with(make_project, {})
+    c = docs.coverage(p, docs.collect(p)[0])
+    assert c.decls_warned == 1  # expand() in align
+    assert "1 read with a warning" in docs.generate(p).pages["index.md"]

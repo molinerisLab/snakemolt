@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import shutil
+import sys
 from pathlib import Path
 
 from . import gitutil
@@ -39,6 +40,25 @@ def fault(point: str) -> None:
         if os.environ.get(FAULT_MODE_ENV) == "crash":
             os._exit(99)
         raise InjectedFault(f"injected fault at {point}")
+
+
+def rmtree(path: Path) -> None:
+    """``shutil.rmtree`` that also removes read-only directories (protected outputs)."""
+    def retry(func, p, _exc):
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
 
 
 def running_analyses(project: Project, names) -> list[str]:
@@ -111,8 +131,8 @@ class Transaction:
 
     def require_clean(self, paths, why: str = "Snakemolt records the commit these files come from") -> None:
         self.require_repo()
-        existing = [p for p in paths if Path(p).exists()]
-        dirty = gitutil.dirty_paths(self.project.root, existing)
+        # missing paths too: an uncommitted deletion of a tracked file is a change
+        dirty = gitutil.dirty_paths(self.project.root, list(paths))
         if dirty:
             listing = "\n".join(f"  {d}" for d in dirty)
             raise SnakemoltError(
@@ -208,7 +228,7 @@ class Transaction:
         self._write_journal("done", plan)
         fault("after-done")
         for _orig, trash in self.trash:
-            shutil.rmtree(trash, ignore_errors=True)
+            rmtree(trash)
         shutil.rmtree(self.journal, ignore_errors=True)
 
     def _rollback(self) -> None:
@@ -216,7 +236,7 @@ class Transaction:
             rollback(self.project, self.journal)
         else:  # nothing was journaled yet, so nothing was written
             for stage, _ in self.stages:
-                shutil.rmtree(stage, ignore_errors=True)
+                rmtree(stage)
 
 
 def rollback(project: Project, journal: Path) -> None:
@@ -224,13 +244,15 @@ def rollback(project: Project, journal: Path) -> None:
     plan = json.loads((journal / "plan.json").read_text())
     if plan.get("state") == "done":  # everything applied; only cleanup was missing
         for _orig, trash in plan.get("trash", []):
-            shutil.rmtree(root / trash, ignore_errors=True)
+            rmtree(root / trash)
         shutil.rmtree(journal, ignore_errors=True)
         return
     for rel in plan.get("create", []):
         p = root / rel
         if p.exists():
             p.unlink()
+    for rel in plan.get("create", []) + plan.get("modify", []):  # a write interrupted before its rename
+        p = root / rel
         for tmp in p.parent.glob(p.name + ".snakemolt-*.tmp") if p.parent.exists() else []:
             tmp.unlink()
     backup = journal / "backup"
@@ -242,7 +264,7 @@ def rollback(project: Project, journal: Path) -> None:
         s, f = root / stage, root / final
         if f.exists() and not s.exists():
             os.rename(f, s)
-        shutil.rmtree(s, ignore_errors=True)
+        rmtree(s)
     for orig, trash in plan.get("trash", []):
         o, t = root / orig, root / trash
         if t.exists() and not o.exists():

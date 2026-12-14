@@ -1,6 +1,7 @@
 """Snakemolt: a Snakemake project template for projects that keep several related analyses."""
 
 __version__ = "0.1.0.dev0"
+REPOSITORY = "https://github.com/warrok97ao/snakemolt"  # new projects install from here, at tag v<version>
 
 from .errors import SnakemoltError  # noqa: E402
 

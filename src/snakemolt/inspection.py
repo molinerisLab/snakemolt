@@ -88,9 +88,9 @@ def tree(project: Project) -> str:
             up = None
         children.setdefault(up, []).append(n)
 
-    def tags(n: str) -> str:
+    def tags(n: str, cycle: bool = False) -> str:
         i = info[n]
-        t = []
+        t = ["lineage cycle (a reused name?)"] if cycle else []
         if "error" in i:
             return f"  [error: {i['error']}]"
         if i["frozen"]:
@@ -109,15 +109,23 @@ def tree(project: Project) -> str:
         return f"  [{', '.join(t)}]" if t else ""
 
     lines: list[str] = []
+    seen: set[str] = set()
 
-    def walk(n: str, prefix: str, last: bool, top: bool) -> None:
+    def walk(n: str, prefix: str, last: bool, top: bool, cycle: bool = False) -> None:
+        seen.add(n)
         branch = "" if top else ("└── " if last else "├── ")
-        lines.append(f"{prefix}{branch}{n}{tags(n)}")
-        kids = sorted(children.get(n, []))
+        lines.append(f"{prefix}{branch}{n}{tags(n, cycle)}")
+        kids = sorted(k for k in children.get(n, []) if k not in seen)
         ext = "" if top else ("    " if last else "│   ")
         for i, k in enumerate(kids):
             walk(k, prefix + ext, i == len(kids) - 1, False)
 
     for root in sorted(children.get(None, [])):
         walk(root, "", True, True)
+    # Analyses no root reaches form a cycle, e.g. a frozen analysis whose frozen_from names a
+    # deleted analysis whose name was reused by its own child. Start from a frozen one: its
+    # frozen_from is history, the weakest link.
+    for n in sorted(info, key=lambda n: (not info[n].get("frozen"), n)):
+        if n not in seen:
+            walk(n, "", True, True, cycle=True)
     return "\n".join(lines) + "\n"

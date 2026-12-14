@@ -36,6 +36,7 @@ MODULE_RE = re.compile(r"^module\s+(?P<name>\w+)\s*:")
 SNAKEFILE_RE = re.compile(r"snakefile\s*:\s*(?:SM\.path\(\s*)?['\"](?P<path>[^'\"]+)['\"]")
 DIRECTIVE_RE = re.compile(r"^(?P<indent>\s*)(?P<name>\w+)\s*:(?P<rest>.*)$")
 STRING_RE = re.compile(r"""[rRbBuU]{0,2}("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
+COMPOUND_RE = re.compile(r"^\s*(?:if|elif|else|for|while|with|try|except|finally)\b.*:\s*(?:#.*)?$")
 NAMED_RE = re.compile(r"^(?P<name>[A-Za-z_]\w*)\s*=(?!=)\s*(?P<expr>.*)$", re.S)
 
 
@@ -168,7 +169,7 @@ def _resolve(entry: Entry) -> None:
     m = re.match(rf"expand\(\s*({STRING_RE.pattern})\s*,", e, re.S)
     if m:
         lit = m.group(1)
-        entry.pattern = lit[1:-1]
+        entry.pattern = lit[lit.index(lit[-1]) + 1:-1]  # after any r/b/u prefix
         entry.flags.append("expand")
         entry.unsupported = "expand() (the pattern is shown before expansion)"
         return
@@ -285,7 +286,10 @@ class _Parser:
             if block:
                 self._module_or_orphan(doc, block, "it is not above a rule, an override or a named input/output")
             block = []
-            i = self.body_end(i, _indent(raw)) if raw.rstrip().endswith(":") else i + 1
+            if COMPOUND_RE.match(raw):
+                i += 1  # read the body: rules may be defined inside if/else blocks and loops
+            else:
+                i = self.body_end(i, _indent(raw)) if raw.rstrip().endswith(":") else i + 1
         if block:
             self._module_or_orphan(doc, block, "nothing follows it")
         return doc
@@ -515,16 +519,22 @@ def _cell(text: str) -> str:
 
 def rule_index(docs: list[FileDoc]) -> dict[str, tuple[FileDoc, Rule]]:
     """Name as used in the workflow -> where it is defined (module rules get their prefix)."""
-    imports: dict[str, str] = {}  # module -> prefix
+    imports: dict[str, str] = {}  # module name in 'module <name>:' -> prefix
+    alias: dict[str, str] = {}  # directory under workflow/modules/ -> module name
     for fd in docs:
         for m, prefix in fd.imports:
             imports[m] = prefix
+        for m, path in fd.module_files.items():
+            parts = Path(path).parts
+            if len(parts) > 1 and parts[0] == "modules":
+                alias[parts[1]] = m
     idx = {}
     for fd in docs:
         for r in fd.rules:
             if r.copied_from:
                 continue
-            name = (imports.get(fd.module, "") + r.name) if fd.group == "module" and r.kind != "override" else r.name
+            prefix = imports.get(alias.get(fd.module, fd.module), "") if fd.module else ""
+            name = prefix + r.name if fd.group == "module" and r.kind != "override" else r.name
             idx.setdefault(name, (fd, r))
     return idx
 
@@ -585,6 +595,7 @@ class Coverage:
     decls: int = 0
     decls_documented: int = 0
     decls_unreadable: int = 0
+    decls_warned: int = 0  # readable, with a warning (expand(): shown before expansion)
     overrides: int = 0
     overrides_documented: int = 0
 
@@ -609,6 +620,7 @@ def coverage(project: Project, docs: list[FileDoc]) -> Coverage:
                 c.decls += 1
                 c.decls_documented += bool(e.doc)
                 c.decls_unreadable += e.pattern is None
+                c.decls_warned += e.pattern is not None and e.unsupported is not None
     return c
 
 
@@ -648,8 +660,8 @@ def render_index(project: Project, docs: list[FileDoc], index: dict) -> str:
     out.append("| | Total | Documented | Other |\n|---|---|---|---|")
     out.append(f"| Rules (each counted in its defining file) | {c.rules} | {c.rules_documented} | "
                f"{c.rules_exempt} exempt ({', '.join(sorted(_no_summary(project)))}) |")
-    out.append(f"| Inputs, outputs, logs, benchmarks of documented rules | {c.decls} | {c.decls_documented} | "
-               f"{c.decls_unreadable} with a path not readable statically |")
+    out.append(f"| Inputs, outputs, logs, benchmarks of non-exempt rules | {c.decls} | {c.decls_documented} | "
+               f"{c.decls_unreadable} with a path not readable statically, {c.decls_warned} read with a warning |")
     out.append(f"| Overrides | {c.overrides} | {c.overrides_documented} | |")
     return "\n".join(out).rstrip("\n") + "\n"
 

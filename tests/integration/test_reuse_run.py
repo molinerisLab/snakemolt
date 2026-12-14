@@ -239,3 +239,49 @@ rule settings:
     p.commit()
     p.snakemake("par", "settings")
     assert "Nothing to be done" in p.snakemake("par", "-n", "settings").stdout
+
+
+DIR_RULE = """
+rule make_dir:
+    output: {wrap}("results/dir/out")
+    shell: "mkdir -p {{output}} && echo hi > {{output}}/a.txt"
+"""
+
+
+def test_directory_output_without_metadata_is_not_recreated_empty(example):
+    # An empty copy of the directory, with the parent's mtime, looked complete to Snakemake.
+    p = example
+    p.append("workflow/rules/count.smk", DIR_RULE.format(wrap="directory"))
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/dir/out", "--drop-metadata")
+    out = p.sm("derive", "par", "kid", "--copy").stdout
+    assert "stay behind" in out and "0 metadata records" in out
+    assert not (p.root / "results/kid/results/dir").exists()
+    assert jobs(p.snakemake("kid", "-n", "results/dir/out")) == ["make_dir"]
+
+
+def test_stale_records_are_not_copied(example):
+    p = ran_par(example)
+    p.snakemake("par", "--drop-metadata", "--forcerun", "stats_top_words")
+    p.sm("derive", "par", "kid", "--copy")
+    kid = p.root / "results/kid"
+    assert not (kid / TOP).exists() and not (kid / meta_path(TOP)).exists()
+    assert (kid / meta_path("results/count/all.counts.tsv")).is_file()
+
+
+def test_protected_directory_keeps_its_mode_and_can_be_deleted(example):
+    p = example
+    p.append("workflow/rules/count.smk", DIR_RULE.format(wrap="protected(directory") .replace('out")', 'out"))'))
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/dir/out")
+    src = p.root / "results/par/results/dir/out"
+    assert not os.access(src, os.W_OK)
+    p.sm("derive", "par", "kid", "--copy")
+    p.commit()
+    dst = p.root / "results/kid/results/dir/out"
+    assert (dst / "a.txt").is_file() and not os.access(dst, os.W_OK)
+    p.sm("delete", "kid", "--workdir")
+    assert not (p.root / "results/kid").exists()
+    assert list((p.root / "results").glob(".snakemolt-*")) == []

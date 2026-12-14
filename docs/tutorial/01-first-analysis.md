@@ -90,7 +90,7 @@ for _f in SM.override_files():
 SM.finalize()
 ```
 
-Only two lines are specific to Snakemolt: `snakemolt.setup()` at the top and `SM.finalize()` at the end. In between you write rules, includes and modules as usual. The `#:` comments document the workflow; a coming `snakemolt docs` command will turn them into reference pages.
+Snakemolt adds `snakemolt.setup()` at the top, `SM.finalize()` at the end, and a few helpers in between: `SM.targets()` for the targets, `SM.path()` for paths under `workflow/`, and the loop over `SM.override_files()` that includes the analyses' rule overrides. The rest is ordinary rules, includes and modules. The `#:` comments document the workflow; `snakemolt docs build` turns them into reference pages.
 
 Every setting the workflow reads has a default in `config/defaults.yaml`:
 

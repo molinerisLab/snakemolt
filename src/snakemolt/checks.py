@@ -28,12 +28,16 @@ class Problem:
 
 
 def _pins_in_environment(text: str) -> dict[str, str]:
-    """``snakemake`` / ``snakemolt`` pins written as ``name ==X`` (or ``snakemake-minimal``)."""
+    """``snakemake`` / ``snakemolt`` pins written as ``name ==X`` (or ``snakemake-minimal``), or
+    snakemolt installed from Git at a version tag: ``snakemolt @ git+<url>@vX``."""
     found = {}
     for name, key in (("snakemake-minimal", "snakemake"), ("snakemake", "snakemake"), ("snakemolt", "snakemolt")):
         m = re.search(rf"^\s*-\s*{re.escape(name)}\s*==\s*([^\s#]+)", text, re.M)
         if m and key not in found:
             found[key] = m.group(1)
+    m = re.search(r"""^\s*-\s*["']?snakemolt\s*@\s*git\+\S+?@v?([0-9][^\s"'#@]*)""", text, re.M)
+    if m and "snakemolt" not in found:
+        found["snakemolt"] = m.group(1)
     return found
 
 

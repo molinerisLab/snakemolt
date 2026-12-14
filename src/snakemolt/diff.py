@@ -171,8 +171,9 @@ def find_writer(project: Project, path: str) -> Trace:
 def trace(project: Project, path: str) -> str:
     t = find_writer(project, path)
     wd = project.workdir(t.analysis)
-    exists = (wd / t.output).exists()
-    out = [f"{t.label()}" + ("" if exists else "  (the file does not exist now)")]
+    path = wd / t.output
+    now = "" if path.exists() else "  (a broken link now)" if path.is_symlink() else "  (the file does not exist now)"
+    out = [f"{t.label()}{now}"]
     if t.record is None:
         if t.metadata:
             out.append(

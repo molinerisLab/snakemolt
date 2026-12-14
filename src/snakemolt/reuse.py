@@ -260,38 +260,44 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path]]:
     current metadata record; for an output without one it only logs "missing metadata" and
     keeps the file. A record is current if Snakemake's format is current, the output is complete
     and its mtime is still the one the record stored. Reuse transfers the outputs that have a
-    current record, the files inside
-    a directory() output that has one, and the logs a record lists. Everything else stays behind:
-    if it is an output, the child's run rebuilds it. Benchmarks have no records and stay behind.
+    current record, their metadata records, the files inside a directory() output that has one,
+    and the logs a record lists. Everything else stays behind: if it is an output, the child's run
+    rebuilds it. Benchmarks have no records and stay behind. Only the directories that hold
+    something transferred, and directory() outputs with a current record, are created.
     """
-    metadata = dict(runs.metadata_records(wd))
-    if len(metadata) != inv.metadata_records or any(p.parts[0] == ".snakemake" for p in inv.links):
+    entries = list(runs.metadata_entries(wd))
+    if len(entries) != inv.metadata_records or any(p.parts[0] == ".snakemake" for p in inv.links):
         raise SnakemoltError(
             f"Cannot reuse results/{wd.name}: some of its Snakemake metadata records are unreadable "
             "or are links. Rebuild the parent's outputs, or derive without --reuse-results."
         )
     current = _record_format()
-    ok = {path for path, rec in metadata.items()
+    ok = {path for _f, path, rec in entries
           if not rec.get("incomplete")
           and (current is None or (rec.get("record_format_version") or 0) >= current)
           and _unchanged(wd / path, rec)}
-    logs = {x for path in ok for x in (metadata[path].get("log") or []) if isinstance(x, str)}
+    ok_records = {f.relative_to(wd) for f, path, _rec in entries if path in ok}
+    logs = {x for _f, path, rec in entries if path in ok
+            for x in (rec.get("log") or []) if isinstance(x, str)}
 
     def keep(rel: Path) -> bool:
+        if rel.parts[0] == ".snakemake":
+            return rel in ok_records
         name = rel.as_posix()
-        return (rel.parts[0] == ".snakemake" or name in ok or name in logs
-                or any(d.as_posix() in ok for d in rel.parents))
+        return name in ok or name in logs or any(d.as_posix() in ok for d in rel.parents)
 
-    kept = Inventory(dirs=list(inv.dirs), metadata_records=inv.metadata_records, records=list(inv.records))
+    kept = Inventory(metadata_records=len(ok_records), records=list(inv.records))
     left: list[Path] = []
     for rel in inv.files:
         if keep(rel):
             kept.files.append(rel)
             kept.bytes += (wd / rel).stat().st_size
-        else:
+        elif rel.parts[0] != ".snakemake":  # a record whose output stays behind is dropped
             left.append(rel)
     for rel in inv.links:
         (kept.links if keep(rel) else left).append(rel)
+    needed = {d for rel in kept.files + kept.links for d in rel.parents}
+    kept.dirs = [d for d in inv.dirs if d in needed or d.as_posix() in ok]
     return kept, left
 
 
@@ -399,6 +405,7 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
             shutil.copy2(src, inherited / src.name)
     for rel in sorted(inv.dirs, key=lambda r: len(r.parts), reverse=True):  # deepest first
         keep_times(parent_wd / rel, stage / rel)
+        shutil.copymode(parent_wd / rel, stage / rel)  # protected(directory()) stays read-only
     info = {
         "method": method,
         "files": len(inv.files),

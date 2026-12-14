@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import sys
 import tempfile
 import time
@@ -64,8 +65,8 @@ def decode_record_name(parts: list[str]) -> str:
     return base64.urlsafe_b64decode(joined.encode()).decode()
 
 
-def metadata_records(workdir: Path, since: float | None = None):
-    """Yield (output path, record) from ``.snakemake/metadata``, newer than ``since`` if given."""
+def metadata_entries(workdir: Path, since: float | None = None):
+    """Yield (record file, output path, record) from ``.snakemake/metadata``, newer than ``since`` if given."""
     root = Path(workdir) / ".snakemake" / "metadata"
     if not root.is_dir():
         return
@@ -81,7 +82,13 @@ def metadata_records(workdir: Path, since: float | None = None):
             except (ValueError, OSError):
                 continue
             if isinstance(rec, dict):
-                yield out, rec
+                yield full, out, rec
+
+
+def metadata_records(workdir: Path, since: float | None = None):
+    """Yield (output path, record) from ``.snakemake/metadata``, newer than ``since`` if given."""
+    for _file, out, rec in metadata_entries(workdir, since):
+        yield out, rec
 
 
 def incomplete_outputs(workdir: Path) -> list[str]:
@@ -263,17 +270,43 @@ class RunRecorder:
         return {"files": files, "rules": rules}
 
     def _planned_outputs(self) -> set[str] | None:
-        """Outputs of the jobs this run scheduled (checkpoint jobs included), None if unknown.
+        """Outputs of the jobs this run has scheduled so far, None if unknown.
 
         Snakemake lets runs with disjoint outputs share a working directory, and a run with
         --no-hooks records nothing: a write that falls in this run's time window is this
-        run's only if one of its own jobs produces that file.
+        run's only if one of its own jobs produces that file. A finished checkpoint leaves
+        the DAG when Snakemake re-evaluates it, so the run unions the outputs planned at
+        ``onstart`` with those planned at the end.
         """
         dag = getattr(self.workflow, "dag", None) or getattr(self.workflow, "_dag", None)
         try:
             return {str(f) for job in dag.needrun_jobs(exclude_finished=False) for f in job.output}
         except Exception:
             return None
+
+    def _foreign_locks(self) -> bool:
+        """Whether ``.snakemake/locks`` holds a lock that is not this run's own."""
+        d = self._workdir() / ".snakemake" / "locks"
+        if not d.is_dir():
+            return False
+        own = getattr(getattr(self.workflow, "persistence", None), "_lockfile", None)
+        own = {os.path.abspath(f) for f in own.values()} if isinstance(own, dict) else set()
+        return any(os.path.abspath(f) not in own for f in d.iterdir())
+
+    def _still_running(self, rec: dict) -> bool:
+        """A record left 'running' belongs to a live run if its process exists. On another
+        machine (a shared filesystem), or for a record without a process id, a lock held by
+        another Snakemake run means it may still be running."""
+        pid = rec.get("pid")
+        if isinstance(pid, int) and rec.get("host") == socket.gethostname():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            except OSError:  # e.g. EPERM: a process we may not signal exists
+                return True
+            return True
+        return self._foreign_locks()
 
     def close_interrupted(self) -> None:
         """Close records left 'running' by a killed run, attributing only evidenced outputs."""
@@ -284,11 +317,14 @@ class RunRecorder:
                 rec = load_record(p)
             except Exception:
                 continue
-            if rec.get("outcome") != "running":
+            if rec.get("outcome") != "running" or self._still_running(rec):
                 continue
             start = rec.get("start_fs", rec.get("start_epoch"))
+            planned = rec.pop("planned_outputs", None)
             if start is not None:
-                rec["writers"] = writers_since(self._workdir(), start, end=self._start_fs, touch=rec.get("mode") == "touch")
+                writers = writers_since(self._workdir(), start, end=self._start_fs, touch=rec.get("mode") == "touch")
+                rec["writers"] = writers if not isinstance(planned, list) else [
+                    w for w in writers if w["path"] in set(planned)]
             rec["outcome"] = "interrupted"
             rec["closed_by"] = self.record.get("id") if self.record else None
             rec["end"] = None
@@ -320,6 +356,8 @@ class RunRecorder:
             "id": rid,
             "analysis": ctx.name,
             "outcome": "running",
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
             "start": _iso(self._start),
             "start_epoch": self._start,
             "start_fs": self._start_fs,
@@ -358,6 +396,9 @@ class RunRecorder:
             "snakemake_log": [str(x) for x in (log if isinstance(log, (list, tuple)) else [log] if log else [])],
             "writers": [],
         }
+        self._planned_start = self._planned_outputs()
+        if self._planned_start is not None:  # removed when the run ends: used to close a killed run
+            self.record["planned_outputs"] = sorted(self._planned_start)
         self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"))
         for i, module in enumerate(modules):
             if module["dirty"]:
@@ -374,6 +415,10 @@ class RunRecorder:
             patch = gitutil.patch(root)
             if patch:
                 info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
+                for u in patch["untracked"]:
+                    if u.get("repository"):
+                        print(f"Snakemolt: {root}/{u['path']} is an untracked Git repository; "
+                              "its files are not in the run's patch.", file=sys.stderr)
                 if patch["truncated"]:
                     print(f"Snakemolt: patch for {root} exceeds 5 MiB. Changes cannot be restored.", file=sys.stderr)
                 elif patch["data"]:
@@ -392,7 +437,9 @@ class RunRecorder:
         writers = writers_since(
             self._workdir(), self.record["start_fs"], end=fs_now(self._workdir()), touch=self.record["mode"] == "touch"
         )
-        planned = self._planned_outputs()
+        start, end_ = getattr(self, "_planned_start", None), self._planned_outputs()
+        planned = None if start is None and end_ is None else (start or set()) | (end_ or set())
+        self.record.pop("planned_outputs", None)
         self.record["writers"] = writers if planned is None else [w for w in writers if w["path"] in planned]
         _write(self.path, self.record)
 

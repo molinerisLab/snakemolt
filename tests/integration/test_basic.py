@@ -1,3 +1,4 @@
+import os
 import pytest
 
 pytestmark = pytest.mark.integration
@@ -104,3 +105,31 @@ def test_touch_run_marks_outputs_unknown(example):
     rec = p.records("a")[-1]
     assert rec["mode"] == "touch"
     assert rec["writers"] and all(w["state"] == "unknown" for w in rec["writers"])
+
+
+def test_restore_after_a_clone(example, tmp_path):
+    import subprocess
+
+    from .conftest import Proj
+
+    p = example
+    p.sm("new", "a")
+    p.commit()
+    p.sm("derive", "a", "b")
+    p.sm("override", "b", "count_words")
+    p.commit()
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(p.root), str(clone)], check=True)
+    q = Proj(clone)
+    for r in (q.sm("run", "a", "-n", check=False), q.sm("new", "a", check=False)):
+        assert r.returncode == 2 and "snakemolt restore a" in r.stderr
+    assert q.sm("restore", "a").stdout.startswith("Created results/a/:")
+    out = q.sm("restore").stdout
+    assert out.startswith("Created results/b/:")
+    assert os.readlink(clone / "results/b/modifications.smk") == "../../workflow/rules/b.smk"
+    assert "count_words_b" in q.snakemake("b", "-n").stdout
+    (clone / "results/a/config.yaml").unlink()
+    assert "Added missing links in results/a/ (config.yaml)" in q.sm("restore").stdout
+    assert q.sm("restore").stdout.startswith("Every analysis already has")
+    assert q.sm("restore", "nope", check=False).returncode == 2
+    assert q.sm("check").returncode == 0

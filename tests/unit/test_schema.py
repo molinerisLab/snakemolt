@@ -70,3 +70,31 @@ def test_validation_never_injects_defaults(make_project):
     cfg = {}
     validate(cfg, compose(p))
     assert cfg == {}
+
+
+def test_draft7_definitions_refs_still_resolve(make_project):
+    p = make_project({
+        "workflow/schemas/config.schema.yaml": PROJECT_SCHEMA,
+        "workflow/modules/align/workflow/schemas/config.schema.yaml": """
+definitions:
+  aligner: {enum: [star, bwa]}
+properties:
+  align:
+    type: object
+    properties:
+      aligner: {$ref: "#/definitions/aligner"}
+""",
+    })
+    schema = compose(p)
+    assert "aligner" in schema["definitions"] and "$defs" not in schema
+    assert problems({"DGE": {"fdr": 0.1, "tools": []}, "align": {"aligner": "star"}}, schema) == []
+    assert problems({"DGE": {"fdr": 0.1, "tools": []}, "align": {"aligner": "x"}}, schema)[0].startswith("invalid /align/aligner")
+
+
+def test_environment_pins_read_a_git_tag():
+    from snakemolt.checks import _pins_in_environment
+
+    text = ('  - snakemake-minimal ==9.27.2\n  - pip:\n'
+            '      - "snakemolt @ git+https://github.com/o/snakemolt@v0.1.0.dev0"\n')
+    assert _pins_in_environment(text) == {"snakemake": "9.27.2", "snakemolt": "0.1.0.dev0"}
+    assert _pins_in_environment("  - snakemolt @ git+ssh://git@host/o/s.git@v1.2\n") == {"snakemolt": "1.2"}
