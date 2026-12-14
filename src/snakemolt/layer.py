@@ -175,9 +175,9 @@ class Context:
         and ``input: rules.R.output`` names R as the producer outright. So the replaced rules
         are removed from the rules Snakemake schedules, and references to them are rebound:
         ``ruleorder`` and ``localrules`` entries name the newest version instead, inputs pinned
-        to a replaced rule go back to the ordinary search for a producer, and a replaced rule's
-        name on the command line (``-R count_words``) means the newest version. ``rules.R``
-        still works in ``params:`` or ``run:`` code.
+        to a replaced rule are pinned to the newest version (see ``_rebind_input``), and a
+        replaced rule's name on the command line (``-R count_words``) means the newest version.
+        ``rules.R`` in ``params:``, ``run:`` or input functions still gives R's own paths.
         """
         wf = self.workflow
         newest = {}
@@ -193,13 +193,14 @@ class Context:
                 f"This Snakemake version does not expose {e.name!r}, which Snakemolt needs to apply "
                 "rule overrides; use the Snakemake version the project pins."
             ) from None
+        replaced = {name: registry[name] for name in newest if name in registry}
         for name in newest:
             registry.pop(name, None)
         wf._rules = _RuleRegistry(registry, newest)
         for rule in wf.rules:
             for item, dep in list(rule.dependencies.items()):
                 if dep in newest:
-                    del rule.dependencies[item]
+                    _rebind_input(rule, item, replaced.get(dep), registry[newest[dep]])
         order[:] = [list(dict.fromkeys(newest.get(n, n) for n in clause)) for clause in order]
         for name in newest.keys() & local:
             local.discard(name)
@@ -223,6 +224,45 @@ class Context:
                     self.workflow.get_rule(v.name).basedir = basedir
                 except Exception:
                     continue
+
+
+def _rebind_input(rule, item, old, new) -> None:
+    """Pin ``rule``'s input ``item``, taken from ``rules.<old>.output``, to the override ``new``.
+
+    If ``new`` still writes that path, only the pin changes. If it moved the output, the input
+    follows it: to the output of the same name, else at the same position when ``new`` has as
+    many outputs as ``old``. Anything else has no clear match and is refused.
+    """
+    if item is None or old is None or any(str(o) == str(item) for o in new.output):
+        rule.dependencies[item] = new.name
+        return
+    index = next((i for i, o in enumerate(old.output) if str(o) == str(item)), None)
+    name = next((n for n, (i, end) in old.output._names.items() if end is None and i == index), None)
+    target = None
+    if name is not None and name in new.output._names and new.output._names[name][1] is None:
+        target = new.output[new.output._names[name][0]]
+    elif index is not None and len(new.output) == len(old.output):
+        target = new.output[index]
+    if target is None:
+        raise SnakemoltError(
+            f"Rule '{rule.name}' takes {item} from rules.{old.name}.output, but override "
+            f"'{new.name}' changes {old.name}'s outputs and no output of '{new.name}' clearly "
+            f"stands for it. Give the output the same name in both rules (output: name=...), or "
+            f"keep the number of outputs."
+        )
+    from snakemake.io import IOFile, AnnotatedString
+
+    flagged = AnnotatedString(str(target))
+    own = {k: v for k, v in getattr(item, "flags", {}).items() if k not in getattr(old.output[index], "flags", {})}
+    flagged.flags.update({**getattr(target, "flags", {}), **own})
+    moved = IOFile(flagged, rule=rule)
+    del rule.dependencies[item]
+    rule.dependencies[moved] = new.name
+    for j, x in enumerate(rule.input):
+        if str(x) == str(item):
+            list.__setitem__(rule.input, j, moved)
+    for n, (start, end) in list(rule.input._names.items()):
+        rule.input._set_name(n, start, end)
 
 
 def setup(workflow, config: dict, *, input_manifest: Callable | None = None,

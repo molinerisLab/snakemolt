@@ -163,6 +163,9 @@ def writers_since(workdir: Path, start: float, end: float | None = None, touch: 
         out.append({
             "path": path,
             "rule": rec.get("rule"),
+            # Snakemake gives every output of one job the same job_hash: it groups the outputs
+            # (as a string: YAML would round a large integer in some readers)
+            "job": None if rec.get("job_hash") is None else str(rec["job_hash"]),
             "state": state,
             "metadata_sha256": metadata_digest(rec),
             "output_stamp": output_stamp(workdir / path),

@@ -263,7 +263,8 @@ def _unchanged(path: Path, rec: dict) -> bool:
 
 
 # Why a file stays behind, in the order the notes are printed.
-NO_METADATA, UNRECORDED, TOUCHED, DOWNSTREAM = "no-metadata", "unrecorded", "touched", "downstream"
+NO_METADATA, UNRECORDED, TOUCHED, SIBLING, DOWNSTREAM = (
+    "no-metadata", "unrecorded", "touched", "sibling", "downstream")
 
 
 def _claims(wd: Path) -> dict[str, dict]:
@@ -275,6 +276,20 @@ def _claims(wd: Path) -> dict[str, dict]:
             f"Cannot reuse results/{wd.name}: damaged run record ({e}). "
             "Fix or remove the bad record, or derive without --reuse-results."
         ) from None
+
+
+def _jobs(wd: Path) -> list[set[str]]:
+    """The outputs of each job, as the latest run records claim them.
+
+    A writer names its Snakemake job; a writer of a record written before that is grouped with
+    every output its rule wrote in the same run, which can only put more files together.
+    """
+    groups: dict[tuple, set[str]] = {}
+    for record, _rec, w, _inherited in runs.latest_writers(wd):
+        job = w.get("job")
+        key = (record, "job", job) if job is not None else (record, "rule", w.get("rule"))
+        groups.setdefault(key, set()).add(w["path"])
+    return list(groups.values())
 
 
 def _verdict(wd: Path, path: str, rec: dict, claim: dict | None, current: int | None) -> str | None:
@@ -341,8 +356,8 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]
     Snakemake reruns a job for changed params, code or input only when the output has a
     current metadata record; for an output without one it only logs "missing metadata" and
     keeps the file. Reuse transfers an output only if its record is current and a run record
-    vouches for it (see ``_verdict``), and only if nothing it was made from stays behind (see
-    ``_downstream``). With such an output go its metadata record, the files inside it if it is
+    vouches for it (see ``_verdict``), only if no other output of its job stays behind (see
+    ``_jobs``), and only if nothing it was made from stays behind (see ``_downstream``). With such an output go its metadata record, the files inside it if it is
     a directory(), and the logs its record lists. Everything else stays behind: if it is an
     output, the child's run rebuilds it. Benchmarks have no records and stay behind. Only the
     directories that hold something transferred, and transferred directory() outputs, are created.
@@ -369,6 +384,14 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]
     behind = {path for path, why in verdicts.items() if why is not None}
     behind |= {rel.as_posix() for rel in inv.files + inv.links
                if rel.parts[0] != ".snakemake" and not under(rel.as_posix(), recorded)} - logs_of(ok)
+    # Snakemake checks a job's params, code and input only if every output has a record: one
+    # output without usable evidence leaves the job's other outputs looking current.
+    for outputs in _jobs(wd):
+        if outputs - ok:
+            for path in outputs & ok:
+                verdicts[path] = SIBLING
+                ok.discard(path)
+                behind.add(path)
     for path in _downstream(wd, entries, ok, behind):
         verdicts[path] = DOWNSTREAM
         ok.discard(path)
@@ -422,6 +445,9 @@ def _left_notes(left: dict[str, list[Path]]) -> list[str]:
                      "child's run rebuilds them."),
         TOUCHED: ("of jobs last run with --touch stay behind",
                   "--touch updated their metadata without producing content, so the child's run rebuilds them."),
+        SIBLING: ("of jobs with another output that stays behind also stay behind",
+                  "Snakemake checks a job only when all its outputs have current metadata, so the "
+                  "child's run rebuilds them."),
         DOWNSTREAM: ("made from files that stay behind also stay behind",
                      "the child's run rebuilds them from the rebuilt files."),
     }

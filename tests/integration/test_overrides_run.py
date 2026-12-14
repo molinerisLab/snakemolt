@@ -141,3 +141,91 @@ rule downstream:
     p.snakemake("par", "results/down.txt")
     assert p.read("results/kid/results/down.txt").strip() == "7"
     assert p.read("results/par/results/down.txt").strip() == "3"
+
+
+PRODUCER = """
+rule upstream:
+    output: "results/first.txt"
+    params: n=3
+    shell: "echo {params.n} > {output}"
+
+rule downstream:
+    input: rules.upstream.output
+    output: "results/second.txt"
+    shell: "cat {input} > {output}"
+"""
+
+
+def override_upstream(p, extra=""):
+    p.write("workflow/rules/kid.smk", "#: @module: kid\n\n#: @summary: n 7\n"
+            "use rule upstream as upstream_kid with:\n    params:\n        n=7\n" + extra)
+    p.sm("restore")
+    p.commit()
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_rule_reference_follows_an_override_that_moves_the_output(example, reuse):
+    p = example
+    p.append("workflow/rules/count.smk", PRODUCER)
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/second.txt")
+    p.sm("derive", "par", "kid", *(["--copy"] if reuse else []))
+    override_upstream(p, '    output:\n        "results/changed.txt"\n')
+    p.snakemake("kid", "-F", "results/second.txt")
+    assert p.read("results/kid/results/second.txt").strip() == "7"
+    assert p.read("results/par/results/second.txt").strip() == "3"
+
+
+def test_rule_reference_keeps_the_override_against_a_competing_producer(example):
+    p = example
+    p.append("workflow/rules/count.smk", PRODUCER + """
+rule alternative:
+    output: "results/first.txt"
+    shell: "echo 11 > {output}"
+
+ruleorder: alternative > upstream
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    override_upstream(p)
+    p.snakemake("par", "results/second.txt")
+    p.snakemake("kid", "results/second.txt")
+    assert p.read("results/par/results/second.txt").strip() == "3"
+    assert p.read("results/kid/results/second.txt").strip() == "7"
+
+
+def test_rule_reference_to_an_override_with_other_outputs_is_refused(example):
+    p = example
+    p.append("workflow/rules/count.smk", PRODUCER)
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    override_upstream(p, '    output:\n        "results/x.txt",\n        "results/y.txt"\n')
+    r = p.snakemake("kid", "-n", "results/second.txt", check=False)
+    assert r.returncode != 0
+    out = r.stdout + r.stderr  # Snakemake prints workflow errors to stdout
+    assert "Rule 'downstream' takes results/first.txt from rules.upstream.output" in out and "upstream_kid" in out
+    assert not (p.root / "results/kid/results/x.txt").exists()
+
+
+def test_rule_reference_follows_a_moved_output_by_name(example):
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule upstream:
+    output: small="results/small.txt", big="results/big.txt"
+    params: n=3
+    shell: "echo {params.n} > {output.small}; echo 100 > {output.big}"
+
+rule downstream:
+    input: rules.upstream.output.small
+    output: "results/second.txt"
+    shell: "cat {input} > {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    override_upstream(p, '    output:\n        big="results/kid_big.txt",\n        small="results/kid_small.txt"\n')
+    p.snakemake("kid", "results/second.txt")
+    assert p.read("results/kid/results/second.txt").strip() == "7"

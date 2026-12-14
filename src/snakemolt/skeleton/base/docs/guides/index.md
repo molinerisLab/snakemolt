@@ -9,7 +9,8 @@ transfer would copy. Reuse transfers each output that has a current Snakemake
 metadata record (complete, and the file unchanged since Snakemake wrote the
 record) and that a Snakemolt run record claims as really written: not by
 `--touch`, by a run with `--no-hooks`, or by a run that was killed. It also
-needs everything the output was made from to be transferred. With each output
+needs the other outputs of the same job, and everything the output was made
+from, to be transferred. With each output
 go the logs its record lists. Other files stay behind, benchmark files among
 them, and so does everything made from them: the child's run rebuilds the
 ones that are outputs.
@@ -24,7 +25,9 @@ directories: upgrading Snakemolt does not separate existing hard links.
 An analysis's override replaces the shared rule in that analysis. Snakemake
 never falls back to the shared rule, even when an input of the override is
 missing: the run stops instead. An input given as `rules.<shared rule>.output`
-gets the override's output.
+gets the override's output, even when the override writes it to another path
+(matched by output name, else by position). If no output of the override
+clearly matches, the run stops before it starts.
 
 ## What triggers a rerun
 

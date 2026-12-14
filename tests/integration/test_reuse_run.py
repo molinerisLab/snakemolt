@@ -410,3 +410,51 @@ def test_unrecorded_touch_stays_behind(example):
     assert f"without a matching run record stay behind ({TOP})" in out
     assert_same_results(p, TOP)
     assert len(p.read(f"results/reused/{TOP}").splitlines()) == 3
+
+
+PAIR = """
+rule make_pair:
+    output: a="results/pair/a", b="results/pair/b"
+    params: n=config["stats"]["top_n"]
+    shell: "echo {params.n} > {output.a}; cp {output.a} {output.b}"
+
+rule final_pair:
+    input: "results/pair/b"
+    output: "results/pair/final"
+    shell: "cp {input} {output}"
+"""
+
+
+@pytest.mark.parametrize("method", ["--copy", "--hardlink"])
+@pytest.mark.parametrize("target", ["results/pair/final", "results/pair/b"])
+def test_outputs_of_a_job_whose_other_output_lacks_metadata_stay_behind(example, method, target):
+    # Snakemake checks a job's params only if every output has a record: with a's gone, a reused b
+    # (and final, made from it) looked current although the child's top_n changed.
+    p = example
+    p.append("workflow/rules/count.smk", PAIR)
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/pair/final")
+    p.snakemake("par", "--cleanup-metadata", "results/pair/a")
+    out = derive_reused_and_clean(p, "par", method, "stats: {top_n: 2}\n", targets=[target])
+    assert "of jobs with another output that stays behind also stay behind (results/pair/b" in out
+    assert p.read(f"results/reused/{target}").strip() == "2"
+    assert_same_results(p, target)
+
+
+def test_outputs_of_older_records_stay_behind_with_the_rule_s_other_outputs(example):
+    # Records written before writers named their job: every output a rule wrote in that run counts
+    # as one job.
+    p = example
+    p.append("workflow/rules/count.smk", PAIR)
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/pair/final")
+    for rec in (p.root / "results/par/.runs").glob("*.yaml"):
+        data = yamlio.load(rec)
+        for w in data["writers"]:
+            w.pop("job", None)
+        rec.write_text(yamlio.dumps(data))
+    p.snakemake("par", "--cleanup-metadata", "results/pair/a")
+    derive_reused_and_clean(p, "par", "--copy", "stats: {top_n: 2}\n", targets=["results/pair/final"])
+    assert p.read("results/reused/results/pair/final").strip() == "2"
