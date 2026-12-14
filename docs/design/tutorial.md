@@ -5,7 +5,7 @@
 > - The site's dependencies are in `docs/requirements.txt`, not a `docs` extra in `pyproject.toml`. CI has its own `tutorial.yml` and leaves `ci.yml` alone. Both choices avoid editing files the template build was changing at the same time; they can be merged later.
 > - One workflow file instead of two: `tutorial.yml` runs the tutorial on Ubuntu and macOS, builds the site, and deploys to Pages only from `main` once both runs pass, so a broken tutorial is never published.
 > - `delete` already works, so chapter 4 covers it; `coming-soon.md` lists reuse, promote, diff/trace and docs.
-> - Console blocks render as plain text. Pygments' console lexer takes output lines starting with `# ` (YAML comments, `show-config` headers) for root prompts and colours them like commands.
+> - **Page format (changed 2026-12-14, at Alessandro's request):** commands go in their own ```` ```bash ```` blocks, with no `$` prompt and a copy button, one command per block except `git add` + `git commit`. What a block prints goes in the ```` ```output ```` block right after it. Output blocks are labelled "Output", dimmed, and have no copy button (`docs/stylesheets/extra.css`). Each step starts with a sentence saying what it does. This replaces the ```` ```console ```` blocks of the plan, which mixed commands and output and couldn't be copied cleanly. (Pygments' console lexer also coloured output lines starting with `# ` as commands.)
 > - The runner sets `LC_ALL=C` and its own Git identity and config, so output doesn't depend on the machine.
 
 ## Context

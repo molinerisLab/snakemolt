@@ -1,0 +1,23 @@
+/* ```output blocks: what the command above prints. Labelled, dimmer, and without a copy
+   button, so that copying only ever picks up commands. */
+.language-output pre {
+  margin-top: -0.4em;
+}
+.language-output pre > code {
+  border-left: 0.2rem solid var(--md-default-fg-color--lighter);
+  color: var(--md-default-fg-color--light);
+}
+.language-output pre > code::before {
+  content: "Output";
+  display: block;
+  margin-bottom: 0.6em;
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--md-default-fg-color--lighter);
+}
+.language-output .md-code__nav,
+.language-output .md-clipboard {
+  display: none;
+}

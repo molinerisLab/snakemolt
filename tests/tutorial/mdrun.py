@@ -2,16 +2,17 @@
 
 What a page may contain:
 
-- A ```` ```console ```` block: lines starting with ``$ `` are commands, and the lines after a
-  command are its expected output. A line that is just ``...`` matches any number of lines;
-  ``...`` inside a line matches any text. A command with no expected lines is only run, and
-  its output is not checked. ``cd DIR`` on its own line changes the directory for the commands
-  that follow.
-- A fenced block with ``title="path"`` (any language but console): the reader puts that
-  content in the file, so the runner writes it there, relative to the current directory.
+- A ```` ```bash ```` block: commands the reader copies and runs, one per line, with no prompt.
+  Empty lines and ``#`` comments are ignored; a line ending in ``\\`` continues on the next.
+  ``cd DIR`` on a line of its own changes the directory for the commands that follow.
+- An ```` ```output ```` block after a bash block: what that block prints. A line that is
+  just ``...`` matches any number of lines; ``...`` inside a line matches any text. A bash
+  block with no output block is only run, and its output is not checked.
+- A fenced block with ``title="path"`` (any other language): the reader puts that content in
+  the file, so the runner writes it there, relative to the current directory.
 - Other fenced blocks are only shown.
-- ``<!-- tutorial: fails -->`` before a console block: its commands must exit non-zero.
-- ``<!-- tutorial: skip -->`` before a block: not run.
+- ``<!-- tutorial: fails -->`` before a bash block: its commands must exit non-zero.
+- ``<!-- tutorial: skip -->`` before a block: not run (for example, installation steps).
 - ``<!-- tutorial: not-tested -->`` anywhere in a page: the whole page is skipped.
 """
 
@@ -25,20 +26,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ELLIPSIS = "..."
+SHELLS = ("bash", "sh", "shell")
 _FENCE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,})(?P<info>.*)$")
 _DIRECTIVE = re.compile(r"^\s*<!--\s*tutorial:\s*(?P<name>[\w-]+)\s*-->\s*$")
 _TITLE = re.compile(r'title="(?P<title>[^"]+)"')
 
 
 @dataclass
-class Command:
-    cmd: str
-    expected: list[str]
-    line: int  # 1-based line of the command in the page
-    out_start: int  # 0-based index of the first expected-output line in the page
-    out_end: int  # 0-based index one past the last expected-output line
-    indent: str = ""
+class Commands:
+    cmds: list[str]
+    line: int  # 1-based line of the block's first command in the page
     fails: bool = False
+    expected: list[str] | None = None  # None: output not checked
+    out_start: int = 0  # 0-based index of the first line of the output block's body
+    out_end: int = 0  # 0-based index one past its last line
+    indent: str = ""
 
 
 @dataclass
@@ -64,6 +66,7 @@ def parse(path: Path) -> Page:
     lines = Path(path).read_text().splitlines()
     page = Page(Path(path))
     directive = None
+    last: Commands | None = None  # the bash block an output block would belong to
     i = 0
     while i < len(lines):
         m = _DIRECTIVE.match(lines[i])
@@ -90,13 +93,22 @@ def parse(path: Path) -> Page:
             raise ValueError(f"{path}:{i + 1}: code block is never closed")
         body = [_dedent(line, indent) for line in lines[start:end]]
         lang = info.split()[0] if info else ""
-        if directive != "skip":
-            if lang == "console":
-                page.steps.extend(_commands(body, start, indent, fails=directive == "fails", path=path))
-            else:
-                t = _TITLE.search(info)
-                if t:
-                    page.steps.append(WriteFile(t["title"], "\n".join(body) + "\n", i + 1))
+        if lang == "output":
+            if directive != "skip":
+                if last is None:
+                    raise ValueError(f"{path}:{i + 1}: output block without a bash block before it")
+                last.expected, last.out_start, last.out_end, last.indent = body, start, end, indent
+            last = None
+        elif directive == "skip":
+            last = None
+        elif lang in SHELLS:
+            last = Commands(_command_lines(body), start + 1, fails=directive == "fails")
+            page.steps.append(last)
+        else:
+            t = _TITLE.search(info)
+            if t:
+                page.steps.append(WriteFile(t["title"], "\n".join(body) + "\n", i + 1))
+            last = None
         directive = None
         i = end + 1
     return page
@@ -106,18 +118,16 @@ def _dedent(line: str, indent: str) -> str:
     return line[len(indent):] if line.startswith(indent) else line.lstrip()
 
 
-def _commands(body: list[str], first: int, indent: str, fails: bool, path) -> list[Command]:
-    cmds: list[Command] = []
-    for k, line in enumerate(body):
-        if line.startswith("$ "):
-            if cmds:
-                cmds[-1].out_end = first + k
-            cmds.append(Command(line[2:], [], first + k + 1, first + k + 1, first + k + 1, indent, fails))
-        elif not cmds:
-            raise ValueError(f"{path}:{first + k + 1}: console block must start with a '$ ' command")
-        else:
-            cmds[-1].expected.append(line)
-            cmds[-1].out_end = first + k + 1
+def _command_lines(body: list[str]) -> list[str]:
+    cmds, pending = [], ""
+    for line in body:
+        if line.rstrip().endswith("\\"):
+            pending += line.rstrip()[:-1] + " "
+            continue
+        line = pending + line.lstrip() if pending else line
+        pending = ""
+        if line.strip() and not line.lstrip().startswith("#"):
+            cmds.append(line.strip())
     return cmds
 
 
@@ -191,39 +201,43 @@ class Session:
             else:
                 self._run(page, step)
 
-    def _run(self, page: Page, c: Command) -> None:
-        where = f"{page.path.name}:{c.line}"
-        words = shlex.split(c.cmd)
-        if words and words[0] == "cd":
-            if len(words) != 2:
-                raise StepFailed(f"{where}: write 'cd DIR' on a line of its own")
-            new = (self.cwd / words[1]).resolve()
-            if not new.is_dir():
-                raise StepFailed(f"{where}: cd: no such directory {words[1]}")
-            self.cwd = new
+    def _run(self, page: Page, block: Commands) -> None:
+        where = f"{page.path.name}:{block.line}"
+        output = ""
+        for cmd in block.cmds:
+            words = shlex.split(cmd)
+            if words and words[0] == "cd":
+                if len(words) != 2:
+                    raise StepFailed(f"{where}: write 'cd DIR' on a line of its own")
+                new = (self.cwd / words[1]).resolve()
+                if not new.is_dir():
+                    raise StepFailed(f"{where}: cd: no such directory {words[1]}")
+                self.cwd = new
+                continue
+            r = subprocess.run(["bash", "-c", cmd], cwd=self.cwd, env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            out = r.stdout.replace(str(self.root), ELLIPSIS)
+            if block.fails and r.returncode == 0:
+                raise StepFailed(f"{where}: `{cmd}` should fail but exited 0:\n{out}")
+            if not block.fails and r.returncode != 0:
+                raise StepFailed(f"{where}: `{cmd}` exited {r.returncode}:\n{out}")
+            output += out
+        if block.expected is None:
             return
-        r = subprocess.run(["bash", "-c", c.cmd], cwd=self.cwd, env=self.env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        output = r.stdout.replace(str(self.root), ELLIPSIS)
+        expected = normalize("\n".join(block.expected))
         actual = normalize(output)
-        if c.fails and r.returncode == 0:
-            raise StepFailed(f"{where}: `{c.cmd}` should fail but exited 0:\n{output}")
-        if not c.fails and r.returncode != 0:
-            raise StepFailed(f"{where}: `{c.cmd}` exited {r.returncode}:\n{output}")
-        if not c.expected:
-            return
-        expected = normalize("\n".join(c.expected))
         if matches(expected, actual):
             return
         if self.update:
             body = output.rstrip("\n").splitlines()
-            self.updates.setdefault(page.path, []).append((c.out_start, c.out_end, c.indent, body))
+            self.updates.setdefault(page.path, []).append((block.out_start, block.out_end, block.indent, body))
             return
+        shown = "; ".join(block.cmds)
         diff = "\n".join(difflib.unified_diff(expected, actual, "page", "actual", lineterm=""))
-        raise StepFailed(f"{where}: output of `{c.cmd}` differs from the page:\n{diff}")
+        raise StepFailed(f"{where}: output of `{shown}` differs from the page:\n{diff}")
 
     def write_updates(self) -> list[Path]:
-        """Put the real output of every mismatched command back into its page."""
+        """Put the real output of every mismatched block back into its page."""
         for path, edits in self.updates.items():
             lines = path.read_text().splitlines()
             for start, end, indent, body in sorted(edits, reverse=True):

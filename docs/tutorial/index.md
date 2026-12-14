@@ -17,26 +17,44 @@ The example workflow counts words in three short text files, so every run takes 
 
 ## Install
 
-!!! note
-    Snakemolt is not on PyPI or Bioconda yet. Install it from GitHub.
+A separate conda environment keeps Snakemolt's Snakemake version apart from any other you have. These steps use `mamba`; `micromamba` and `conda` take the same arguments.
 
-A fresh conda environment keeps the pinned Snakemake apart from any other you have:
+Create the environment:
 
+<!-- tutorial: skip -->
 ```bash
 mamba create -n snakemolt -c conda-forge -c bioconda python=3.12 git snakemake-minimal=9.27.2
+```
+
+Activate it. Do this again in every new terminal:
+
+<!-- tutorial: skip -->
+```bash
 mamba activate snakemolt
+```
+
+Install Snakemolt into it:
+
+<!-- tutorial: skip -->
+```bash
 pip install "git+https://github.com/molinerisLab/snakemolt"
 ```
 
-Check that it works:
+!!! tip "Installing from a local copy"
+    Snakemolt is not on PyPI or Bioconda yet. If you have a copy of its repository, install that instead: `pip install -e path/to/snakemolt`.
 
-```console
-$ snakemolt --version
+Check that the `snakemolt` command works:
+
+```bash
+snakemolt --version
+```
+
+```output
 snakemolt ...
 ```
 
-## Reading the commands
+## How to read the pages
 
-Lines that start with `$` are commands to type, without the `$`. The lines after a command show what it prints. A `...` stands for output that varies or doesn't matter here, such as timestamps and paths.
-
-Run every command in the same terminal, starting from an empty directory. The pages build on each other.
+- Each box with a copy button in its corner holds a command. Copy it, paste it into your terminal and press Enter.
+- The **Output** box below a command shows what you should see. A `...` stands for lines that vary, such as timestamps and paths, or that don't matter here.
+- Run everything in the same terminal, starting from an empty directory **outside** any Git repository. The pages build on each other.

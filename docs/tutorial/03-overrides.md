@@ -2,19 +2,46 @@
 
 Some variants need more than a different setting: a rule that reads another input, or an extra step. An analysis can override a shared rule in its own rule file. The shared workflow and the other analyses don't change.
 
-Derive an analysis that ignores stop words such as *the* and *a*:
+## Create the analysis
 
-```console
-$ snakemolt derive base no_stopwords
-...
-$ git add config
-$ git commit -qm "Derive no_stopwords from base"
-$ snakemolt override no_stopwords count_words
+Derive an analysis that will ignore stop words such as *the* and *a*:
+
+```bash
+snakemolt derive base no_stopwords
+```
+
+Commit it:
+
+```bash
+git add config
+git commit -qm "Derive no_stopwords from base"
+```
+
+## Override a rule
+
+Create an override of the shared rule `count_words` for `no_stopwords`:
+
+```bash
+snakemolt override no_stopwords count_words
+```
+
+```output
 Appended 'use rule count_words as count_words_no_stopwords with:' to workflow/rules/no_stopwords.smk (extends the shared rule 'count_words').
+docs/reference/ is now out of date: run 'snakemolt docs build' and commit it (CI's 'snakemolt docs check' fails until you do).
 
 Suggested commit (snakemolt never commits):
   git add workflow/rules/no_stopwords.smk && git commit -m 'no_stopwords: override count_words'
-$ cat workflow/rules/no_stopwords.smk
+```
+
+You can ignore the `docs/reference/` line in this tutorial.
+
+Look at the stub it wrote:
+
+```bash
+cat workflow/rules/no_stopwords.smk
+```
+
+```output
 #: @module: Rule overrides of analysis no_stopwords.
 
 #:
@@ -30,7 +57,7 @@ use rule count_words as count_words_no_stopwords with:
 
 The stub uses Snakemake's own `use rule ... with:`. Snakemolt includes `workflow/rules/no_stopwords.smk` only when it runs `no_stopwords` or one of its children, and it makes the overriding rule win over the shared one.
 
-Replace the stub with an override that counts words from a cleaned copy of each sample, and a new rule that makes that copy. A rule an analysis adds carries the analysis name, here `clean_no_stopwords`:
+Now fill it in. The override below makes `count_words` read a cleaned copy of each sample, and adds a rule that makes that copy. A rule an analysis adds carries the analysis name, here `clean_no_stopwords`. Replace the whole content of `workflow/rules/no_stopwords.smk` with:
 
 ```python title="workflow/rules/no_stopwords.smk"
 #: @module: Rule overrides of analysis no_stopwords.
@@ -55,24 +82,47 @@ rule clean_no_stopwords:
         "tr -s ' ' '\\n' < {input.txt} | grep -vxE 'the|a|an|and|of|is' > {output.txt}"
 ```
 
-```console
-$ git add workflow/rules
-$ git commit -qm "no_stopwords: count words without stop words"
-$ snakemolt run no_stopwords -c1
+Commit it:
+
+```bash
+git add workflow/rules
+git commit -qm "no_stopwords: count words without stop words"
+```
+
+## Run it
+
+Run `no_stopwords`. It has three more steps than `base`, one cleaning step per sample:
+
+```bash
+snakemolt run no_stopwords -c1
+```
+
+```output
 ...
 9 of 9 steps (100%) done
 ...
-$ cat results/no_stopwords/results/stats/top_words.tsv
+```
+
+Look at the result:
+
+```bash
+cat results/no_stopwords/results/stats/top_words.tsv
+```
+
+```output
 word	count
 skin	4
 rules	3
 snake	3
 ```
 
-The other analyses don't see the override. For `base`, nothing changed and there's nothing to run:
+The other analyses don't see the override. Run `base`: nothing changed for it, so there's nothing to do:
 
-```console
-$ snakemolt run base -c1
+```bash
+snakemolt run base -c1
+```
+
+```output
 ...
 Nothing to be done...
 ...

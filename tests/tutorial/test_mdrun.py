@@ -8,15 +8,26 @@ import pytest
 
 PAGE = '''# Title
 
-```console
-$ echo hello
+Say hello:
+
+```bash
+echo hello
+```
+
+```output
 hello
-$ true
+```
+
+```bash
+# a comment
+true
+echo one \\
+  two
 ```
 
 <!-- tutorial: fails -->
-```console
-$ false
+```bash
+false
 ```
 
     ```yaml title="config/x.yaml"
@@ -24,8 +35,8 @@ $ false
     ```
 
 <!-- tutorial: skip -->
-```console
-$ exit 1
+```bash
+exit 1
 ```
 
 ```text
@@ -49,21 +60,22 @@ def _session(tmp_path, update=False):
 
 def test_parse_steps(tmp_path):
     page = mdrun.parse(_page(tmp_path))
-    kinds = [(type(s).__name__, getattr(s, "cmd", getattr(s, "path", None))) for s in page.steps]
-    assert kinds == [("Command", "echo hello"), ("Command", "true"), ("Command", "false"),
-                     ("WriteFile", "config/x.yaml")]
-    hello, true, false, write = page.steps
-    assert hello.expected == ["hello"] and true.expected == [] and false.fails
-    assert write.content == "a: 1\n"
+    hello, two, false, write = page.steps
+    assert hello.cmds == ["echo hello"] and hello.expected == ["hello"] and not hello.fails
+    assert two.cmds == ["true", "echo one  two"] and two.expected is None
+    assert false.cmds == ["false"] and false.fails
+    assert isinstance(write, mdrun.WriteFile) and write.path == "config/x.yaml" and write.content == "a: 1\n"
     assert page.tested
 
 
 def test_not_tested_and_bad_pages(tmp_path):
     assert not mdrun.parse(_page(tmp_path, "<!-- tutorial: not-tested -->\n")).tested
     with pytest.raises(ValueError, match="never closed"):
-        mdrun.parse(_page(tmp_path, "```console\n$ true\n"))
-    with pytest.raises(ValueError, match="must start"):
-        mdrun.parse(_page(tmp_path, "```console\nout\n```\n"))
+        mdrun.parse(_page(tmp_path, "```bash\ntrue\n"))
+    with pytest.raises(ValueError, match="without a bash block"):
+        mdrun.parse(_page(tmp_path, "```output\nout\n```\n"))
+    with pytest.raises(ValueError, match="without a bash block"):
+        mdrun.parse(_page(tmp_path, "```bash\ntrue\n```\n```text\nx\n```\n```output\nout\n```\n"))
     with pytest.raises(ValueError, match="unknown tutorial directive"):
         mdrun.parse(_page(tmp_path, "<!-- tutorial: maybe -->\n"))
 
@@ -96,18 +108,19 @@ def test_run_page_writes_files_and_checks_output(tmp_path):
 def test_cd_and_failures_are_reported(tmp_path):
     s = _session(tmp_path)
     (s.cwd / "sub").mkdir()
-    s.run_page(mdrun.parse(_page(tmp_path, "```console\n$ cd sub\n$ pwd\n.../sub\n```\n")))
+    s.run_page(mdrun.parse(_page(tmp_path, "```bash\ncd sub\npwd\n```\n```output\n.../sub\n```\n")))
     assert s.cwd.name == "sub"
     with pytest.raises(mdrun.StepFailed, match=r"page.md:2: output of `echo no` differs"):
-        s.run_page(mdrun.parse(_page(tmp_path, "```console\n$ echo no\nyes\n```\n")))
+        s.run_page(mdrun.parse(_page(tmp_path, "```bash\necho no\n```\n```output\nyes\n```\n")))
     with pytest.raises(mdrun.StepFailed, match="exited 1"):
-        s.run_page(mdrun.parse(_page(tmp_path, "```console\n$ false\n```\n")))
+        s.run_page(mdrun.parse(_page(tmp_path, "```bash\nfalse\n```\n")))
     with pytest.raises(mdrun.StepFailed, match="should fail"):
-        s.run_page(mdrun.parse(_page(tmp_path, "<!-- tutorial: fails -->\n```console\n$ true\n```\n")))
+        s.run_page(mdrun.parse(_page(tmp_path, "<!-- tutorial: fails -->\n```bash\ntrue\n```\n")))
 
 
 def test_update_rewrites_only_mismatched_output(tmp_path):
-    text = "Intro\n\n    ```console\n    $ echo one; echo two\n    TODO\n    $ echo same\n    same\n    ```\n"
+    text = ("Intro\n\n    ```bash\n    echo one; echo two\n    ```\n\n    ```output\n    TODO\n    ```\n\n"
+            "```bash\necho same\n```\n\n```output\nsame\n```\n")
     page = _page(tmp_path, text)
     s = _session(tmp_path, update=True)
     s.run_page(mdrun.parse(page))

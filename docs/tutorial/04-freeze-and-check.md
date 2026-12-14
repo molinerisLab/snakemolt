@@ -4,13 +4,26 @@
 
 Live children are convenient while you explore. But once an analysis's results go into a figure, you want its settings to stop moving. `freeze` detaches an analysis from its parent: it keeps its current full configuration and stops following the parent.
 
-```console
-$ snakemolt freeze long_words
+Freeze `long_words`:
+
+```bash
+snakemolt freeze long_words
+```
+
+```output
 Froze 'long_words' from base: config/long_words.yaml now holds its full configuration.
 
 Suggested commit (snakemolt never commits):
   git add config/long_words.yaml config/lineage/long_words.yaml && git commit -m 'Freeze long_words'
-$ cat config/long_words.yaml
+```
+
+Look at its configuration file now:
+
+```bash
+cat config/long_words.yaml
+```
+
+```output
 # Frozen snapshot of analysis long_words, taken ... from base.
 # It holds the full configuration: defaults and parent changes no longer apply.
 # Edit it only to correct a value or to add a key that newer workflow code requires
@@ -25,11 +38,16 @@ count:
   min_length: 4
 stats:
   top_n: 3
-$ git add config
-$ git commit -qm "Freeze long_words"
 ```
 
-Now change `base` again:
+Commit it:
+
+```bash
+git add config
+git commit -qm "Freeze long_words"
+```
+
+Now change `base` again, so that `config/base.yaml` reads:
 
 ```yaml title="config/base.yaml"
 # Analysis base: only the settings that differ from config/defaults.yaml.
@@ -37,9 +55,19 @@ stats:
   top_n: 2
 ```
 
-```console
-$ git commit -qam "base: keep the top 2 words"
-$ snakemolt show-config long_words
+Commit it:
+
+```bash
+git commit -qam "base: keep the top 2 words"
+```
+
+The frozen `long_words` keeps `top_n: 3`:
+
+```bash
+snakemolt show-config long_words
+```
+
+```output
 # long_words: frozen (from base); chain: long_words
 data_dir: ../../data  # frozen snapshot
 samples: [s1, s2, s3]  # frozen snapshot
@@ -47,17 +75,31 @@ count:
   min_length: 4  # frozen snapshot
 stats:
   top_n: 3  # frozen snapshot
-$ snakemolt show-config no_stopwords
+```
+
+The live `no_stopwords` follows `base` to 2:
+
+```bash
+snakemolt show-config no_stopwords
+```
+
+```output
 ...
 stats:
   top_n: 2  # inherited from base
-$ snakemolt tree
+```
+
+`tree` marks the frozen analysis:
+
+```bash
+snakemolt tree
+```
+
+```output
 base  [last run succeeded]
 ├── long_words  [frozen, last run succeeded]
 └── no_stopwords  [last run succeeded]
 ```
-
-The frozen `long_words` keeps `top_n: 3`, while the live `no_stopwords` follows `base` to 2.
 
 !!! note "What freezing does not freeze"
     Freezing fixes an analysis's *configuration*, including the rule overrides it inherited. The shared workflow code stays shared, so a later change to a shared rule still reaches a frozen analysis. To get back the exact code a result was made with, use the Git commit in its run record.
@@ -66,12 +108,15 @@ The frozen `long_words` keeps `top_n: 3`, while the live `no_stopwords` follows 
 
 `snakemolt check` resolves every analysis's configuration, validates it against the workflow's schema, and compares it with its lineage file:
 
-```console
-$ snakemolt check
+```bash
+snakemolt check
+```
+
+```output
 All analyses resolve, validate and agree with their lineage.
 ```
 
-It catches mistakes before a run starts. Give `no_stopwords` a value the schema doesn't accept:
+It catches mistakes before a run starts. To see that, give `no_stopwords` a value the schema doesn't accept, so that `config/no_stopwords.yaml` reads:
 
 ```yaml title="config/no_stopwords.yaml"
 parent: base
@@ -80,9 +125,14 @@ stats:
   top_n: many
 ```
 
+Check again:
+
 <!-- tutorial: fails -->
-```console
-$ snakemolt check
+```bash
+snakemolt check
+```
+
+```output
 error: analysis no_stopwords: invalid /stats/top_n: 'many' is not of type 'integer'
 
 1 error(s), 0 warning(s).
@@ -90,33 +140,60 @@ error: analysis no_stopwords: invalid /stats/top_n: 'many' is not of type 'integ
 
 A run of `no_stopwords` would stop with the same message before running any rule. Undo the change:
 
-```console
-$ git checkout config/no_stopwords.yaml
-$ snakemolt check
+```bash
+git checkout config/no_stopwords.yaml
+```
+
+Check once more:
+
+```bash
+snakemolt check
+```
+
+```output
 All analyses resolve, validate and agree with their lineage.
 ```
 
 ## Delete an analysis
 
-An analysis that other live analyses inherit from can't be deleted:
+An analysis that live analyses inherit from can't be deleted. Try it with `base`:
 
 <!-- tutorial: fails -->
-```console
-$ snakemolt delete base
+```bash
+snakemolt delete base
+```
+
+```output
 snakemolt: base has live children (no_stopwords), which inherit from it. Freeze them first ('snakemolt freeze <child>') or delete them.
 ```
 
 `no_stopwords` has no children, so it can go. `--workdir` also removes its results:
 
-```console
-$ snakemolt delete no_stopwords --workdir
+```bash
+snakemolt delete no_stopwords --workdir
+```
+
+```output
 Deleted analysis 'no_stopwords': its tracked files and results/no_stopwords. Git history keeps the files.
 
 Suggested commit (snakemolt never commits):
   git add config/no_stopwords.yaml workflow/rules/no_stopwords.smk config/lineage/no_stopwords.yaml && git commit -m 'Delete analysis no_stopwords'
-$ git add -A
-$ git commit -qm "Delete analysis no_stopwords"
-$ snakemolt tree
+```
+
+Commit the deletion:
+
+```bash
+git add -A
+git commit -qm "Delete analysis no_stopwords"
+```
+
+Show what's left:
+
+```bash
+snakemolt tree
+```
+
+```output
 base  [last run succeeded]
 └── long_words  [frozen, last run succeeded]
 ```

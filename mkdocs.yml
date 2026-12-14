@@ -15,6 +15,7 @@ theme:
     - navigation.sections
     - navigation.footer
     - navigation.indexes
+    - content.code.copy
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -23,16 +24,19 @@ theme:
       scheme: slate
       toggle: {icon: material/brightness-7, name: Light mode}
 
+extra_css:
+  - stylesheets/extra.css
+
 markdown_extensions:
   - admonition
   - attr_list
   - pymdownx.details
   - pymdownx.highlight:
-      # Pygments' console lexer takes output lines starting with "# " (YAML comments,
-      # show-config headers) for root prompts and colours them as commands. Show console
-      # blocks as plain text: lines starting with "$ " are the commands.
+      pygments_lang_class: true
+      # ```output blocks show what a command prints (tests/tutorial/mdrun.py checks them):
+      # plain text, styled and labelled in stylesheets/extra.css.
       extend_pygments_lang:
-        - {name: console, lang: text}
+        - {name: output, lang: text}
   - pymdownx.inlinehilite
   - pymdownx.superfences
   - toc:
