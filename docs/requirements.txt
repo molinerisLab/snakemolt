@@ -1,0 +1,3 @@
+# Building the documentation site: mkdocs build --strict
+mkdocs>=1.6,<2
+mkdocs-material>=9.5,<10

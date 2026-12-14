@@ -10,3 +10,5 @@ dist/
 .snakemolt/
 .snakemake/
 results/
+# MkDocs build output (mkdocs build)
+site/

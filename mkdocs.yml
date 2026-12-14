@@ -1,0 +1,49 @@
+# Snakemolt's own documentation site (the tutorial). Not to be confused with
+# src/snakemolt/skeleton/base/mkdocs.yml, which `snakemolt init` writes into new projects.
+site_name: Snakemolt
+site_description: One Snakemake workflow, many related analyses side by side.
+repo_url: https://github.com/molinerisLab/snakemolt
+repo_name: molinerisLab/snakemolt
+docs_dir: docs
+exclude_docs: |
+  design/
+  requirements.txt
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.footer
+    - navigation.indexes
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/brightness-4, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/brightness-7, name: Light mode}
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.details
+  - pymdownx.highlight:
+      # Pygments' console lexer takes output lines starting with "# " (YAML comments,
+      # show-config headers) for root prompts and colours them as commands. Show console
+      # blocks as plain text: lines starting with "$ " are the commands.
+      extend_pygments_lang:
+        - {name: console, lang: text}
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Tutorial:
+      - tutorial/index.md
+      - tutorial/01-first-analysis.md
+      - tutorial/02-variants.md
+      - tutorial/03-overrides.md
+      - tutorial/04-freeze-and-check.md
+      - tutorial/coming-soon.md

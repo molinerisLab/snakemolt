@@ -1,0 +1,126 @@
+# 4. Freezing and checking
+
+## Freeze an analysis
+
+Live children are convenient while you explore. But once an analysis's results go into a figure, you want its settings to stop moving. `freeze` detaches an analysis from its parent: it keeps its current full configuration and stops following the parent.
+
+```console
+$ snakemolt freeze long_words
+Froze 'long_words' from base: config/long_words.yaml now holds its full configuration.
+
+Suggested commit (snakemolt never commits):
+  git add config/long_words.yaml config/lineage/long_words.yaml && git commit -m 'Freeze long_words'
+$ cat config/long_words.yaml
+# Frozen snapshot of analysis long_words, taken ... from base.
+# It holds the full configuration: defaults and parent changes no longer apply.
+# Edit it only to correct a value or to add a key that newer workflow code requires
+# ('snakemolt check' names them).
+frozen_from: base
+data_dir: ../../data
+samples:
+- s1
+- s2
+- s3
+count:
+  min_length: 4
+stats:
+  top_n: 3
+$ git add config
+$ git commit -qm "Freeze long_words"
+```
+
+Now change `base` again:
+
+```yaml title="config/base.yaml"
+# Analysis base: only the settings that differ from config/defaults.yaml.
+stats:
+  top_n: 2
+```
+
+```console
+$ git commit -qam "base: keep the top 2 words"
+$ snakemolt show-config long_words
+# long_words: frozen (from base); chain: long_words
+data_dir: ../../data  # frozen snapshot
+samples: [s1, s2, s3]  # frozen snapshot
+count:
+  min_length: 4  # frozen snapshot
+stats:
+  top_n: 3  # frozen snapshot
+$ snakemolt show-config no_stopwords
+...
+stats:
+  top_n: 2  # inherited from base
+$ snakemolt tree
+base  [last run succeeded]
+├── long_words  [frozen, last run succeeded]
+└── no_stopwords  [last run succeeded]
+```
+
+The frozen `long_words` keeps `top_n: 3`, while the live `no_stopwords` follows `base` to 2.
+
+!!! note "What freezing does not freeze"
+    Freezing fixes an analysis's *configuration*, including the rule overrides it inherited. The shared workflow code stays shared, so a later change to a shared rule still reaches a frozen analysis. To get back the exact code a result was made with, use the Git commit in its run record.
+
+## Check the whole project
+
+`snakemolt check` resolves every analysis's configuration, validates it against the workflow's schema, and compares it with its lineage file:
+
+```console
+$ snakemolt check
+All analyses resolve, validate and agree with their lineage.
+```
+
+It catches mistakes before a run starts. Give `no_stopwords` a value the schema doesn't accept:
+
+```yaml title="config/no_stopwords.yaml"
+parent: base
+# Settings of no_stopwords that differ from base:
+stats:
+  top_n: many
+```
+
+<!-- tutorial: fails -->
+```console
+$ snakemolt check
+error: analysis no_stopwords: invalid /stats/top_n: 'many' is not of type 'integer'
+
+1 error(s), 0 warning(s).
+```
+
+A run of `no_stopwords` would stop with the same message before running any rule. Undo the change:
+
+```console
+$ git checkout config/no_stopwords.yaml
+$ snakemolt check
+All analyses resolve, validate and agree with their lineage.
+```
+
+## Delete an analysis
+
+An analysis that other live analyses inherit from can't be deleted:
+
+<!-- tutorial: fails -->
+```console
+$ snakemolt delete base
+snakemolt: base has live children (no_stopwords), which inherit from it. Freeze them first ('snakemolt freeze <child>') or delete them.
+```
+
+`no_stopwords` has no children, so it can go. `--workdir` also removes its results:
+
+```console
+$ snakemolt delete no_stopwords --workdir
+Deleted analysis 'no_stopwords': its tracked files and results/no_stopwords. Git history keeps the files.
+
+Suggested commit (snakemolt never commits):
+  git add config/no_stopwords.yaml workflow/rules/no_stopwords.smk config/lineage/no_stopwords.yaml && git commit -m 'Delete analysis no_stopwords'
+$ git add -A
+$ git commit -qm "Delete analysis no_stopwords"
+$ snakemolt tree
+base  [last run succeeded]
+└── long_words  [frozen, last run succeeded]
+```
+
+## What's next
+
+You've seen the core of Snakemolt: analyses that share one workflow, inherit their settings, override rules locally, freeze, and leave a record of every run. More is on the way: see [coming soon](coming-soon.md).

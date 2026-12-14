@@ -1,0 +1,42 @@
+# Tutorial
+
+In about fifteen minutes you'll build a small project and grow it into several related analyses. Along the way you'll see what Snakemolt adds to a Snakemake workflow. The tutorial assumes you already know Snakemake and Git.
+
+1. [A project and its first analysis](01-first-analysis.md): create a project, add an analysis, run it.
+2. [Variants that follow their parent](02-variants.md): derive an analysis and see where each setting comes from.
+3. [Changing a rule for one analysis](03-overrides.md): override a shared rule in one analysis only.
+4. [Freezing and checking](04-freeze-and-check.md): stop an analysis from following its parent, validate the whole project, and delete an analysis.
+
+The example workflow counts words in three short text files, so every run takes a few seconds and needs no conda environments.
+
+## What you need
+
+- macOS or Linux. On Windows, use [WSL](https://learn.microsoft.com/windows/wsl/).
+- Git.
+- Python 3.11 or newer, and Snakemake 9.27. Snakemolt pins the Snakemake version it was tested with.
+
+## Install
+
+!!! note
+    Snakemolt is not on PyPI or Bioconda yet. Install it from GitHub.
+
+A fresh conda environment keeps the pinned Snakemake apart from any other you have:
+
+```bash
+mamba create -n snakemolt -c conda-forge -c bioconda python=3.12 git snakemake-minimal=9.27.2
+mamba activate snakemolt
+pip install "git+https://github.com/molinerisLab/snakemolt"
+```
+
+Check that it works:
+
+```console
+$ snakemolt --version
+snakemolt ...
+```
+
+## Reading the commands
+
+Lines that start with `$` are commands to type, without the `$`. The lines after a command show what it prints. A `...` stands for output that varies or doesn't matter here, such as timestamps and paths.
+
+Run every command in the same terminal, starting from an empty directory. The pages build on each other.
