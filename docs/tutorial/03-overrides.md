@@ -37,7 +37,7 @@ Suggested commit (snakemolt never commits):
   git add workflow/rules/no_stopwords.smk && git commit -m 'no_stopwords: override count_words'
 ```
 
-You can ignore the `docs/reference/` line in this tutorial.
+You can ignore the `docs/reference/` line for now: [chapter 8](08-docs.md) explains it.
 
 Look at the stub it wrote:
 

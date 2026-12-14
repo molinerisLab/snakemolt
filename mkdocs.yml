@@ -71,4 +71,8 @@ nav:
       - tutorial/02-variants.md
       - tutorial/03-overrides.md
       - tutorial/04-freeze-and-check.md
+      - tutorial/05-reuse.md
+      - tutorial/06-promote.md
+      - tutorial/07-diff-and-trace.md
+      - tutorial/08-docs.md
       - tutorial/coming-soon.md

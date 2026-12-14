@@ -1,10 +1,11 @@
 <!-- tutorial: not-tested -->
 
-# Coming soon
+# Not in the tutorial yet
 
-These features are designed and being built. Each will get a tutorial page, tested like the others, once its command is ready.
+The tutorial covers Snakemolt's main commands. The ones below work, and the test suite covers them, but no chapter shows them yet. `snakemolt <command> --help` describes each one.
 
-- **Reusing results.** `snakemolt derive --reuse-results` starts a child from its parent's outputs instead of from scratch, so only the steps whose settings changed run again. On filesystems that support it (APFS on macOS; Btrfs, XFS or ZFS on Linux), the copy takes no extra disk space until files change. Elsewhere, `--copy` and `--hardlink` are the fallbacks.
-- **Promoting a child into its parent.** When a variant turns out better, `snakemolt promote` moves its changes into the parent. `--preview` first lists every live descendant that would change. The promoted child freezes, so its results stay explained.
-- **Comparing and tracing.** `snakemolt diff` compares two analyses, or the runs that produced two outputs. `snakemolt trace` names the run that wrote a file.
-- **Generated documentation.** `snakemolt docs build` turns the `#:` comments in the workflow into reference pages, and `docs check` fails when they are out of date.
+- **Working directories after a clone.** `results/` is not tracked by Git, so a fresh clone has the analyses' configurations but none of their working directories. `snakemolt restore` recreates them, for every analysis or for the ones you name.
+- **Promoting rule overrides.** [Chapter 6](06-promote.md) promotes a setting. A child's rule overrides move the same way, renamed from `..._<child>` to `..._<parent>`. When the child's override extends one that the parent itself defines, `promote` stops and the two `with:` blocks have to be merged by hand.
+- **Sharing results through hard links.** [Chapter 5](05-reuse.md) uses `--copy` and explains reflinks. `derive --hardlink` saves the space of a copy on any local filesystem, at the price of two analyses sharing each file.
+
+Each project made with `snakemolt init` also has notes in `docs/guides/index.md`: what reuse transfers, what makes Snakemake rerun a job, and how to restore the exact code of a recorded run.

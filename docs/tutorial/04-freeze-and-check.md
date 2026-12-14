@@ -202,6 +202,6 @@ base  [last run succeeded]
 └── long_words  [frozen, last run succeeded]
 ```
 
-## What's next
+That's the core of Snakemolt: analyses that share one workflow, inherit their settings, override rules locally, freeze, and leave a record of every run. The next chapters build on it: a child that starts from its parent's results, a variant promoted into its parent, comparing and tracing results, and documentation generated from the workflow.
 
-You've seen the core of Snakemolt: analyses that share one workflow, inherit their settings, override rules locally, freeze, and leave a record of every run. More is on the way: see [coming soon](coming-soon.md).
+Next: [reusing a parent's results](05-reuse.md).

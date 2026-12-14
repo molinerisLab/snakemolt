@@ -1,11 +1,15 @@
 # Tutorial
 
-In about fifteen minutes you'll build a small project and grow it into several related analyses. Along the way you'll see what Snakemolt adds to a Snakemake workflow. The tutorial assumes you already know Snakemake and Git.
+In about half an hour you'll build a small project and grow it into several related analyses. Along the way you'll see what Snakemolt adds to a Snakemake workflow. The tutorial assumes you already know Snakemake and Git.
 
 1. [A project and its first analysis](01-first-analysis.md): create a project, add an analysis, run it.
 2. [Variants that follow their parent](02-variants.md): derive an analysis and see where each setting comes from.
 3. [Changing a rule for one analysis](03-overrides.md): override a shared rule in one analysis only.
 4. [Freezing and checking](04-freeze-and-check.md): stop an analysis from following its parent, validate the whole project, and delete an analysis.
+5. [Reusing a parent's results](05-reuse.md): start a child from its parent's outputs, so only the steps that changed run again.
+6. [Promoting a variant into its parent](06-promote.md): move a child's changes into its parent, and resolve a conflict.
+7. [Comparing analyses and tracing results](07-diff-and-trace.md): see how two analyses or two results differ, and which run made a file.
+8. [Documentation generated from the workflow](08-docs.md): turn the workflow's comments into reference pages, and keep them current.
 
 The example workflow counts words in three short text files, so every run takes a few seconds and needs no conda environments.
 

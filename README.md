@@ -80,7 +80,7 @@ base  [last run succeeded]
 └── long_words  [never run]
 ```
 
-The [tutorial](https://warrok97ao.github.io/snakemolt/) goes on from here: overriding a rule for one analysis, freezing, checking the whole project, and run records.
+The [tutorial](https://warrok97ao.github.io/snakemolt/) goes on from here: overriding a rule for one analysis, freezing, checking the whole project, reusing a parent's results, promoting a variant into its parent, comparing and tracing results, and generated documentation.
 
 ## Install
 
