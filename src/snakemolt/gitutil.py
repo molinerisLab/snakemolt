@@ -45,7 +45,9 @@ def dirty_paths(root: Path, paths: list[Path]) -> list[str]:
 
 
 def is_dirty(root: Path) -> bool:
-    return bool(git(root, "status", "--porcelain", check=False).strip())
+    # Ignore dirty submodule worktrees (captured separately in each submodule's patch),
+    # while still reporting moved submodule gitlinks and superproject changes.
+    return bool(git(root, "status", "--porcelain", "--ignore-submodules=dirty", check=False).strip())
 
 
 def blob_id(root: Path, path: Path) -> str | None:
@@ -117,6 +119,6 @@ def submodules(root: Path) -> list[dict]:
         sha, path = line[1:].split(" ", 1)
         if flag != "-" and path.endswith(")"):
             path = path.rsplit(" (", 1)[0]
-        dirty = bool(git(Path(root) / path, "status", "--porcelain", check=False).strip()) if flag != "-" else None
+        dirty = bool(git(Path(root) / path, "status", "--porcelain", "--ignore-submodules=dirty", check=False).strip()) if flag != "-" else None
         subs.append({"path": path, "commit": sha, "state": {" ": "ok", "+": "differs", "-": "uninitialized", "U": "conflict"}.get(flag, flag), "dirty": dirty})
     return subs

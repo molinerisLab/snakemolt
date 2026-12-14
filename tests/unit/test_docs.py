@@ -245,3 +245,30 @@ def test_coverage_counts_warned_entries(make_project):
     c = docs.coverage(p, docs.collect(p)[0])
     assert c.decls_warned == 1  # expand() in align
     assert "1 read with a warning" in docs.generate(p).pages["index.md"]
+
+
+def test_multiline_if_header_and_indented_module(make_project):
+    p = make_project({
+        "workflow/Snakefile": '''if (
+    config["a"]
+    and config["b"]
+):
+    module align:
+        snakefile: SM.path("modules/rna-align/workflow/Snakefile")
+        config: config
+
+    use rule * from align as align_*
+
+    #: @summary: Conditional top rule
+    rule top_cond:
+        output:
+            #: Out.
+            x="results/top.txt",
+        shell: "true"
+''',
+        "workflow/modules/rna-align/workflow/Snakefile": (
+            "#: @summary: Align reads\nrule star:\n    shell: 'true'\n"
+        ),
+    })
+    idx = docs.rule_index(docs.collect(p)[0])
+    assert {"align_star", "top_cond"} <= set(idx)

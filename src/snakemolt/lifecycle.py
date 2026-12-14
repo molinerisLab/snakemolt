@@ -161,6 +161,8 @@ def restore(project: Project, names: list[str] | None = None) -> Outcome:
         if not project.exists(n):
             raise SnakemoltError(f"Analysis {n!r} does not exist (no {project.rel(project.analysis_file(n))}).")
     wanted = list(dict.fromkeys(names or project.analyses()))
+    if not wanted:
+        return Outcome("No analyses yet: create one with 'snakemolt new <name>'.")
     created, relinked = [], []
     with Transaction(project, "restore " + " ".join(wanted)) as tx:  # recovers a crashed operation first
         for n in wanted:

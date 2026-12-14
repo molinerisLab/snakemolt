@@ -232,10 +232,9 @@ def _record_format() -> int | None:
 def _unchanged(path: Path, rec: dict) -> bool:
     """Whether ``path`` still has the mtime Snakemake stored as the record's ``endtime``.
 
-    A later write that left the record alone (``--drop-metadata``, ``--touch``, an edit by
-    hand) changes the mtime: the record then describes content that is gone. Snakemake takes
-    a directory's mtime from its ``.snakemake_timestamp``, and a symlink's from the link or
-    its target.
+    A later write that left the record alone (``--drop-metadata``, an edit by hand) changes
+    the mtime: the record then describes content that is gone. Snakemake takes a directory's
+    mtime from its ``.snakemake_timestamp``, and a symlink's from the link or its target.
     """
     end = rec.get("endtime")
     if not isinstance(end, (int, float)):
@@ -244,26 +243,61 @@ def _unchanged(path: Path, rec: dict) -> bool:
         st = os.stat(path, follow_symlinks=False)
     except OSError:
         return True  # gone (a temp() output): nothing of it is transferred
-    candidates = [st.st_mtime]
-    for extra in (path, path / ".snakemake_timestamp"):
+    if path.is_symlink():
+        candidates = [st.st_mtime]
         try:
-            candidates.append(os.stat(extra).st_mtime)
+            candidates.append(os.stat(path).st_mtime)
         except OSError:
             pass
+    elif path.is_dir():
+        ts = path / ".snakemake_timestamp"
+        try:
+            candidates = [os.stat(ts).st_mtime]
+        except OSError:
+            candidates = [st.st_mtime]
+    else:
+        candidates = [st.st_mtime]
     return any(abs(m - end) < 1e-3 for m in candidates)
 
 
-def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path]]:
+def _touched_outputs(wd: Path, entries: list[tuple[Path, str, dict]]) -> set[str]:
+    """Outputs whose current metadata record came from a recorded ``--touch`` run.
+
+    ``--touch`` updates both the file's mtime and the metadata record's ``endtime`` without
+    producing new content, so mtime alone cannot distinguish it from a real run. Matching the
+    record's digest against the latest writer in ``.runs/`` catches it without rejecting a
+    later real run made with ``--no-hooks``.
+    """
+    digests = {path: runs.metadata_digest(rec) for _f, path, rec in entries}
+    touched: set[str] = set()
+    try:
+        writers = list(runs.latest_writers(wd))
+    except SnakemoltError as e:
+        raise SnakemoltError(
+            f"Cannot reuse results/{wd.name}: damaged run record ({e}). "
+            "Fix or remove the bad record, or derive without --reuse-results."
+        ) from None
+    for _p, _rec, writer, _inherited in writers:
+        path = writer["path"]
+        if (writer.get("state") == "unknown"
+                and writer.get("metadata_sha256")
+                and digests.get(path) == writer["metadata_sha256"]):
+            touched.add(path)
+    return touched
+
+
+def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path], list[Path]]:
     """Split ``inv`` into what reuse transfers and the files it leaves behind.
 
     Snakemake reruns a job for changed params, code or input only when every output has a
     current metadata record; for an output without one it only logs "missing metadata" and
-    keeps the file. A record is current if Snakemake's format is current, the output is complete
-    and its mtime is still the one the record stored. Reuse transfers the outputs that have a
-    current record, their metadata records, the files inside a directory() output that has one,
-    and the logs a record lists. Everything else stays behind: if it is an output, the child's run
-    rebuilds it. Benchmarks have no records and stay behind. Only the directories that hold
-    something transferred, and directory() outputs with a current record, are created.
+    keeps the file. A record is current if Snakemake's format is current, the output is complete,
+    the record did not come from ``--touch``, and its mtime is still the one the record stored.
+    Reuse transfers the outputs that have a current record, their metadata records, the files
+    inside a directory() output that has one, and the logs a record lists. Everything else stays
+    behind: if it is an output, the child's run rebuilds it. Benchmarks have no records and stay
+    behind. Only the directories that hold something transferred, and directory() outputs with a
+    current record, are created.
     """
     entries = list(runs.metadata_entries(wd))
     if len(entries) != inv.metadata_records or any(p.parts[0] == ".snakemake" for p in inv.links):
@@ -272,8 +306,10 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path]]:
             "or are links. Rebuild the parent's outputs, or derive without --reuse-results."
         )
     current = _record_format()
+    touched = _touched_outputs(wd, entries)
     ok = {path for _f, path, rec in entries
           if not rec.get("incomplete")
+          and path not in touched
           and (current is None or (rec.get("record_format_version") or 0) >= current)
           and _unchanged(wd / path, rec)}
     ok_records = {f.relative_to(wd) for f, path, _rec in entries if path in ok}
@@ -286,26 +322,48 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, list[Path]]:
         name = rel.as_posix()
         return name in ok or name in logs or any(d.as_posix() in ok for d in rel.parents)
 
+    touched_logs = {x for _f, path, rec in entries if path in touched
+                    for x in (rec.get("log") or []) if isinstance(x, str)}
+
+    def is_touched(rel: Path) -> bool:  # an output marked up to date by --touch, or its job's log
+        name = rel.as_posix()
+        return name in touched or name in touched_logs or any(d.as_posix() in touched for d in rel.parents)
+
     kept = Inventory(metadata_records=len(ok_records), records=list(inv.records))
     left: list[Path] = []
+    touched_left: list[Path] = []
     for rel in inv.files:
         if keep(rel):
             kept.files.append(rel)
             kept.bytes += (wd / rel).stat().st_size
         elif rel.parts[0] != ".snakemake":  # a record whose output stays behind is dropped
-            left.append(rel)
+            (touched_left if is_touched(rel) else left).append(rel)
     for rel in inv.links:
-        (kept.links if keep(rel) else left).append(rel)
+        if keep(rel):
+            kept.links.append(rel)
+        else:
+            (touched_left if is_touched(rel) else left).append(rel)
     needed = {d for rel in kept.files + kept.links for d in rel.parents}
     kept.dirs = [d for d in inv.dirs if d in needed or d.as_posix() in ok]
-    return kept, left
+    return kept, left, touched_left
 
 
-def _left_behind(left: list[Path]) -> str:
-    shown = ", ".join(p.as_posix() for p in left[:3]) + (", ..." if len(left) > 3 else "")
-    return (f"{len(left)} file(s) without current Snakemake metadata stay behind ({shown}): "
+def _left_notes(left: list[Path], touched: list[Path]) -> list[str]:
+    notes = []
+    if left:
+        shown = ", ".join(p.as_posix() for p in left[:3]) + (", ..." if len(left) > 3 else "")
+        notes.append(
+            f"{len(left)} file(s) without current Snakemake metadata stay behind ({shown}): "
             "Snakemake could not tell whether they are up to date, so the child's run rebuilds "
-            "the ones that are outputs.")
+            "the ones that are outputs."
+        )
+    if touched:
+        shown = ", ".join(p.as_posix() for p in touched[:3]) + (", ..." if len(touched) > 3 else "")
+        notes.append(
+            f"{len(touched)} file(s) of jobs last run with --touch stay behind ({shown}): "
+            "--touch updated their metadata without producing content, so the child's run rebuilds them."
+        )
+    return notes
 
 
 def report(project: Project, parent: str, method: str = "reflink") -> str:
@@ -316,7 +374,7 @@ def report(project: Project, parent: str, method: str = "reflink") -> str:
     if not wd.is_dir():
         return f"results/{parent} does not exist: there are no results to reuse."
     try:
-        inv, left = checkable(wd, inventory(wd))
+        inv, left, touched_left = checkable(wd, inventory(wd))
     except SnakemoltError as e:
         return f"Reusing the results of {parent!r} (results/{parent}):\n  Blocked: {e}"
     lines = [
@@ -344,8 +402,8 @@ def report(project: Project, parent: str, method: str = "reflink") -> str:
         lines.append(f"  Blocked: {len(pending)} incomplete output(s) in results/{parent}.")
     if running_analyses(project, [parent]):
         lines.append(f"  Blocked: Snakemake holds a lock in results/{parent}.")
-    if left:
-        lines.append("  " + _left_behind(left))
+    for note in _left_notes(left, touched_left):
+        lines.append("  " + note)
     return "\n".join(lines)
 
 
@@ -367,7 +425,7 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
 
     parent_wd = _preconditions(project, parent)
     child_wd = project.workdir(child)
-    inv, left = checkable(parent_wd, inventory(parent_wd))
+    inv, left, touched_left = checkable(parent_wd, inventory(parent_wd))
     why = probe(project, parent_wd, stage, method, inv)
     if why is not None:
         free = shutil.disk_usage(project.results_dir).free
@@ -414,10 +472,11 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
         "links_rebased": rebased,
         "metadata_records": inv.metadata_records,
         "inherited_records": sum(p.suffix == ".yaml" for p in inv.records),
-        "left_behind": len(left),
+        "left_behind": len(left) + len(touched_left),
     }
-    if left:
-        info["note"] = _left_behind(left)
+    left_notes = _left_notes(left, touched_left)
+    if left_notes:
+        info["note"] = "\n".join(left_notes)
     if method == "hardlink":
         info["warning"] = (
             f"results/{child} shares its files with results/{parent} through hard links: Snakemake "

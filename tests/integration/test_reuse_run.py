@@ -285,3 +285,58 @@ def test_protected_directory_keeps_its_mode_and_can_be_deleted(example):
     p.sm("delete", "kid", "--workdir")
     assert not (p.root / "results/kid").exists()
     assert list((p.root / "results").glob(".snakemolt-*")) == []
+
+
+def test_touched_output_stays_behind_and_is_rebuilt(example):
+    p = ran_par(example)
+    p.sm("derive", "par", "kid", "--copy")
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    p.snakemake("kid", "--touch")
+    dry = p.sm("derive", "kid", "grand", "--copy", "--dry-run").stdout
+    note = f"1 file(s) of jobs last run with --touch stay behind ({TOP}): --touch updated their metadata"
+    assert note in dry and "without current Snakemake metadata" not in dry
+    out = p.sm("derive", "kid", "grand", "--copy").stdout
+    assert note in out and "without current Snakemake metadata" not in out
+    grand = p.root / "results/grand"
+    assert not (grand / TOP).exists() and not (grand / meta_path(TOP)).exists()
+    assert (grand / "results/count/all.counts.tsv").is_file()
+    assert jobs(p.snakemake("grand", "-n")) == ["all", "stats_top_words"]
+    p.snakemake("grand")
+    assert len((grand / TOP).read_text().splitlines()) == 3
+    # a later real --no-hooks run supersedes the earlier --touch metadata and can be reused
+    p.snakemake("kid", "--no-hooks", "--forcerun", "stats_top_words")
+    out2 = p.sm("derive", "kid", "grand2", "--copy").stdout
+    assert "stay behind" not in out2
+    assert len((p.root / "results/grand2" / TOP).read_text().splitlines()) == 3
+
+
+def test_damaged_run_record_blocks_reuse_with_clear_error(example):
+    p = ran_par(example)
+    rec = next((p.root / "results/par/.runs").glob("*.yaml"))
+    rec.write_text("bad: [\n")
+    r = p.sm("derive", "par", "kid", "--copy", check=False)
+    assert r.returncode == 2 and "Cannot reuse results/par: damaged run record" in r.stderr
+    nothing_created(p)
+    assert "Blocked: Cannot reuse results/par: damaged run record" in p.sm(
+        "derive", "par", "kid", "--copy", "--dry-run"
+    ).stdout
+
+
+def test_log_of_a_touched_job_gets_the_touch_note(example):
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule logged:
+    input: "results/count/all.counts.tsv"
+    output: "results/logged.txt"
+    log: "logs/logged.log"
+    shell: "cp {input} {output} && echo done > {log}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/logged.txt")
+    p.snakemake("par", "--touch", "--forcerun", "logged", "results/logged.txt")
+    out = p.sm("derive", "par", "kid", "--copy").stdout
+    assert "2 file(s) of jobs last run with --touch stay behind (logs/logged.log, results/logged.txt)" in out
+    assert "without current Snakemake metadata" not in out
+    assert not (p.root / "results/kid/logs/logged.log").exists()

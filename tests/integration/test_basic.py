@@ -113,6 +113,7 @@ def test_restore_after_a_clone(example, tmp_path):
     from .conftest import Proj
 
     p = example
+    assert p.sm("restore").stdout.startswith("No analyses yet:")
     p.sm("new", "a")
     p.commit()
     p.sm("derive", "a", "b")

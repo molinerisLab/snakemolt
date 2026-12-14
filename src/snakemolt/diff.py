@@ -78,7 +78,8 @@ def _record_header(label: str, rec: dict, extra: str = "") -> str:
     bits = [f"run {rec.get('id')}", str(rec.get("outcome")), str(rec.get("start"))]
     git = rec.get("git") or {}
     if git.get("commit"):
-        bits.append(f"commit {git['commit'][:10]}" + (" + uncommitted changes" if git.get("dirty") else ""))
+        dirty = git.get("dirty") or any(m.get("dirty") for m in git.get("modules") or [])
+        bits.append(f"commit {git['commit'][:10]}" + (" + uncommitted changes" if dirty else ""))
     if rec.get("divergent"):
         bits.append(f"divergent: {json.dumps(rec.get('cli_overrides'))}")
     return f"{label}: " + ", ".join(bits) + extra

@@ -30,9 +30,12 @@ def test_dirty_submodule_patch_roundtrip_and_inheritance(example, tmp_path):
     binary.write_bytes(b"\x00\x01\xff\xfe")
     p.snakemake("base")
     record = p.records("base")[0]["git"]["modules"][0]
+    assert not p.records("base")[0]["git"]["dirty"]
     assert record["dirty"] and record["path"] == rel
     assert record["untracked"][0]["path"] == "new file.bin"
     assert not record["patch_truncated"]
+    tr = p.sm("trace", "results/base/results/stats/top_words.tsv").stdout
+    assert "+ uncommitted changes" in tr and f"uncommitted changes in {rel}:" in tr
     p.sm("derive", "base", "kid", "--copy")
     patch = p.root / "results/kid/.runs/inherited" / record["patch"]
     restored = tmp_path / "restored"

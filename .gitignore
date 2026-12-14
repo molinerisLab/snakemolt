@@ -12,3 +12,5 @@ dist/
 results/
 # MkDocs build output (mkdocs build)
 site/
+# Local preview settings of the Claude desktop app
+.claude/launch.json
