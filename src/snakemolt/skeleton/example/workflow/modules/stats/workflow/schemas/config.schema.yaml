@@ -1,0 +1,10 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+type: object
+properties:
+  stats:
+    type: object
+    properties:
+      top_n: {type: integer, minimum: 1}
+    required: [top_n]
+    additionalProperties: false
+required: [stats]

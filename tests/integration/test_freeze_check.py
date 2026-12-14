@@ -1,0 +1,227 @@
+import os
+import re
+
+import pytest
+
+from snakemolt import yamlio
+
+pytestmark = pytest.mark.integration
+
+
+def chosen(r):
+    return sorted({l.split()[1].rstrip(":") for l in (r.stdout + r.stderr).splitlines() if l.startswith("rule ")})
+
+
+def par_kid(p):
+    """par (min_length 3, overrides top_words) -> kid (overrides par's version)."""
+    p.sm("new", "par")
+    p.append("config/par.yaml", "count:\n  min_length: 3\n")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.sm("override", "par", "stats_top_words")
+    p.append("workflow/rules/par.smk", "    params:\n        n=3\n")
+    p.commit()
+    p.sm("override", "kid", "stats_top_words")
+    p.append("workflow/rules/kid.smk", "    params:\n        n=1\n")
+    p.commit()
+
+
+def tree_state(p):
+    """Tracked changes plus leftovers of a transaction."""
+    status = p.git("status", "--porcelain")
+    leftovers = sorted(x.name for x in (p.root / "results").glob(".snakemolt-*"))
+    journal = p.root / ".snakemolt" / "journal"
+    pending = sorted(x.name for x in journal.iterdir()) if journal.is_dir() else []
+    return status, leftovers, pending
+
+
+def test_freeze_snapshots_and_detaches(example):
+    p = example
+    par_kid(p)
+    p.snakemake("kid")
+    out = p.sm("freeze", "kid").stdout
+    assert "Froze 'kid' from par" in out and "git add" in out
+    cfg = yamlio.load(p.root / "config/kid.yaml")
+    assert cfg["frozen_from"] == "par"
+    assert cfg["count"] == {"min_length": 3} and cfg["stats"] == {"top_n": 5} and cfg["samples"] == ["s1", "s2", "s3"]
+    rules = p.read("workflow/rules/kid.smk")
+    assert "# >>> snakemolt: copied from workflow/rules/par.smk" in rules
+    assert rules.index("as stats_top_words_par") < rules.index("as stats_top_words_kid")
+    events = yamlio.load(p.root / "config/lineage/kid.yaml")["events"]
+    assert events[-1]["type"] == "freeze" and events[-1]["rules"] == ["stats_top_words_kid"]
+    assert events[-1]["copied"] == ["workflow/rules/par.smk"]
+    p.commit()
+
+    # same rules, same values: nothing to redo
+    assert "Nothing to be done" in p.snakemake("kid", "-n").stdout
+    assert "stats_top_words_kid" in chosen(p.snakemake("kid", "-n", "--forceall"))
+
+    # later changes to the parent and the defaults do not reach the frozen analysis
+    p.append("config/par.yaml", "stats:\n  top_n: 2\n")
+    p.write("workflow/rules/par.smk", p.read("workflow/rules/par.smk").replace("n=3", "n=4"))
+    p.write("config/defaults.yaml", p.read("config/defaults.yaml").replace("top_n: 5", "top_n: 7"))
+    p.commit()
+    assert "Nothing to be done" in p.snakemake("kid", "-n").stdout
+    assert "# frozen snapshot" in p.sm("show-config", "kid").stdout
+    assert "[frozen" in p.sm("tree").stdout
+
+    r = p.sm("freeze", "kid", check=False)
+    assert r.returncode == 2 and "already frozen" in r.stderr
+    assert p.sm("check").returncode == 0
+
+
+def test_freeze_root_and_live_child(example):
+    p = example
+    p.sm("new", "base")
+    p.append("config/base.yaml", "stats:\n  top_n: 2\n")
+    p.commit()
+    p.sm("derive", "base", "child")
+    p.commit()
+    before = p.sm("show-config", "child", "--plain").stdout
+    out = p.sm("freeze", "base").stdout
+    assert "from config/defaults.yaml" in out and "Live children (child)" in out
+    assert yamlio.load(p.root / "config/base.yaml")["frozen_from"] is None
+    assert not (p.root / "workflow/rules/base.smk").exists()  # nothing to copy
+    p.commit()
+    # the child's effective configuration is unchanged, but defaults no longer reach it
+    assert p.sm("show-config", "child", "--plain").stdout == before
+    p.write("config/defaults.yaml", p.read("config/defaults.yaml").replace("min_length: 1", "min_length: 9"))
+    p.commit()
+    assert p.sm("show-config", "child", "--plain").stdout == before
+    p.snakemake("child")
+    assert p.sm("check").returncode == 0
+
+
+def test_freeze_preconditions(example):
+    p = example
+    par_kid(p)
+    p.append("workflow/rules/par.smk", "# uncommitted\n")
+    r = p.sm("freeze", "kid", check=False)
+    assert r.returncode == 2 and "uncommitted changes" in r.stderr and "workflow/rules/par.smk" in r.stderr
+    p.git("checkout", "--", "workflow/rules/par.smk")
+    p.append("config/kid.yaml", "stats:\n  top_n: zero\n")
+    p.commit()
+    r = p.sm("freeze", "kid", check=False)
+    assert r.returncode == 2 and "invalid /stats/top_n" in r.stderr
+    p.git("checkout", "HEAD~1", "--", "config/kid.yaml")
+    p.commit()
+    (p.root / "results/kid/.snakemake/locks").mkdir(parents=True)
+    (p.root / "results/kid/.snakemake/locks/0.input.lock").write_text("x")
+    r = p.sm("freeze", "kid", check=False)
+    assert r.returncode == 2 and "snakemake --unlock" in r.stderr
+    assert tree_state(p) == ("", [], [])
+
+
+POINTS = ["before-apply", "after-write:config/kid.yaml", "after-write:workflow/rules/kid.smk", "before-move"]
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_freeze_fault_rolls_back(example, point):
+    p = example
+    par_kid(p)
+    r = p.sm("freeze", "kid", check=False, extra_env={"SNAKEMOLT_FAULT_AT": point})
+    assert r.returncode != 0 and "injected fault" in r.stderr
+    assert tree_state(p) == ("", [], [])
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_freeze_crash_is_recovered(example, point):
+    p = example
+    par_kid(p)
+    r = p.sm("freeze", "kid", check=False,
+             extra_env={"SNAKEMOLT_FAULT_AT": point, "SNAKEMOLT_FAULT_MODE": "crash"})
+    assert r.returncode == 99
+    r = p.sm("freeze", "kid")
+    assert "rolled back the unfinished operation 'freeze kid'" in r.stderr
+    assert yamlio.load(p.root / "config/kid.yaml")["frozen_from"] == "par"
+    status, leftovers, pending = tree_state(p)
+    assert leftovers == [] and pending == []
+    assert sorted(l[3:] for l in status.splitlines()) == [
+        "config/kid.yaml", "config/lineage/kid.yaml", "workflow/rules/kid.smk"]
+
+
+def test_freeze_fault_after_done_keeps_change(example):
+    p = example
+    par_kid(p)
+    r = p.sm("freeze", "kid", check=False, extra_env={"SNAKEMOLT_FAULT_AT": "after-done"})
+    assert r.returncode != 0
+    assert yamlio.load(p.root / "config/kid.yaml")["frozen_from"] == "par"
+    assert tree_state(p)[1:] == ([], [])
+
+
+def test_derive_crash_is_recovered(example):
+    p = example
+    p.sm("new", "a")
+    p.commit()
+    r = p.sm("derive", "a", "b", check=False,
+             extra_env={"SNAKEMOLT_FAULT_AT": "after-move:b", "SNAKEMOLT_FAULT_MODE": "crash"})
+    assert r.returncode == 99
+    assert (p.root / "results/b").exists()
+    p.sm("new", "c")  # any lifecycle command recovers first
+    assert not (p.root / "results/b").exists() and not (p.root / "config/b.yaml").exists()
+    assert (p.root / "results/c").is_dir()
+
+
+# --- check -----------------------------------------------------------------------------
+
+
+def lines(r):
+    return (r.stdout + r.stderr).splitlines()
+
+
+def test_check_finds_schema_drift_in_frozen_snapshot(example):
+    p = example
+    par_kid(p)
+    p.sm("freeze", "kid")
+    p.commit()
+    schema = "workflow/modules/stats/workflow/schemas/config.schema.yaml"
+    p.write(schema, p.read(schema).replace(
+        "      top_n: {type: integer, minimum: 1}\n    required: [top_n]",
+        "      top_n: {type: integer, minimum: 1}\n      min_count: {type: integer}\n    required: [top_n, min_count]"))
+    p.write("config/defaults.yaml", p.read("config/defaults.yaml").replace("top_n: 5", "top_n: 5\n  min_count: 2"))
+    p.commit()
+    r = p.sm("check", check=False)
+    assert r.returncode == 1
+    assert "error: analysis kid: missing /stats/min_count (defaults.yaml: 2)" in lines(r)
+    assert not any("analysis par" in l for l in lines(r))
+    # the run stops at load with the same message
+    r = p.snakemake("kid", "-n", check=False)
+    assert r.returncode != 0 and "missing /stats/min_count (defaults.yaml: 2)" in r.stdout + r.stderr
+
+
+def test_check_finds_inconsistencies(example):
+    p = example
+    p.sm("new", "a")
+    p.sm("new", "other")
+    p.commit()
+    p.sm("derive", "a", "b")
+    p.commit()
+    assert p.sm("check").returncode == 0
+
+    p.write("config/b.yaml", "parent: other\n")  # re-parented by hand
+    p.write("config/defaults.yaml", re.sub(r"stats:.*\n  top_n:.*\n", "stats: {}\n", p.read("config/defaults.yaml")))
+    p.write("environment.yaml", p.read("environment.yaml").replace("snakemake-minimal ==", "snakemake-minimal ==0.0.0#"))
+    p.write("workflow/rules/a.smk", "# >>> snakemolt: copied from workflow/rules/x.smk\n")
+    os.remove(p.root / "results/a/config.yaml")
+    os.symlink("../../config/other.yaml", p.root / "results/a/config.yaml")
+    (p.root / "results/ghost").mkdir()
+    os.symlink("../../workflow", p.root / "results/ghost/workflow")
+    r = p.sm("check", check=False)
+    out = lines(r)
+    assert r.returncode == 1
+    assert any(l.startswith("error: analysis b: has parent 'other', but config/lineage/b.yaml says it was derived from 'a'") for l in out)
+    assert "error: config/defaults.yaml: missing /stats/top_n" in out
+    assert any(l.startswith("error: environment.yaml: pins snakemake 0.0.0") for l in out)
+    assert "error: workflow/rules/a.smk: 1 copied-block start(s) but 0 end(s)." in out
+    assert "error: results/a/config.yaml: should be a link to ../../config/a.yaml." in out
+    assert any(l.startswith("warning: results/ghost: is a working directory of no analysis") for l in out)
+
+
+def test_check_warnings_do_not_fail(example):
+    p = example
+    p.sm("new", "a")
+    p.write("config/hand.yaml", "parent: a\n")  # a child written by hand: no lineage
+    p.commit()
+    r = p.sm("check")
+    assert r.returncode == 0
+    assert any(l.startswith("warning: analysis hand: has parent a but no config/lineage/hand.yaml") for l in lines(r))

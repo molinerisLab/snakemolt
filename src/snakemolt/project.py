@@ -1,0 +1,108 @@
+"""Paths and settings of a Snakemolt project."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from .errors import SnakemoltError
+from .naming import NAME_RE, RESERVED_NAMES
+
+SETTINGS_FILE = "snakemolt.toml"
+
+
+@dataclass(frozen=True)
+class Project:
+    root: Path
+
+    @classmethod
+    def find(cls, start: Path | str | None = None) -> "Project":
+        start = Path(start or Path.cwd()).resolve()
+        for d in (start, *start.parents):
+            if (d / SETTINGS_FILE).is_file():
+                return cls(d)
+        raise SnakemoltError(
+            f"No {SETTINGS_FILE} found in {start} or its parents: not inside a Snakemolt project."
+        )
+
+    # --- tracked files -------------------------------------------------------------------
+    @property
+    def settings_file(self) -> Path:
+        return self.root / SETTINGS_FILE
+
+    @property
+    def config_dir(self) -> Path:
+        return self.root / "config"
+
+    @property
+    def defaults_file(self) -> Path:
+        return self.config_dir / "defaults.yaml"
+
+    @property
+    def lineage_dir(self) -> Path:
+        return self.config_dir / "lineage"
+
+    @property
+    def workflow_dir(self) -> Path:
+        return self.root / "workflow"
+
+    @property
+    def rules_dir(self) -> Path:
+        return self.workflow_dir / "rules"
+
+    @property
+    def schema_file(self) -> Path:
+        return self.workflow_dir / "schemas" / "config.schema.yaml"
+
+    @property
+    def modules_dir(self) -> Path:
+        return self.workflow_dir / "modules"
+
+    def analysis_file(self, name: str) -> Path:
+        return self.config_dir / f"{name}.yaml"
+
+    def lineage_file(self, name: str) -> Path:
+        return self.lineage_dir / f"{name}.yaml"
+
+    def rules_file(self, name: str) -> Path:
+        return self.rules_dir / f"{name}.smk"
+
+    # --- untracked -----------------------------------------------------------------------
+    @property
+    def results_dir(self) -> Path:
+        return self.root / "results"
+
+    def workdir(self, name: str) -> Path:
+        return self.results_dir / name
+
+    @property
+    def state_dir(self) -> Path:
+        return self.root / ".snakemolt"
+
+    # --- queries -------------------------------------------------------------------------
+    def settings(self) -> dict:
+        try:
+            with open(self.settings_file, "rb") as f:
+                return tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise SnakemoltError(f"Cannot parse {self.settings_file}: {e}") from None
+
+    def analyses(self) -> list[str]:
+        if not self.config_dir.is_dir():
+            return []
+        names = []
+        for p in sorted(self.config_dir.glob("*.yaml")):
+            if p.stem in RESERVED_NAMES or not NAME_RE.match(p.stem):
+                continue
+            names.append(p.stem)
+        return names
+
+    def exists(self, name: str) -> bool:
+        return self.analysis_file(name).is_file()
+
+    def rel(self, path: Path) -> str:
+        try:
+            return str(Path(path).relative_to(self.root))
+        except ValueError:
+            return str(path)

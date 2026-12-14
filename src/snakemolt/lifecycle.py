@@ -1,0 +1,367 @@
+"""Lifecycle commands. Each runs inside a :class:`~snakemolt.txn.Transaction` and never commits.
+
+They return an :class:`Outcome` listing the tracked files they changed and a suggested commit.
+"""
+
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+
+from . import __version__, gitutil, lineage, overrides
+from .errors import SnakemoltError
+from .naming import check_name
+from .project import SETTINGS_FILE, Project
+from .resolve import Resolved, read_analysis, resolve
+from .txn import Transaction
+
+DEFAULT_SNAKEMAKE_PIN = "9.27.2"
+
+
+@dataclass
+class Outcome:
+    message: str
+    changed: list[Path] = field(default_factory=list)
+    commit_message: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def suggestion(self, project: Project) -> str | None:
+        if not self.changed or not self.commit_message:
+            return None
+        files = " ".join(_shell_quote(project.rel(p)) for p in self.changed)
+        return f"git add {files} && git commit -m {_shell_quote(self.commit_message)}"
+
+
+def _shell_quote(s: str) -> str:
+    import shlex
+
+    return shlex.quote(s)
+
+
+# --- init ------------------------------------------------------------------------------
+
+
+def _snakemake_pin() -> str:
+    try:
+        import snakemake
+
+        return snakemake.__version__
+    except Exception:
+        return DEFAULT_SNAKEMAKE_PIN
+
+
+def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
+    dest = Path(dest).resolve()
+    if dest.exists() and any(p.name != ".git" for p in dest.iterdir()):
+        raise SnakemoltError(f"{dest} is not empty.")
+    name = name or dest.name
+    values = {
+        "@@PROJECT@@": name,
+        "@@SNAKEMOLT_VERSION@@": __version__,
+        "@@SNAKEMAKE_VERSION@@": _snakemake_pin(),
+    }
+    skel = resources.files("snakemolt") / "skeleton"
+    layers = [skel / "base"] + ([skel / "example"] if example else [])
+    dest.mkdir(parents=True, exist_ok=True)
+    for layer in layers:
+        _copy_tree(Path(str(layer)), dest, values)
+    notes = []
+    if not gitutil.is_repo(dest):
+        gitutil.git(dest, "init", "-q", "-b", "main")
+        notes.append("Created a Git repository.")
+    return Outcome(
+        f"Created Snakemolt project {name!r} in {dest}" + (" with the example workflow." if example else "."),
+        changed=[dest],
+        commit_message="Snakemolt project skeleton",
+        notes=notes,
+    )
+
+
+def _copy_tree(src: Path, dest: Path, values: dict) -> None:
+    for p in sorted(src.rglob("*")):
+        rel = p.relative_to(src)
+        if "__pycache__" in rel.parts:
+            continue
+        target = dest / rel
+        if p.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = p.read_bytes()
+        try:
+            text = data.decode()
+            for k, v in values.items():
+                text = text.replace(k, v)
+            target.write_text(text)
+        except UnicodeDecodeError:
+            target.write_bytes(data)
+        shutil.copymode(p, target)
+
+
+# --- helpers -----------------------------------------------------------------------------
+
+
+def link_workdir(project: Project, name: str, d: Path) -> None:
+    """Entry points of a working directory (they are links, never copies of the definition)."""
+    (d / "workflow").symlink_to("../../workflow")
+    (d / "config.yaml").symlink_to(f"../../config/{name}.yaml")
+    if project.rules_file(name).exists():
+        (d / "modifications.smk").symlink_to(f"../../workflow/rules/{name}.smk")
+
+
+def ensure_unused(project: Project, name: str) -> None:
+    check_name(name)
+    taken = [
+        p
+        for p in (
+            project.analysis_file(name),
+            project.lineage_file(name),
+            project.rules_file(name),
+            project.workdir(name),
+        )
+        if p.exists() or p.is_symlink()
+    ]
+    if taken:
+        raise SnakemoltError(
+            f"Name {name!r} is already used: " + ", ".join(project.rel(p) for p in taken)
+            + ". (A project rule file workflow/rules/<name>.smk also reserves the name.)"
+        )
+
+
+def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
+    """Tracked files that determine an analysis's effective configuration and overrides."""
+    files = [project.analysis_file(n) for n in resolved.chain]
+    if resolved.base == "defaults":
+        files.append(project.defaults_file)
+    files += [f for _, f in overrides.chain_files(project, resolved)]
+    return files
+
+
+# --- new / derive ------------------------------------------------------------------------
+
+
+def new(project: Project, name: str) -> Outcome:
+    check_name(name)
+    with Transaction(project, f"new {name}") as tx:  # recovers a crashed operation first
+        ensure_unused(project, name)
+        tx.require_repo()
+        cfg = project.analysis_file(name)
+        tx.write(cfg, f"# Analysis {name}: only the settings that differ from config/defaults.yaml.\n")
+        stage = tx.stage_workdir(name)
+        link_workdir(project, name, stage)
+    return Outcome(
+        f"Created analysis {name!r}: {project.rel(cfg)} and results/{name}/.",
+        changed=[cfg],
+        commit_message=f"New analysis {name}",
+    )
+
+
+def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
+    """Create a live child of ``parent``. Without ``reuse`` it starts with no outputs."""
+    check_name(child)
+    with Transaction(project, f"derive {parent} {child}") as tx:  # recovers a crashed operation first
+        read_analysis(project, parent)  # exists?
+        ensure_unused(project, child)
+        pres = resolve(project, parent)
+        tx.require_clean(files_read_by(project, pres))
+        cfg = project.analysis_file(child)
+        lin = project.lineage_file(child)
+        reuse_info = None
+        stage = tx.stage_workdir(child)
+        if reuse is not None:
+            tx.require_not_running([parent])
+            reuse_info = reuse(project, parent, child, stage)
+        link_workdir(project, child, stage)
+        data = lineage.empty(child)
+        data["derived"] = lineage.derived(project, pres, reuse=reuse_info)
+        tx.write(cfg, f"parent: {parent}\n# Settings of {child} that differ from {parent}:\n")
+        tx.write(lin, lineage.dumps(data))
+    how = f", reusing {parent}'s results ({reuse_info['method']})" if reuse_info else ", with no outputs"
+    return Outcome(
+        f"Derived {child!r} from {parent!r}{how}.",
+        changed=[cfg, lin],
+        commit_message=f"Derive {child} from {parent}",
+    )
+
+
+# --- freeze ------------------------------------------------------------------------------
+
+
+def _leaf_pointers(data, path=()) -> list[str]:
+    from .resolve import pointer
+
+    if isinstance(data, dict) and data:
+        out = []
+        for k, v in data.items():
+            out += _leaf_pointers(v, path + (k,))
+        return out
+    return [pointer(path)] if path else []
+
+
+def snapshot_text(name: str, res: Resolved, date: str) -> str:
+    source = f"from {res.parent}" if res.parent else "from config/defaults.yaml"
+    head = (
+        f"# Frozen snapshot of analysis {name}, taken {date} {source}.\n"
+        "# It holds the full configuration: defaults and parent changes no longer apply.\n"
+        "# Edit it only to correct a value or to add a key that newer workflow code requires\n"
+        "# ('snakemolt check' names them).\n"
+    )
+    from . import yamlio
+
+    return head + yamlio.dumps({"frozen_from": res.parent, **res.config})
+
+
+def live_children(project: Project, name: str) -> list[str]:
+    out = []
+    for a in project.analyses():
+        try:
+            f = read_analysis(project, a)
+        except SnakemoltError:
+            continue
+        if f.parent == name:
+            out.append(a)
+    return out
+
+
+def freeze(project: Project, name: str) -> Outcome:
+    """Replace an analysis's deltas by its full effective configuration and overrides."""
+    from . import schema, yamlio
+
+    check_name(name)
+    with Transaction(project, f"freeze {name}") as tx:  # recovers a crashed operation first
+        own = read_analysis(project, name)
+        if own.frozen:
+            origin = f" (frozen from {own.frozen_from})" if own.frozen_from else ""
+            raise SnakemoltError(f"{name} is already frozen{origin}.")
+        res = resolve(project, name)
+        plan = overrides.plan(project, res)
+        overrides.require_clean(plan)
+        defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
+        schema.validate(res.config, schema.compose(project), defaults=defaults, what=name)
+        cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
+        tx.require_clean(files_read_by(project, res) + [lin])
+        tx.require_not_running([name])
+
+        date = lineage.today()
+        tx.write(cfg, snapshot_text(name, res, date))
+        files = overrides.chain_files(project, res)
+        rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
+        if rules_text is not None:
+            tx.write(rules, rules_text)
+        data = lineage.load(project, name) or lineage.empty(name)
+        data.setdefault("events", []).append(lineage.event(
+            project, "freeze",
+            frozen_from=res.parent,
+            keys=_leaf_pointers(own.data),
+            rules=sorted({v.name for vs in plan.versions.values() for v in vs if v.analysis == name}
+                         | {r for r, a, _ in plan.new_rules if a == name}),
+            copied=[project.rel(f) for a, f in files if a != name],
+        ))
+        tx.write(lin, lineage.dumps(data))
+    link = project.workdir(name) / "modifications.smk"
+    if rules.exists() and project.workdir(name).is_dir() and not link.is_symlink():
+        link.symlink_to(f"../../workflow/rules/{name}.smk")
+    changed = [cfg, lin] + ([rules] if rules_text is not None else [])
+    notes = []
+    kids = live_children(project, name)
+    if kids:
+        notes.append(
+            f"Live children ({', '.join(kids)}) now start from {name}'s snapshot: later changes to "
+            f"{name}'s former ancestors and to config/defaults.yaml no longer reach them."
+        )
+    source = f"from {res.parent}" if res.parent else "from config/defaults.yaml"
+    return Outcome(
+        f"Froze {name!r} {source}: {project.rel(cfg)} now holds its full configuration"
+        + (f", {project.rel(rules)} its full overrides." if rules_text is not None else "."),
+        changed=changed,
+        commit_message=f"Freeze {name}",
+        notes=notes,
+    )
+
+
+# --- override ----------------------------------------------------------------------------
+
+
+def known_rules(project: Project) -> set[str]:
+    """Rule names the project defines, found statically (modules get their import prefix)."""
+    import re
+
+    from .scan import scan_file
+
+    names: set[str] = set()
+    main = project.workflow_dir / "Snakefile"
+    analyses = set(project.analyses())
+    if project.rules_dir.is_dir():
+        for f in project.rules_dir.glob("*.smk"):
+            if f.stem not in analyses:
+                names.update(r.name for r in scan_file(f).rules)
+    if main.is_file():
+        res = scan_file(main)
+        names.update(r.name for r in res.rules)
+        text = main.read_text()
+        for u in res.use_rules:
+            if u.module and u.base == "*" and u.new and u.new.endswith("*"):
+                prefix = u.new[:-1]
+                m = re.search(rf"module\s+{u.module}\s*:\s*\n\s*snakefile\s*:\s*SM\.path\(\s*['\"]([^'\"]+)['\"]", text)
+                if m:
+                    mod = project.workflow_dir / m.group(1)
+                    if mod.is_file():
+                        names.update(prefix + r.name for r in scan_file(mod).rules)
+    return names
+
+
+def override(project: Project, analysis: str, rule: str) -> Outcome:
+    """Append a stub that extends the newest version of ``rule`` in the analysis's chain."""
+    check_name(analysis)
+    with Transaction(project, f"override {analysis} {rule}") as tx:  # recovers a crashed operation first
+        res = resolve(project, analysis)
+        # The analysis's own file may hold unfinished edits (adding several stubs in a row is
+        # normal), but the version the stub extends must come from committed ancestor files.
+        tx.require_clean(
+            [f for a, f in overrides.chain_files(project, res) if a != analysis],
+            why="the stub extends the newest committed version of the rule",
+        )
+        plan = overrides.plan(project, res)
+        overrides.require_clean(plan)
+        root = plan.root_of(rule)
+        base = plan.newest(root)
+        for v in plan.versions.get(root, []):
+            if v.analysis == analysis:
+                raise SnakemoltError(
+                    f"{analysis} already overrides {root!r} as {v.name!r} "
+                    f"({project.rel(v.file)}:{v.line}); edit that block instead."
+                )
+        notes = []
+        if root not in known_rules(project) and not plan.versions.get(root):
+            notes.append(
+                f"Warning: no rule {root!r} found in the project's Snakefiles or modules "
+                "(module rules carry their import prefix, e.g. stats_top_words)."
+            )
+        new_name = f"{root}_{analysis}"
+        f = project.rules_file(analysis)
+        old = f.read_text() if f.exists() else f"#: @module: Rule overrides of analysis {analysis}.\n"
+        if old and not old.endswith("\n"):
+            old += "\n"
+        stub = (
+            f"\n#:\n#: @summary: TODO what {analysis} changes in {root}\n#:\n"
+            f"use rule {base} as {new_name} with:\n"
+            f"    # Change only what this analysis needs, for example:\n"
+            f"    # params:\n"
+            f"    #     threshold=0.01,\n"
+            f"    # Relative paths resolve like those of {root}; for a file of\n"
+            f"    # your own use SM.path(\"scripts/...\"), a path under workflow/.\n"
+        )
+        tx.require_not_running([analysis])
+        tx.write(f, old + stub)
+    link = project.workdir(analysis) / "modifications.smk"
+    if project.workdir(analysis).is_dir() and not link.is_symlink():
+        link.symlink_to(f"../../workflow/rules/{analysis}.smk")
+    extends = f"the shared rule {root!r}" if base == root else f"{base!r}"
+    return Outcome(
+        f"Appended 'use rule {base} as {new_name} with:' to {project.rel(f)} (extends {extends}).",
+        changed=[f],
+        commit_message=f"{analysis}: override {root}",
+        notes=notes,
+    )

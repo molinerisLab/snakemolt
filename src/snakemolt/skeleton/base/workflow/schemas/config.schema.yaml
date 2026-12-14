@@ -1,0 +1,6 @@
+# Schema of the project's own settings. Module schemas (workflow/modules/<m>/workflow/schemas/)
+# are merged in by Snakemolt. Every key is required; config/defaults.yaml provides the values.
+$schema: https://json-schema.org/draft/2020-12/schema
+type: object
+properties: {}
+required: []

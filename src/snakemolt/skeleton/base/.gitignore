@@ -1,0 +1,7 @@
+# Analysis working directories: outputs, Snakemake state, run records
+results/
+# Snakemolt state: lock, journal, shared software environments
+.snakemolt/
+.snakemake/
+.DS_Store
+__pycache__/

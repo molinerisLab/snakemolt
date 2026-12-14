@@ -1,0 +1,5 @@
+# Default command-line arguments for every analysis (found from results/<analysis>/ through the
+# workflow link, and from the project root through --snakefile workflow/Snakefile).
+# Relative paths are resolved against the analysis working directory.
+conda-prefix: ../../.snakemolt/envs
+printshellcmds: true

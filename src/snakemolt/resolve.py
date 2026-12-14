@@ -1,0 +1,198 @@
+"""Configuration resolution, shared by the workflow layer and the CLI.
+
+resolve(A):
+    f = config/A.yaml
+    if "frozen_from" in f: base = {}                 # snapshot: no parent, no defaults
+    elif "parent" in f:    base = resolve(parent)    # a frozen parent yields its snapshot
+    else:                  base = config/defaults.yaml
+    return deep_merge(base, f minus reserved keys)
+
+Maps merge recursively, everything else (lists included) is replaced whole, an omitted key
+inherits. There is no deletion. Cycles and missing parents are errors.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import yamlio
+from .errors import SnakemoltError
+from .naming import check_name
+from .project import Project
+
+RESERVED_KEYS = ("parent", "frozen_from")
+
+Path_ = tuple  # a key path inside the configuration
+
+
+@dataclass
+class AnalysisFile:
+    name: str
+    data: dict  # settings, reserved keys removed
+    parent: str | None = None
+    frozen: bool = False
+    frozen_from: str | None = None
+
+    @property
+    def state(self) -> str:
+        return "frozen" if self.frozen else "live"
+
+    @property
+    def is_root(self) -> bool:
+        return not self.frozen and self.parent is None
+
+
+def parse_analysis(name: str, raw: dict, source: str = "") -> AnalysisFile:
+    raw = dict(raw)
+    source = source or f"config/{name}.yaml"
+    if "parent" in raw and "frozen_from" in raw:
+        raise SnakemoltError(f"{source} sets both 'parent' and 'frozen_from'; keep one.")
+    if "parent" in raw:
+        parent = raw.pop("parent")
+        if parent is None:
+            raise SnakemoltError(f"{source}: 'parent' must name an analysis.")
+        check_name(parent, f"parent of {name}")
+        return AnalysisFile(name, raw, parent=parent)
+    if "frozen_from" in raw:
+        ff = raw.pop("frozen_from")
+        if ff is not None:
+            check_name(ff, f"frozen_from of {name}")
+        return AnalysisFile(name, raw, frozen=True, frozen_from=ff)
+    return AnalysisFile(name, raw)
+
+
+def read_analysis(project: Project, name: str) -> AnalysisFile:
+    check_name(name)
+    path = project.analysis_file(name)
+    if not path.is_file():
+        raise SnakemoltError(f"Analysis {name!r} does not exist (no {project.rel(path)}).")
+    return parse_analysis(name, yamlio.load(path), project.rel(path))
+
+
+def chain(project: Project, name: str) -> list[AnalysisFile]:
+    """The analyses whose files make up ``name``'s configuration, base first.
+
+    The chain stops at the first frozen analysis (whose snapshot is the base) or at a live root
+    (whose base is ``config/defaults.yaml``).
+    """
+    files: list[AnalysisFile] = []
+    seen: list[str] = []
+    current = name
+    while True:
+        if current in seen:
+            cycle = " -> ".join([*seen, current])
+            raise SnakemoltError(f"Cycle in analysis parents: {cycle}")
+        seen.append(current)
+        try:
+            f = read_analysis(project, current)
+        except SnakemoltError:
+            if current == name:
+                raise
+            raise SnakemoltError(
+                f"Analysis {seen[-2]!r} names parent {current!r}, which does not exist."
+            ) from None
+        files.append(f)
+        if f.frozen or f.parent is None:
+            break
+        current = f.parent
+    files.reverse()
+    return files
+
+
+# --- merging ---------------------------------------------------------------------------
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    """Return a new dict: maps merge recursively, anything else replaces."""
+    out = copy.deepcopy(base)
+    _merge(out, over, None, None, ())
+    return out
+
+
+def _label_leaves(value: Any, origins: dict, label: str, path: Path_) -> None:
+    if isinstance(value, dict) and value:
+        for k, v in value.items():
+            _label_leaves(v, origins, label, path + (k,))
+    else:
+        origins[path] = label
+
+
+def _drop_under(origins: dict, path: Path_) -> None:
+    n = len(path)
+    for p in [p for p in origins if p[:n] == path]:
+        del origins[p]
+
+
+def _merge(base: dict, over: dict, origins: dict | None, label: str | None, path: Path_) -> None:
+    for k, v in over.items():
+        p = path + (k,)
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge(base[k], v, origins, label, p)
+            if origins is not None and not v and not base[k]:
+                origins[p] = label
+        else:
+            base[k] = copy.deepcopy(v)
+            if origins is not None:
+                _drop_under(origins, p)
+                _label_leaves(base[k], origins, label, p)
+
+
+@dataclass
+class Resolved:
+    name: str
+    config: dict
+    origins: dict = field(default_factory=dict)  # key path -> source label
+    chain: list[str] = field(default_factory=list)  # base first
+    base: str = "defaults"  # "defaults" or "frozen:<name>"
+    frozen: bool = False
+    parent: str | None = None
+    frozen_from: str | None = None
+    cli: dict = field(default_factory=dict)
+
+    @property
+    def divergent(self) -> bool:
+        return bool(self.cli)
+
+
+def resolve(project: Project, name: str, cli: dict | None = None) -> Resolved:
+    files = chain(project, name)
+    config: dict = {}
+    origins: dict = {}
+    first = files[0]
+    if first.frozen:
+        base = f"frozen:{first.name}"
+    else:
+        base = "defaults"
+        _merge(config, yamlio.load(project.defaults_file), origins, "defaults", ())
+    for f in files:
+        label = f"frozen:{f.name}" if f.frozen else f"analysis:{f.name}"
+        _merge(config, f.data, origins, label, ())
+    if cli:
+        _merge(config, cli, origins, "cli", ())
+    own = files[-1]
+    return Resolved(
+        name=name,
+        config=config,
+        origins=origins,
+        chain=[f.name for f in files],
+        base=base,
+        frozen=own.frozen,
+        parent=own.parent,
+        frozen_from=own.frozen_from,
+        cli=copy.deepcopy(cli or {}),
+    )
+
+
+def get_path(data: dict, path: Path_, default: Any = None) -> Any:
+    cur: Any = data
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+def pointer(path: Path_) -> str:
+    return "/" + "/".join(str(k).replace("~", "~0").replace("/", "~1") for k in path)

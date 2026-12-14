@@ -1,0 +1,6 @@
+config["_module_saw"] = True
+rule mstep:
+    input: "results/m/c.txt"
+    output: "results/m1/x.txt"
+    conda: "envs/m1.yaml"
+    shell: "cat {input} > {output}; echo m1 >> {output}"

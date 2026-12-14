@@ -1,0 +1,50 @@
+import os, sys, json, time
+from pathlib import Path
+E = os.environ.get
+ANCHOR = E("P0_ANCHOR") == "1"
+WF = Path(workflow.main_snakefile).resolve().parent
+def B(p):
+    return str(WF / p) if ANCHOR else p
+print("P0 main_snakefile=", workflow.main_snakefile, "basedir=", workflow.basedir, "cwd=", os.getcwd(), file=sys.stderr)
+
+rule all:
+    input: "results/m1/x.txt"
+
+configfile: "../../config/defaults.yaml"
+configfile: "config.yaml"
+
+def _marker(name):
+    def h(log):
+        Path(name).write_text(json.dumps({"t": time.time(), "log": str(log), "touch": getattr(workflow, "touch", None)}))
+    return h
+
+if E("P0_MAIN_HANDLER_FIRST") == "1":
+    onstart: _marker(".p0_onstart_main")(log)
+
+for f in ["rules/common.smk"]:
+    include: B(f)
+
+if E("P0_HANDLER_IN_INCLUDE") == "1":
+    include: B("rules/handler.smk")
+
+module m1:
+    snakefile: B("modules/m1/workflow/Snakefile")
+    config: config
+
+use rule * from m1 as m1_*
+print("P0 module_saw_same_dict=", config.get("_module_saw"), file=sys.stderr)
+
+if E("P0_OVERRIDE") == "1":
+    include: B("rules/override.smk")
+    if E("P0_NO_ORDER") != "1":
+        sys.path.insert(0, str(WF / "lib"))
+        import p0lib
+        p0lib.order(workflow, ["step2_A", "step2"])
+
+if E("P0_DOTDOT") == "1":
+    include: B("../extra.smk")
+
+if E("P0_MAIN_HANDLER_FIRST") != "1":
+    onstart: _marker(".p0_onstart_main")(log)
+onsuccess: _marker(".p0_onsuccess")(log)
+onerror: _marker(".p0_onerror")(log)

@@ -1,0 +1,16 @@
+name: snakemolt
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - uses: mamba-org/setup-micromamba@v2
+        with: {environment-file: environment.yaml}
+      - name: Configurations, lineage and overrides
+        shell: bash -el {0}
+        run: snakemolt check
+      - name: Generated reference is up to date
+        shell: bash -el {0}
+        run: snakemolt docs check

@@ -1,0 +1,9 @@
+# Snakemolt project settings. The Snakefile stops if the installed versions differ from these pins.
+[project]
+name = "@@PROJECT@@"
+
+[snakemolt]
+version = "@@SNAKEMOLT_VERSION@@"
+
+[snakemake]
+version = "@@SNAKEMAKE_VERSION@@"

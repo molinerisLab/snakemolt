@@ -1,0 +1,12 @@
+# Every default of the project, including each module's section.
+# Analyses override these in config/<analysis>.yaml.
+
+# Input text files, one per sample: <data_dir>/<sample>.txt (relative to results/<analysis>/).
+data_dir: ../../data
+samples: [s1, s2, s3]
+
+count:
+  min_length: 1        # words shorter than this are not counted
+
+stats:                 # module workflow/modules/stats
+  top_n: 5             # how many words the summary keeps

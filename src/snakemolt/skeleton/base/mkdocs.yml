@@ -1,0 +1,5 @@
+site_name: @@PROJECT@@
+docs_dir: docs
+nav:
+  - Guides: guides/index.md
+  - Reference: reference/index.md

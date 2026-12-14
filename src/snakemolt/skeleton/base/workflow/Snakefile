@@ -1,0 +1,27 @@
+#: @module: Project entry point: loads Snakemolt, imports the modules, defines the targets.
+import snakemolt
+
+SM = snakemolt.setup(workflow, config)
+
+
+rule all:
+    input:
+        SM.targets([
+            # project-wide targets, e.g. "results/<module>/summary.tsv"
+        ]),
+
+
+# Modules: one per stage, held as git submodules in workflow/modules/<module>/.
+# module example:
+#     snakefile: SM.path("modules/example/workflow/Snakefile")
+#     config: config
+# use rule * from example as example_*
+
+# Project rules that no module provides:
+# include: SM.path("rules/common.smk")
+
+# Rule overrides of this analysis and its ancestors (workflow/rules/<analysis>.smk).
+for _f in SM.override_files():
+    include: _f
+
+SM.finalize()

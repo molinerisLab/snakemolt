@@ -1,0 +1,206 @@
+"""``snakemolt check``: everything that can be verified without running Snakemake.
+
+It runs in CI and as an optional pre-commit hook. Each finding is a :class:`Problem`; errors make
+the command fail, warnings are printed only.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+
+from . import overrides, schema, yamlio
+from .errors import SnakemoltError
+from .naming import check_name
+from .project import Project
+from .resolve import read_analysis, resolve
+
+
+@dataclass
+class Problem:
+    where: str
+    message: str
+    level: str = "error"
+
+    def __str__(self) -> str:
+        return f"{self.level}: {self.where}: {self.message}"
+
+
+def _pins_in_environment(text: str) -> dict[str, str]:
+    """``snakemake`` / ``snakemolt`` pins written as ``name ==X`` (or ``snakemake-minimal``)."""
+    found = {}
+    for name, key in (("snakemake-minimal", "snakemake"), ("snakemake", "snakemake"), ("snakemolt", "snakemolt")):
+        m = re.search(rf"^\s*-\s*{re.escape(name)}\s*==\s*([^\s#]+)", text, re.M)
+        if m and key not in found:
+            found[key] = m.group(1)
+    return found
+
+
+def check_settings(project: Project) -> list[Problem]:
+    out: list[Problem] = []
+    where = project.rel(project.settings_file)
+    try:
+        settings = project.settings()
+    except Exception as e:  # tomllib error
+        return [Problem(where, f"cannot be read: {e}")]
+    pins = {k: (settings.get(k) or {}).get("version") for k in ("snakemolt", "snakemake")}
+    for k, v in pins.items():
+        if not v:
+            out.append(Problem(where, f"[{k}] version is not set."))
+    env = project.root / "environment.yaml"
+    if not env.is_file():
+        out.append(Problem("environment.yaml", "is missing; it pins the versions that run the project.", "warning"))
+    else:
+        env_pins = _pins_in_environment(env.read_text())
+        for k, v in pins.items():
+            if v and env_pins.get(k) != v:
+                out.append(Problem(
+                    "environment.yaml",
+                    f"pins {k} {env_pins.get(k) or '(nothing)'} but {where} pins {v}; keep them equal.",
+                ))
+    from .layer import check_versions
+
+    try:
+        check_versions(project)
+    except SnakemoltError as e:
+        out.append(Problem("environment", str(e)))
+    return out
+
+
+def check_defaults(project: Project, composed: dict) -> list[Problem]:
+    """``config/defaults.yaml`` alone must satisfy the full schema: every key has a default."""
+    where = project.rel(project.defaults_file)
+    if not project.defaults_file.is_file():
+        return [Problem(where, "is missing.")]
+    try:
+        defaults = yamlio.load(project.defaults_file)
+    except SnakemoltError as e:
+        return [Problem(where, str(e))]
+    return [Problem(where, p) for p in schema.problems(defaults, composed)]
+
+
+def check_analysis(project: Project, name: str, composed: dict | None, defaults: dict) -> list[Problem]:
+    where = f"analysis {name}"
+    try:
+        check_name(name)
+        own = read_analysis(project, name)
+        res = resolve(project, name)
+    except SnakemoltError as e:
+        return [Problem(where, str(e))]
+    out: list[Problem] = []
+    if composed is not None:
+        out += [Problem(where, p) for p in schema.problems(res.config, composed, defaults)]
+    plan = overrides.plan(project, res)
+    out += [Problem(where, p) for p in plan.problems]
+    rules = project.rules_file(name)
+    if rules.is_file():
+        text = rules.read_text()
+        starts = sum(l.startswith(overrides.FROZEN_BLOCK_START) for l in text.splitlines())
+        ends = sum(l.startswith(overrides.FROZEN_BLOCK_END) for l in text.splitlines())
+        if starts != ends:
+            out.append(Problem(project.rel(rules), f"{starts} copied-block start(s) but {ends} end(s)."))
+    out += check_lineage(project, name, own)
+    return out
+
+
+def check_lineage(project: Project, name: str, own) -> list[Problem]:
+    from . import lineage
+
+    lf = project.lineage_file(name)
+    where = project.rel(lf)
+    try:
+        data = lineage.load(project, name)
+    except SnakemoltError as e:
+        return [Problem(where, str(e))]
+    if data is None:
+        if own.parent:
+            return [Problem(
+                f"analysis {name}",
+                f"has parent {own.parent} but no {where}: it was not made with 'snakemolt derive', "
+                "so promote has no baseline to compare against.",
+                "warning",
+            )]
+        return []
+    out = []
+    if data.get("analysis") != name:
+        out.append(Problem(where, f"is about analysis {data.get('analysis')!r}, not {name!r}."))
+    derived_from = (data.get("derived") or {}).get("parent")
+    if own.frozen:
+        if derived_from and own.frozen_from != derived_from:
+            out.append(Problem(
+                f"analysis {name}",
+                f"is frozen from {own.frozen_from!r}, but {where} says it was derived from {derived_from!r}.",
+            ))
+    elif own.parent != derived_from:
+        now = f"parent {own.parent!r}" if own.parent else "no parent"
+        out.append(Problem(
+            f"analysis {name}",
+            f"has {now}, but {where} says it was derived from {derived_from!r} "
+            "(re-parenting is not supported; restore 'parent:').",
+        ))
+    return out
+
+
+def check_workdirs(project: Project, analyses: list[str]) -> list[Problem]:
+    out: list[Problem] = []
+    results = project.results_dir
+    if not results.is_dir():
+        return out
+    for d in sorted(results.iterdir()):
+        if d.name.startswith(".") or not d.is_dir():
+            continue
+        where = project.rel(d)
+        if d.name not in analyses:
+            if (d / "config.yaml").is_symlink() or (d / "workflow").is_symlink():
+                out.append(Problem(where, "is a working directory of no analysis (config/"
+                                          f"{d.name}.yaml does not exist).", "warning"))
+            continue
+        expect = {"workflow": "../../workflow", "config.yaml": f"../../config/{d.name}.yaml"}
+        for link, target in expect.items():
+            p = d / link
+            if not p.is_symlink() or os.readlink(p) != target:
+                out.append(Problem(f"{where}/{link}", f"should be a link to {target}."))
+        mod = d / "modifications.smk"
+        if project.rules_file(d.name).is_file() and not mod.is_symlink():
+            out.append(Problem(f"{where}/modifications.smk",
+                               f"is missing (a link to ../../workflow/rules/{d.name}.smk).", "warning"))
+    return out
+
+
+def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]:
+    if not project.lineage_dir.is_dir():
+        return []
+    return [
+        Problem(project.rel(f), f"belongs to no analysis (config/{f.stem}.yaml does not exist).", "warning")
+        for f in sorted(project.lineage_dir.glob("*.yaml"))
+        if f.stem not in analyses
+    ]
+
+
+def check(project: Project) -> list[Problem]:
+    out = check_settings(project)
+    composed = None
+    try:
+        composed = schema.compose(project)
+    except SnakemoltError as e:
+        out.append(Problem("schema", str(e)))
+    if composed is not None:
+        out += check_defaults(project, composed)
+    try:
+        defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
+    except SnakemoltError:
+        defaults = {}
+    analyses = project.analyses()
+    for name in analyses:
+        out += check_analysis(project, name, composed, defaults)
+    out += check_orphan_lineage(project, analyses)
+    out += check_workdirs(project, analyses)
+    return out
+
+
+def errors(problems: list[Problem]) -> list[Problem]:
+    return [p for p in problems if p.level == "error"]
+
+
+__all__ = ["Problem", "check", "errors"]

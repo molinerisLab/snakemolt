@@ -1,0 +1,267 @@
+"""Command-line interface: ``snakemolt <command>``."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+from .errors import SnakemoltError
+from .project import Project
+
+
+def _project(args) -> Project:
+    return Project.find(getattr(args, "project", None))
+
+
+def _report(project: Project | None, outcome) -> None:
+    print(outcome.message)
+    for n in outcome.notes:
+        print(n)
+    if project is not None:
+        s = outcome.suggestion(project)
+        if s:
+            print(f"\nSuggested commit (snakemolt never commits):\n  {s}")
+
+
+# --- commands --------------------------------------------------------------------------
+
+
+def cmd_init(args):
+    from .lifecycle import init
+
+    out = init(Path(args.directory), example=args.example, name=args.name)
+    print(out.message)
+    for n in out.notes:
+        print(n)
+    print(f"\nNext:\n  cd {args.directory}\n  git add -A && git commit -m 'Snakemolt project skeleton'")
+    print("  snakemolt new <analysis>")
+
+
+def cmd_new(args):
+    from .lifecycle import new
+
+    p = _project(args)
+    _report(p, new(p, args.name))
+
+
+def cmd_derive(args):
+    from .lifecycle import derive
+
+    p = _project(args)
+    reuse = None
+    if args.reuse_results or args.copy or args.hardlink:
+        from .reuse import make_reuse
+
+        method = "copy" if args.copy else "hardlink" if args.hardlink else "reflink"
+        if args.dry_run:
+            from .reuse import report
+
+            print(report(p, args.parent, method))
+            return
+        reuse = make_reuse(method)
+    elif args.dry_run:
+        raise SnakemoltError("--dry-run only applies with --reuse-results.")
+    _report(p, derive(p, args.parent, args.child, reuse=reuse))
+
+
+def cmd_run(args):
+    p = _project(args)
+    wd = p.workdir(args.analysis)
+    if not p.exists(args.analysis):
+        raise SnakemoltError(f"Analysis {args.analysis!r} does not exist.")
+    if not wd.is_dir():
+        raise SnakemoltError(f"results/{args.analysis} does not exist; recreate it with 'snakemolt new' or restore it.")
+    cmd = [sys.executable, "-m", "snakemake", "--snakefile", str(p.workflow_dir / "Snakefile"),
+           "--directory", str(wd), *args.snakemake_args]
+    return subprocess.call(cmd)
+
+
+def cmd_show_config(args):
+    from .inspection import show_config
+
+    p = _project(args)
+    sys.stdout.write(show_config(p, args.analysis, origins=not args.plain))
+
+
+def cmd_tree(args):
+    from .inspection import tree
+
+    sys.stdout.write(tree(_project(args)))
+
+
+def cmd_freeze(args):
+    from .lifecycle import freeze
+
+    p = _project(args)
+    _report(p, freeze(p, args.analysis))
+
+
+def cmd_promote(args):
+    from .promote import promote
+
+    p = _project(args)
+    out = promote(p, args.analysis, apply=not args.preview, accept_conflicts=args.accept_conflicts)
+    _report(p, out)
+
+
+def cmd_delete(args):
+    from .lifecycle import delete
+
+    p = _project(args)
+    _report(p, delete(p, args.analysis, workdir=args.workdir))
+
+
+def cmd_override(args):
+    from .lifecycle import override
+
+    p = _project(args)
+    _report(p, override(p, args.analysis, args.rule))
+
+
+def cmd_check(args):
+    from .checks import check
+
+    from .checks import errors
+
+    p = _project(args)
+    problems = check(p)
+    for pr in problems:
+        print(pr)
+    bad = errors(problems)
+    if bad:
+        print(f"\n{len(bad)} error(s), {len(problems) - len(bad)} warning(s).")
+        return 1
+    if problems:
+        print(f"\n{len(problems)} warning(s).")
+    print("All analyses resolve, validate and agree with their lineage.")
+    return 0
+
+
+def cmd_diff(args):
+    from .diff import diff
+
+    p = _project(args)
+    sys.stdout.write(diff(p, args.a, args.b, recorded=args.recorded))
+
+
+def cmd_trace(args):
+    from .diff import trace
+
+    p = _project(args)
+    sys.stdout.write(trace(p, args.path))
+
+
+def cmd_docs(args):
+    from .docs import build, check as docs_check
+
+    p = _project(args)
+    if args.docs_command == "build":
+        print(build(p))
+        return 0
+    stale = docs_check(p)
+    if stale:
+        print("\n".join(stale))
+        return 1
+    print("The generated reference is up to date.")
+    return 0
+
+
+# --- parser ----------------------------------------------------------------------------
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="snakemolt", description="Manage the analyses of a Snakemolt project.")
+    ap.add_argument("--version", action="version", version=f"snakemolt {__version__}")
+    ap.add_argument("-C", "--project", metavar="DIR", help="project directory (default: search upwards from here)")
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    s = sub.add_parser("init", help="create a project skeleton")
+    s.add_argument("directory")
+    s.add_argument("--example", action="store_true", help="include a small example workflow")
+    s.add_argument("--name", help="project name (default: the directory name)")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("new", help="create an analysis over config/defaults.yaml")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_new)
+
+    s = sub.add_parser("derive", help="create a live child analysis")
+    s.add_argument("parent")
+    s.add_argument("child")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--reuse-results", action="store_true", help="start from reflinks of the parent's outputs and metadata")
+    g.add_argument("--copy", action="store_true", help="reuse results by full copy (uses disk)")
+    g.add_argument("--hardlink", action="store_true", help="reuse results by hard links (in-place writes reach both)")
+    s.add_argument("--dry-run", action="store_true", help="with a reuse mode: report what it would take")
+    s.set_defaults(func=cmd_derive)
+
+    s = sub.add_parser("run", help="run Snakemake for an analysis (extra arguments go to Snakemake)")
+    s.add_argument("analysis")
+    s.add_argument("snakemake_args", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("show-config", help="effective configuration and the origin of each value")
+    s.add_argument("analysis")
+    s.add_argument("--plain", action="store_true", help="omit origins")
+    s.set_defaults(func=cmd_show_config)
+
+    s = sub.add_parser("tree", help="lineage of all analyses")
+    s.set_defaults(func=cmd_tree)
+
+    s = sub.add_parser("freeze", help="detach an analysis from live inheritance")
+    s.add_argument("analysis")
+    s.set_defaults(func=cmd_freeze)
+
+    s = sub.add_parser("promote", help="move a child's changes into its parent; the child freezes")
+    s.add_argument("analysis")
+    s.add_argument("--preview", action="store_true", help="show what would change, change nothing")
+    s.add_argument("--accept-conflicts", action="store_true",
+                   help="go ahead although some live descendants will stop on competing overrides")
+    s.set_defaults(func=cmd_promote)
+
+    s = sub.add_parser("delete", help="delete an analysis that has no live children")
+    s.add_argument("analysis")
+    s.add_argument("--workdir", action="store_true", help="also remove results/<analysis>/")
+    s.set_defaults(func=cmd_delete)
+
+    s = sub.add_parser("override", help="append an override stub for a rule")
+    s.add_argument("analysis")
+    s.add_argument("rule")
+    s.set_defaults(func=cmd_override)
+
+    s = sub.add_parser("check", help="resolve, validate and lint every analysis")
+    s.set_defaults(func=cmd_check)
+
+    s = sub.add_parser("diff", help="compare two analyses, or the runs that produced two outputs")
+    s.add_argument("a")
+    s.add_argument("b")
+    s.add_argument("--recorded", action="store_true", help="compare the last recorded runs")
+    s.set_defaults(func=cmd_diff)
+
+    s = sub.add_parser("trace", help="which run wrote an output")
+    s.add_argument("path")
+    s.set_defaults(func=cmd_trace)
+
+    s = sub.add_parser("docs", help="generated reference documentation")
+    s.add_argument("docs_command", choices=["build", "check"])
+    s.set_defaults(func=cmd_docs)
+    return ap
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        rc = args.func(args)
+    except SnakemoltError as e:
+        print(f"snakemolt: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    return int(rc or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

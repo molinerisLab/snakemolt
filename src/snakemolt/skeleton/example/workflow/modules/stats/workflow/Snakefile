@@ -1,0 +1,20 @@
+#: @module: Summary statistics of word counts (a module with the official workflow layout).
+
+#:
+#: @summary: Keep the most frequent words
+#: @tags: stats
+#: Ties are broken alphabetically.
+#:
+rule top_words:
+    input:
+        #: Word counts summed over samples.
+        #: Columns: word, count.
+        merged="results/count/all.counts.tsv",
+    output:
+        #: The most frequent words, most frequent first, with a header.
+        #: Columns: word, count.
+        top="results/stats/top_words.tsv",
+    params:
+        n=config["stats"]["top_n"],
+    script:
+        "scripts/top_words.py"

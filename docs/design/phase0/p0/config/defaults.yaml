@@ -1,0 +1,3 @@
+input: ../../data/in.txt
+step1: {k: 1}
+step2: {t: 1}
