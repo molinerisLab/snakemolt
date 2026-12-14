@@ -124,9 +124,13 @@ def output_stamp(path: Path) -> dict | None:
 
 def writer_problem(path: Path, writer: dict, meta: dict | None) -> str | None:
     """Shared evidence policy for trace and output comparisons."""
-    if writer.get("state") != "recorded":
-        return ("--touch changed metadata without producing content" if writer.get("state") == "unknown"
-                else "the writer is incomplete")
+    state = writer.get("state")
+    if state != "recorded":
+        return {
+            "unknown": "--touch changed metadata without producing content",
+            "unconfirmed": ("the run was killed, and a write in its time window may have come from "
+                            "another run without Snakemolt's hooks"),
+        }.get(state, "the writer is incomplete")
     if not meta:
         return "missing or unreadable Snakemake metadata"
     if meta.get("incomplete"):
@@ -309,7 +313,13 @@ class RunRecorder:
         return self._foreign_locks()
 
     def close_interrupted(self) -> None:
-        """Close records left 'running' by a killed run, attributing only evidenced outputs."""
+        """Close records left 'running' by a killed run.
+
+        A killed run never listed what it wrote. Of the outputs it planned, those written
+        between its start and this run's are kept as its writers, but as ``unconfirmed``: a run
+        with --no-hooks (or --rerun-incomplete after an --unlock) in that window leaves the same
+        traces, so trace, diff and reuse do not take them as evidence.
+        """
         for p in list_records(self._workdir()):
             if self.path is not None and p == self.path:
                 continue
@@ -323,8 +333,12 @@ class RunRecorder:
             planned = rec.pop("planned_outputs", None)
             if start is not None:
                 writers = writers_since(self._workdir(), start, end=self._start_fs, touch=rec.get("mode") == "touch")
-                rec["writers"] = writers if not isinstance(planned, list) else [
+                writers = writers if not isinstance(planned, list) else [
                     w for w in writers if w["path"] in set(planned)]
+                for w in writers:
+                    if w["state"] == "recorded":
+                        w["state"] = "unconfirmed"
+                rec["writers"] = writers
             rec["outcome"] = "interrupted"
             rec["closed_by"] = self.record.get("id") if self.record else None
             rec["end"] = None

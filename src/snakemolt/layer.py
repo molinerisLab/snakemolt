@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import os
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
@@ -105,6 +106,25 @@ def analysis_from_cwd(project: Project) -> str:
     return name
 
 
+class _RuleRegistry(OrderedDict):
+    """Snakemake's rule registry, in which a replaced rule's name finds the analysis's version.
+
+    Lookups by name (``-R``, ``--until``, targets) follow the alias; iterating lists each rule once.
+    """
+
+    def __init__(self, rules, aliases: dict[str, str]):
+        super().__init__(rules)
+        self.aliases = aliases
+
+    def __contains__(self, name) -> bool:
+        return super().__contains__(name) or super().__contains__(self.aliases.get(name))
+
+    def __missing__(self, name):
+        if name in self.aliases and super().__contains__(self.aliases[name]):
+            return self[self.aliases[name]]
+        raise KeyError(name)
+
+
 class Context:
     """What ``snakemolt.setup()`` returns to the Snakefile (conventionally named ``SM``)."""
 
@@ -137,17 +157,53 @@ class Context:
 
     # --- end of the Snakefile ----------------------------------------------------------
     def finalize(self) -> None:
-        """Order rule versions and register the run-record handlers. Call it last."""
+        """Retire replaced rule versions and register the run-record handlers. Call it last."""
         if self._finalized:
             return
         self._rebase_versions()
-        for group in self.override_plan.ruleorder_groups():
-            self.workflow.ruleorder(*group)
+        self._retire_replaced()
         from .runs import RunRecorder
 
         RunRecorder(self).register()
         self._finalized = True
 
+    def _retire_replaced(self) -> None:
+        """Take every replaced version of an overridden rule out of this analysis's workflow.
+
+        A ``ruleorder`` only says which producer Snakemake prefers: when the newest version
+        cannot be used (an input it needs is missing), Snakemake quietly picks the next one,
+        and ``input: rules.R.output`` names R as the producer outright. So the replaced rules
+        are removed from the rules Snakemake schedules, and references to them are rebound:
+        ``ruleorder`` and ``localrules`` entries name the newest version instead, inputs pinned
+        to a replaced rule go back to the ordinary search for a producer, and a replaced rule's
+        name on the command line (``-R count_words``) means the newest version. ``rules.R``
+        still works in ``params:`` or ``run:`` code.
+        """
+        wf = self.workflow
+        newest = {}
+        for group in self.override_plan.ruleorder_groups():
+            for name in group[1:]:
+                newest[name] = group[0]
+        if not newest:
+            return
+        try:
+            registry, order, local = wf._rules, wf._ruleorder.order, wf._localrules
+        except AttributeError as e:
+            raise SnakemoltError(
+                f"This Snakemake version does not expose {e.name!r}, which Snakemolt needs to apply "
+                "rule overrides; use the Snakemake version the project pins."
+            ) from None
+        for name in newest:
+            registry.pop(name, None)
+        wf._rules = _RuleRegistry(registry, newest)
+        for rule in wf.rules:
+            for item, dep in list(rule.dependencies.items()):
+                if dep in newest:
+                    del rule.dependencies[item]
+        order[:] = [list(dict.fromkeys(newest.get(n, n) for n in clause)) for clause in order]
+        for name in newest.keys() & local:
+            local.discard(name)
+            local.add(newest[name])
 
     def _rebase_versions(self) -> None:
         """Resolve relative paths of every override version against the overridden rule.

@@ -75,3 +75,69 @@ def test_override_checks_ancestor_files_not_its_own(example):
     assert "count_words_kid" not in p.read("workflow/rules/kid.smk")
     p.commit()
     assert "use rule count_words_par as count_words_kid" in p.sm("override", "kid", "count_words").stdout
+
+
+ALTERNATE = '''#: @module: kid
+
+#: @summary: Count words of the alternate input with a stricter threshold
+use rule count_words as count_words_kid with:
+    input:
+        txt="../../data/alternate/{sample}.txt"
+    params:
+        min_length=6
+'''
+
+
+def test_override_never_falls_back_to_the_shared_rule(example):
+    # ruleorder only prefers the override: without its inputs Snakemake used the shared rule.
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.write("workflow/rules/kid.smk", ALTERNATE)
+    p.sm("restore")
+    p.commit()
+    for present in ((), ("s1",)):
+        for s in present:
+            p.write(f"data/alternate/{s}.txt", p.read(f"data/{s}.txt"))
+        p.commit()
+        r = p.snakemake("kid", "-F", check=False)
+        assert r.returncode != 0, present
+        msg = r.stdout + r.stderr
+        missing = "s2" if present else "s1"
+        assert "count_words" not in chosen(r), present
+        assert "Missing input files for rule count_words_kid" in msg and f"data/alternate/{missing}.txt" in msg
+    for s in ("s2", "s3"):
+        p.write(f"data/alternate/{s}.txt", p.read(f"data/{s}.txt"))
+    p.commit()
+    log = p.snakemake("kid", "-F").stderr
+    assert log.count("(Rule: count_words_kid)") == 3 and "(Rule: count_words)" not in log
+    # the shared rule's name, given on the command line, means the analysis's version
+    assert chosen(p.snakemake("kid", "-n", "-R", "count_words")).count("count_words_kid") == 3
+
+
+def test_rule_reference_resolves_to_the_override(example):
+    # input: rules.upstream.output pinned the shared producer, bypassing ruleorder.
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule upstream:
+    output: "results/up.txt"
+    params: n=3
+    shell: "echo {params.n} > {output}"
+
+rule downstream:
+    input: rules.upstream.output
+    output: "results/down.txt"
+    shell: "cp {input} {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.write("workflow/rules/kid.smk", "#: @module: kid\n\n#: @summary: n 7\n"
+            "use rule upstream as upstream_kid with:\n    params:\n        n=7\n")
+    p.sm("restore")
+    p.commit()
+    p.snakemake("kid", "results/down.txt")
+    p.snakemake("par", "results/down.txt")
+    assert p.read("results/kid/results/down.txt").strip() == "7"
+    assert p.read("results/par/results/down.txt").strip() == "3"

@@ -185,7 +185,6 @@ def test_diff_rejects_unconfirmed_writer(example, flag):
     result = p.sm("diff", a, b, check=False)
     assert result.returncode == 2 and "writer state: unknown" in result.stderr
     assert "written by:" not in result.stderr
-    # reuse leaves behind outputs whose metadata is missing/stale (--drop-metadata) or came from
-    # --touch; a real --no-hooks run still has valid Snakemake metadata and is reused.
+    # reuse, like diff, needs a run record that vouches for the output
     out = p.sm("derive", "kid", "other", "--copy").stdout
-    assert ("stay behind" in out) == (flag != "--no-hooks")
+    assert f"stay behind ({TOP})" in out

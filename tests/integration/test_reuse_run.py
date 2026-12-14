@@ -304,11 +304,15 @@ def test_touched_output_stays_behind_and_is_rebuilt(example):
     assert jobs(p.snakemake("grand", "-n")) == ["all", "stats_top_words"]
     p.snakemake("grand")
     assert len((grand / TOP).read_text().splitlines()) == 3
-    # a later real --no-hooks run supersedes the earlier --touch metadata and can be reused
+    # a later real run without Snakemolt's hooks leaves no record to vouch for the file
     p.snakemake("kid", "--no-hooks", "--forcerun", "stats_top_words")
     out2 = p.sm("derive", "kid", "grand2", "--copy").stdout
-    assert "stay behind" not in out2
-    assert len((p.root / "results/grand2" / TOP).read_text().splitlines()) == 3
+    assert f"without a matching run record stay behind ({TOP})" in out2
+    # a recorded run does
+    p.snakemake("kid", "--forcerun", "stats_top_words")
+    out3 = p.sm("derive", "kid", "grand3", "--copy").stdout
+    assert "stay behind" not in out3
+    assert len((p.root / "results/grand3" / TOP).read_text().splitlines()) == 3
 
 
 def test_damaged_run_record_blocks_reuse_with_clear_error(example):
@@ -340,3 +344,69 @@ rule logged:
     assert "2 file(s) of jobs last run with --touch stay behind (logs/logged.log, results/logged.txt)" in out
     assert "without current Snakemake metadata" not in out
     assert not (p.root / "results/kid/logs/logged.log").exists()
+
+
+def derive_reused_and_clean(p, parent, method, edit="", targets=()):
+    """Derive a reused and a clean child of ``parent``, give both ``edit``, run both.
+
+    Returns what reuse printed. Reuse is right only if both children end with the same files.
+    """
+    out = p.sm("derive", parent, "reused", method).stdout
+    p.sm("derive", parent, "clean")
+    for child in ("reused", "clean"):
+        p.append(f"config/{child}.yaml", edit)
+    p.commit()
+    p.snakemake("reused", *targets)
+    p.snakemake("clean", *targets)
+    return out
+
+
+def assert_same_results(p, *files):
+    for f in files:
+        assert p.read(f"results/reused/{f}") == p.read(f"results/clean/{f}"), f
+
+
+@pytest.mark.parametrize("method,cleaned", [("--copy", ("s1", "s2", "s3")), ("--hardlink", ("s1",))])
+def test_outputs_made_from_files_that_stay_behind_are_rebuilt(example, method, cleaned):
+    # Without the count files' records, the reused merge and summary looked current to Snakemake,
+    # which then never rebuilt the counts for the child's new min_length.
+    p = ran_par(example)
+    p.snakemake("par", "--cleanup-metadata", *[f"results/count/{s}.counts.tsv" for s in cleaned])
+    out = derive_reused_and_clean(p, "par", method, "count: {min_length: 6}\n")
+    assert "made from files that stay behind also stay behind (results/count/all.counts.tsv" in out
+    assert_same_results(p, TOP, "results/count/all.counts.tsv")
+
+
+def test_deleted_temp_outputs_with_records_are_not_left_behind(example):
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule tmp_upper:
+    input: "results/count/all.counts.tsv"
+    output: temp("results/tmp/upper.tsv")
+    shell: "tr a-z A-Z < {input} > {output}"
+
+rule from_tmp:
+    input: "results/tmp/upper.tsv"
+    output: "results/from_tmp.tsv"
+    shell: "head -n 3 {input} > {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    targets = ("all", "results/from_tmp.tsv")
+    p.snakemake("par", *targets)
+    assert not (p.root / "results/par/results/tmp/upper.tsv").exists()
+    out = derive_reused_and_clean(p, "par", "--copy", "count: {min_length: 6}\n", targets)
+    assert "stay behind" not in out
+    assert_same_results(p, TOP, "results/from_tmp.tsv")
+
+
+def test_unrecorded_touch_stays_behind(example):
+    # --touch with --no-hooks refreshes the metadata and no run record says so.
+    p = ran_par(example)
+    p.append("config/par.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    p.snakemake("par", "--touch", "--no-hooks")
+    out = derive_reused_and_clean(p, "par", "--copy")
+    assert f"without a matching run record stay behind ({TOP})" in out
+    assert_same_results(p, TOP)
+    assert len(p.read(f"results/reused/{TOP}").splitlines()) == 3

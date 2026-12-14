@@ -120,6 +120,8 @@ rules	3
 snake	3
 ```
 
+In `no_stopwords` the override replaces `count_words`: Snakemake never runs the shared rule there. If the cleaned copy of one sample couldn't be made, the run would stop with a missing-input error for `count_words_no_stopwords`, instead of quietly counting that sample with the shared rule. A rule that names the shared one in its input, as in `input: rules.count_words.output`, gets the override's output.
+
 The other analyses don't see the override. Run `base`: nothing changed for it, so there's nothing to do:
 
 ```bash

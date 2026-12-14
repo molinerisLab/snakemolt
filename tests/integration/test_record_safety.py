@@ -1,3 +1,5 @@
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -7,6 +9,8 @@ import pytest
 from .conftest import env
 
 pytestmark = pytest.mark.integration
+
+TOP = "results/stats/top_words.tsv"
 
 
 def test_dirty_submodule_patch_roundtrip_and_inheritance(example, tmp_path):
@@ -143,3 +147,40 @@ def test_checkpoint_outputs_are_claimed(example):
     (rec,) = p.records("base")
     assert [w["path"] for w in rec["writers"]] == ["results/after.txt", "results/cp.txt"]
     assert "recorded" in p.sm("trace", "results/base/results/cp.txt").stdout
+
+
+def test_writer_recovered_from_a_killed_run_is_unconfirmed(example):
+    # The killed run planned slow.txt, but a later run without hooks wrote it (with top_n 2).
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule slow:
+    output: "results/slow.txt"
+    params: n=config["stats"]["top_n"]
+    shell: "touch ready; if [ {params.n} = 5 ]; then sleep 60; fi; echo {params.n} > {output}"
+""")
+    p.sm("new", "base")
+    p.commit()
+    wd = p.root / "results/base"
+    driver = subprocess.Popen([sys.executable, "-m", "snakemake", "-c1", "slow"], cwd=wd, env=env(),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        until = time.monotonic() + 30
+        while not (wd / "ready").exists() and time.monotonic() < until:
+            time.sleep(0.1)
+        assert (wd / "ready").exists()
+    finally:
+        os.killpg(driver.pid, signal.SIGKILL)
+        driver.wait(timeout=30)
+    p.snakemake("base", "--unlock")
+    p.append("config/base.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    p.snakemake("base", "--no-hooks", "--rerun-incomplete", "slow")
+    assert p.read("results/base/results/slow.txt").strip() == "2"
+    p.snakemake("base", "all")
+    killed = p.records("base")[0]
+    assert killed["outcome"] == "interrupted"
+    assert [(w["path"], w["state"]) for w in killed["writers"]] == [("results/slow.txt", "unconfirmed")]
+    out = p.sm("trace", "results/base/results/slow.txt").stdout
+    assert "writer state: unknown" in out and "the run was killed" in out
+    r = p.sm("diff", "results/base/results/slow.txt", f"results/base/{TOP}", check=False)
+    assert r.returncode == 2 and "Cannot confirm the producer of results/base/results/slow.txt" in r.stderr
