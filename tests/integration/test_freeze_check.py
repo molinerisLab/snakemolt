@@ -366,7 +366,7 @@ def test_promote_blocks_a_parent_rule_file_it_breaks(example, monkeypatch):
     p = example
     supersedes_family(p)
     monkeypatch.setattr(overrides, "_split_header", old_split)
-    monkeypatch.setattr(promote, "freeze_changes", lambda *a: type("F", (), {"writes": {}, "event": {}})())
+    monkeypatch.setattr(promote, "freeze_changes", lambda *a: type("F", (), {"writes": {}, "event": {}, "stats": {}})())
     plan = promote.make_plan(Project(p.root), "kid")
     assert any(b.startswith("par's rule file after promotion: Competing overrides") for b in plan.blocked)
 

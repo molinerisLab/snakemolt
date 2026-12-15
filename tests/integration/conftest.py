@@ -86,3 +86,86 @@ def init_project(tmp_path):
         return Proj(root)
 
     return _init
+
+
+def hash_files(root: Path, rels) -> dict[str, str | None]:
+    """SHA-256 hex digest per project-relative path (None when absent)."""
+    import hashlib
+
+    out: dict[str, str | None] = {}
+    for rel in rels:
+        p = root / rel
+        if p.is_file():
+            out[str(rel)] = hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            out[str(rel)] = None
+    return out
+
+
+def snapshot_analysis(p: Proj, name: str, output_rels=("results/stats/top_words.tsv",)) -> dict:
+    """Capture effective config, origins, rule chain, script identity and output bytes."""
+    import hashlib
+
+    from snakemolt import overrides
+    from snakemolt.project import Project
+    from snakemolt.resolve import pointer, resolve
+
+    proj = Project(p.root)
+    res = resolve(proj, name)
+    plan = overrides.plan(proj, res)
+    scripts_info = {}
+    try:
+        from snakemolt import scripts as sm_scripts
+
+        scripts_info = sm_scripts.effective_summary(proj, res, plan)
+    except Exception:
+        pass
+    outputs = {}
+    for rel in output_rels:
+        f = p.root / "results" / name / rel
+        outputs[rel] = f.read_bytes() if f.is_file() else None
+    return {
+        "name": name,
+        "chain": list(res.chain),
+        "frozen": res.frozen,
+        "parent": res.parent,
+        "config": res.config,
+        "origins": {pointer(k): v for k, v in sorted(res.origins.items())},
+        "versions": {r: [v.name for v in vs] for r, vs in sorted(plan.versions.items())},
+        "new_rules": sorted(r for r, _, _ in plan.new_rules),
+        "scripts": scripts_info,
+        "outputs": outputs,
+        "output_hashes": {
+            k: hashlib.sha256(v).hexdigest() if v is not None else None for k, v in outputs.items()
+        },
+    }
+
+
+def build_reference_tree(p: Proj, *, b_changes: bool = False, c_child: bool = False) -> Proj:
+    """Build the reference hierarchy: A -> B -> (C, D, F[frozen] -> G), A -> E, X."""
+    p.sm("new", "A")
+    p.sm("new", "X")
+    p.commit("create roots A and X")
+    p.sm("derive", "A", "B")
+    p.sm("derive", "A", "E")
+    if b_changes:
+        p.append("config/B.yaml", "stats:\n  top_n: 3\n")
+        p.sm("override", "B", "count_words")
+        p.append("workflow/rules/B.smk", "    params:\n        min_length=2,\n")
+    p.commit("derive B and E from A")
+    p.sm("derive", "B", "C")
+    p.sm("derive", "B", "D")
+    p.sm("derive", "B", "F")
+    p.commit("derive C, D, F from B")
+    p.sm("freeze", "F")
+    p.commit("freeze F")
+    p.sm("derive", "F", "G")
+    if c_child:
+        p.sm("derive", "C", "H")
+    p.commit("derive G from F")
+    return p
+
+
+@pytest.fixture
+def ref_tree(example):
+    return build_reference_tree(example)

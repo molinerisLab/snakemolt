@@ -14,3 +14,5 @@ results/
 site/
 # Local preview settings of the Claude desktop app
 .claude/launch.json
+.DS_Store
+.Rhistory

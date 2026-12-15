@@ -648,6 +648,13 @@ def show(root: Path, rev: str, path: str) -> str:
     return git(root, "show", f"{rev}:{path}")
 
 
+def show_bytes(root: Path, rev: str, path: str) -> bytes:
+    r = subprocess.run(["git", "-C", str(root), "show", f"{rev}:{path}"], capture_output=True)
+    if r.returncode != 0:
+        raise SnakemoltError(f"git show {rev}:{path} failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
 def _symlink_add_patch(top: Path, rel: str, target_bytes: bytes) -> bytes:
     """Emit a ``new file mode 120000`` Git patch for symlink ``rel`` without touching ``.git/``.
 

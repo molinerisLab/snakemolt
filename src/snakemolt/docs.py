@@ -581,7 +581,7 @@ def source_files(project: Project) -> list[Path]:
     out = []
     for p in sorted(wf.rglob("*")):
         rel = p.relative_to(wf)
-        if not p.is_file() or any(part.startswith(".") for part in rel.parts) or rel.parts[0] == "profiles":
+        if not p.is_file() or any(part.startswith(".") for part in rel.parts) or rel.parts[0] in ("profiles", "analysis_scripts"):
             continue
         if p.name == "Snakefile" or p.suffix in (".smk", ".snakefile"):
             out.append(p)

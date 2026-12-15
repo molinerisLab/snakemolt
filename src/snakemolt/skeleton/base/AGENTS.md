@@ -10,4 +10,5 @@ Documentation lives in `#:` comments next to the code; `docs/reference/` is gene
 - Never evaluate an input function to find its files; describe what it selects.
 - Never edit files under `docs/reference/`; run `snakemolt docs build`.
 - Every scientific description you write is a draft: an analyst who knows the method reviews it.
-- Never edit `config/lineage/`; it is written by snakemolt.
+- Never edit `config/lineage/` or `workflow/analysis_scripts/<analysis>/manifest.yaml`; both are written by snakemolt.
+- To modify a rule's script for one analysis only, run `snakemolt override <analysis> <rule> --script` instead of editing shared scripts under `workflow/`.

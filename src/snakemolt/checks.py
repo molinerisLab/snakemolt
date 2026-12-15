@@ -10,7 +10,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import overrides, schema, yamlio
+from . import overrides, schema, scripts, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import Project
@@ -110,6 +110,7 @@ def check_analysis(project: Project, name: str, composed: dict | None, defaults:
         if starts != ends:
             out.append(Problem(project.rel(rules), f"{starts} copied-block start(s) but {ends} end(s)."))
     out += check_lineage(project, name, own)
+    out += [Problem(where, e) for e in scripts.check_analysis_scripts(project, name, res, plan)]
     return out
 
 
@@ -187,6 +188,31 @@ def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]
     ]
 
 
+def check_orphan_scripts(project: Project, analyses: list[str]) -> list[Problem]:
+    base = project.analysis_scripts_dir
+    if not os.path.lexists(base):
+        return []
+    if base.is_symlink():
+        return [Problem(project.rel(base), "is a symlink; workflow/analysis_scripts must be a real directory.")]
+    if not base.is_dir():
+        return []
+    out: list[Problem] = []
+    for d in sorted(base.iterdir()):
+        if d.name.startswith("."):
+            continue
+        if d.name not in analyses:
+            out.append(Problem(project.rel(d), f"belongs to no analysis (config/{d.name}.yaml does not exist).", "warning"))
+            continue
+        try:
+            _managed, unmanaged = scripts.managed_files_of(project, d.name)
+        except SnakemoltError as e:
+            out.append(Problem(project.rel(d), str(e)))
+            continue
+        for u in unmanaged:
+            out.append(Problem(project.rel(u), "is not listed in manifest.yaml (unmanaged file under analysis_scripts).", "warning"))
+    return out
+
+
 def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
     """Analysis files (and symlink targets) that Git ignores, or symlinks that are broken or leave the repo."""
     from . import gitutil
@@ -194,6 +220,13 @@ def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
     files = [project.settings_file, project.defaults_file]
     for name in analyses:
         files += [project.analysis_file(name), project.rules_file(name), project.lineage_file(name)]
+        try:
+            managed, _unmanaged = scripts.managed_files_of(project, name)
+            files += managed
+        except SnakemoltError:
+            mf = project.scripts_manifest(name)
+            if os.path.lexists(mf):
+                files.append(mf)
     present = [f for f in files if f.exists() or f.is_symlink()]
     out: list[Problem] = []
     if not gitutil.is_repo(project.root):
@@ -248,6 +281,7 @@ def check(project: Project) -> list[Problem]:
     for name in analyses:
         out += check_analysis(project, name, composed, defaults)
     out += check_orphan_lineage(project, analyses)
+    out += check_orphan_scripts(project, analyses)
     out += check_workdirs(project, analyses)
     out += check_ignored(project, analyses)
     return out

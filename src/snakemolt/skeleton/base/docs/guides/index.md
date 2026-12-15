@@ -45,11 +45,48 @@ Use string keys, lists, mappings, strings, booleans, finite numbers and
 Snakemolt rejects values that cannot be recorded faithfully. Diff and
 promotion distinguish `true`, `1` and `1.0`.
 
+## Shared files vs. private variants
+
+`workflow/Snakefile`, shared modules under `workflow/modules/`, shared scripts, shared rules, and
+`config/defaults.yaml` are project-wide. Direct edits there affect every analysis that uses them,
+including frozen analyses.
+
+Keep per-analysis experiments private inside:
+
+- `config/<analysis>.yaml` — configuration deltas (`parent:` points to the live parent).
+- `workflow/rules/<analysis>.smk` — private rule overrides and added rules (`snakemolt override <A> <rule>`).
+- `workflow/analysis_scripts/<analysis>/` — private managed script copies and `manifest.yaml` (`snakemolt override <A> <rule> --script`).
+
+## Private managed scripts
+
+Snakemake's `use rule ... with:` cannot replace a `script:` directive. Run
+`snakemolt override <analysis> <rule> --script` to copy the rule's currently effective standalone
+local script (shared or inherited from a live ancestor) into
+`workflow/analysis_scripts/<analysis>/<rule>/<filename>` and record the binding in
+`workflow/analysis_scripts/<analysis>/manifest.yaml`. Bindings resolve along the same live chain as
+configuration (nearest wins).
+
+- A private script is a whole-file replacement; later edits to ancestor or shared scripts do not merge automatically.
+- Initial support covers standalone local `.py`, `.R`, and `.sh` scripts only. Dynamic templates, remote URIs, relative or sibling imports, `__file__` references, and sourced companion files are rejected. Relative imports and companion files resolve inside the private script's directory rather than reaching back into another variant or shared module directory.
+- `snakemolt freeze` materializes independent copies of inherited managed scripts so later edits to or deletion of a former owner cannot alter the frozen analysis or its live children. Shared scripts remain shared.
+- `snakemolt delete` deletes an analysis's managed script files and refuses if unmanaged files are present inside `workflow/analysis_scripts/<analysis>/`.
+
+## Selective promotion
+
+- Without selectors, `snakemolt promote <child>` runs **full promotion** into the immediate parent and freezes the child (including atomically copying owned managed scripts when there are no conflicts).
+- With one or more of `--config POINTER`, `--rule RULE`, or `--script RULE`, `snakemolt promote <child> [--to ANCESTOR]` runs **selective promotion** into a strict live ancestor (default: immediate parent), keeps the source live with its original parent, removes only transferred entries from the source, and preserves values equal to the target as redundant local pins.
+- Selection units are whole units: one JSON Pointer leaf (scalar, `null`, or whole list), one whole owned rule statement (with attached annotations), or one managed script.
+- Selective promotion blocks on missing verified baselines, divergent target edits, ownership changes, stale reversals, intermediate masking, missing helpers/dependencies, dangling references to retired rule names, or invalid descendants. It never modifies shared workflow files, `config/defaults.yaml`, intermediate analyses, past run records, or outputs.
+
 ## What triggers a rerun
 
 Pass settings that affect a job through its inputs or `params`, and keep
 Snakemake's default rerun triggers. A script that reads settings directly
-from `config` hides a change from the scheduler. Snakemake compares the set
+from `config` hides a change from the scheduler. For rules using `script:`,
+Snakemolt also compares each active script's recorded SHA-256 content digest
+against the output's latest confirmed run record when the `code` rerun trigger
+is enabled, so same-path script edits with an unchanged timestamp still
+invalidate affected jobs and their downstream consumers. Snakemake compares the set
 of a rule's param values, not which param has which value: swapping the
 values of two params of one rule (`low=1, high=5` to `low=5, high=1`) does
 not trigger a rerun. Snakemake also compares a rule's input files as an

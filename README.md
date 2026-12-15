@@ -11,10 +11,11 @@
 
 Try a stricter threshold, another aligner or a subset of the samples without copying the project. Snakemolt keeps every variant in one Git repository:
 
-- **One shared workflow.** Every analysis runs the same rules, so a fix reaches all of them.
+- **One shared workflow.** Every analysis runs the same rules, so a direct edit to shared files under `workflow/` or `config/defaults.yaml` reaches all of them.
 - **One small config file per analysis**, holding only what differs from its parent. `snakemolt show-config` prints the full configuration and where each value comes from.
-- **Analyses form a tree.** A child follows its parent's settings until you change them, and can override a shared rule without touching the other analyses.
-- **Freeze** an analysis when its results go into a figure: it keeps its full configuration and stops following its parent.
+- **Analyses form a tree.** A child follows its parent's settings until you change them, can override a shared rule (`snakemolt override <A> <rule>`), or can copy a rule's script privately (`snakemolt override <A> <rule> --script`) without touching other analyses or shared files.
+- **Selective or full promotion.** Promote a single reviewed correction (`--config`, `--rule`, or `--script`) back to any strict live ancestor (`--to`) while keeping the source live and unselected experiments private, or run `snakemolt promote <child>` without selectors to move all changes into the immediate parent and freeze the child.
+- **Freeze** an analysis when its results go into a figure: it keeps its full configuration, inherited rule overrides, and materialized copies of inherited private scripts, and stops following its parent.
 - **Executed runs leave a record** (unless `--no-hooks` is passed): the configuration used, the Git commit, the software versions, and which rule wrote each output.
 - **Plain Snakemake underneath.** Each analysis has its own working directory under `results/`, where `snakemake` works as usual.
 

@@ -213,6 +213,8 @@ class Context:
         self.override_plan = overrides.plan(project, resolved)
         overrides.require_clean(self.override_plan)
         self._finalized = False
+        self.script_bindings: dict = {}
+        self.effective_scripts: dict = {}
         self._seen_proxies: dict[int, object] = {}
         _install_flag_tracker(workflow)
         self._install_proxy_tracker()
@@ -297,11 +299,14 @@ class Context:
 
     # --- end of the Snakefile ----------------------------------------------------------
     def finalize(self) -> None:
-        """Retire replaced rule versions and register the run-record handlers. Call it last."""
+        """Retire replaced rule versions, bind private scripts, and register run-record handlers."""
         if self._finalized:
             return
         self._rebase_versions()
         self._retire_replaced()
+        from . import scripts
+
+        self.script_bindings, self.effective_scripts = scripts.apply_to_workflow(self)
         self._guard_partial_metadata()
         from .runs import RunRecorder
 
@@ -336,6 +341,14 @@ class Context:
                 if persistence is None:
                     return
                 forced = []
+                script_forced = []
+                triggers = {str(getattr(t, "name", t)).lower() for t in (getattr(wf, "rerun_triggers", None) or ())}
+                check_scripts = bool(self.effective_scripts) and "code" in triggers
+                claims_cache = None
+                meta_cache = None
+                wd = Path.cwd()
+                from . import runs as _runs
+
                 for job in list(dag.jobs):
                     if dag.needrun(job) or not job.output or job in dag._finished:
                         continue
@@ -345,7 +358,63 @@ class Context:
                     missing_meta = [f for f in job.output if persistence.metadata(f) is None]
                     if has_meta and missing_meta:
                         forced.append((job, missing_meta))
-                if not forced:
+                        continue
+                    # Also without any metadata (after --cleanup-metadata or --drop-metadata):
+                    # Snakemake then compares only script mtimes, which a same-timestamp edit or a
+                    # rebinding to an older file slips past.
+                    if check_scripts:
+                        root = self.override_plan.root_of(job.rule.name)
+                        cur_script = self.effective_scripts.get(root)
+                        if cur_script is None:
+                            continue
+                        if claims_cache is None:
+                            claims_cache = {}
+                            try:
+                                for _rf, rec, writer, _inh in _runs.latest_writers(wd):
+                                    claims_cache[writer["path"]] = (rec, writer)
+                            except SnakemoltError:
+                                claims_cache = {}
+                            meta_cache = dict(_runs.metadata_records(wd))
+                        is_managed = cur_script.get("owner") != "shared"
+                        reason_msg = None
+                        for f in job.output:
+                            out_str = str(f)
+                            claim = claims_cache.get(out_str)
+                            if claim is None:
+                                if is_managed:
+                                    reason_msg = "no run record with script identity for private script binding"
+                                    break
+                                continue
+                            rec, writer = claim
+                            meta = meta_cache.get(out_str)
+                            prob = _runs.writer_problem(wd / out_str, writer, meta)
+                            # The claim still names the output's script when Snakemake's metadata is
+                            # gone but the output is the recorded one, or after --touch ("unknown").
+                            usable = prob is None or writer.get("state") == "unknown" or (
+                                meta is None and writer.get("state") == "recorded"
+                                and writer.get("output_stamp")
+                                and _runs.output_stamp(wd / out_str) == writer["output_stamp"]
+                            )
+                            if not usable:
+                                if is_managed:
+                                    reason_msg = f"unconfirmed writer ({prob}) for private script binding"
+                                    break
+                                continue
+                            prev = writer.get("script") if isinstance(writer.get("script"), dict) else None
+                            if prev is None and isinstance(rec.get("scripts"), dict):
+                                prev = rec["scripts"].get(root)
+                            if isinstance(prev, dict) and prev.get("sha256"):
+                                if prev["sha256"] != cur_script.get("sha256"):
+                                    reason_msg = (
+                                        f"script content changed ({prev.get('path')} -> {cur_script.get('path')})"
+                                    )
+                                    break
+                            elif is_managed:
+                                reason_msg = "no recorded script identity for private script binding"
+                                break
+                        if reason_msg is not None:
+                            script_forced.append((job, reason_msg))
+                if not forced and not script_forced:
                     return
                 for job, missing_meta in forced:
                     dag.forcefiles.update(job.output)
@@ -356,6 +425,14 @@ class Context:
                         _warn(
                             f"forcing rule '{job.rule.name}' because its outputs have partial metadata "
                             f"(missing metadata for {shown}); downstream jobs will also rerun."
+                        )
+                for job, reason_msg in script_forced:
+                    dag.forcefiles.update(job.output)
+                    key = ("script", job.rule.name, reason_msg)
+                    if key not in warned:
+                        warned.add(key)
+                        _warn(
+                            f"forcing rule '{job.rule.name}' because {reason_msg}; downstream jobs will also rerun."
                         )
                 await orig_update(create_inventory=False)
 

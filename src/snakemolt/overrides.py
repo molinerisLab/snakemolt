@@ -23,6 +23,28 @@ from .project import Project
 from .resolve import Resolved
 from .scan import scan_file, scan_text
 
+
+def stub_hint(root: str) -> list[str]:
+    """Comment lines of the stub that ``snakemolt override`` appends (without indentation)."""
+    return [
+        "# Change only what this analysis needs, for example:",
+        "# params:",
+        "#     threshold=0.01,",
+        f"# Relative paths resolve like those of {root}; for a file of",
+        '# your own use SM.path("scripts/..."), a path under workflow/.',
+    ]
+
+
+_STUB_HINT_FIXED = frozenset(stub_hint("\0")) - {stub_hint("\0")[3]}
+_STUB_HINT_ROOT_RE = re.compile(r"# Relative paths resolve like those of \S+; for a file of")
+
+
+def is_stub_hint(line: str) -> bool:
+    """Whether ``line`` is one of the stub's own hint comments, which carry nothing of the user's."""
+    s = line.strip()
+    return s in _STUB_HINT_FIXED or bool(_STUB_HINT_ROOT_RE.fullmatch(s))
+
+
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
 _TAGGED = re.compile(r"^\s*#:\s*@[\w-]+\s*:")
 FROZEN_BLOCK_END = "# <<< snakemolt"
@@ -39,6 +61,7 @@ class Version:
     line: int
     extends: str
     copied: bool = False  # in a block that freeze copied from an ancestor's file
+    supersedes: str | None = None
 
 
 @dataclass
@@ -75,13 +98,23 @@ def candidate_files(project: Project, resolved: Resolved) -> list[tuple[str, Pat
 
 
 def chain_files(project: Project, resolved: Resolved,
-                texts: dict[Path, str] | None = None) -> list[tuple[str, Path]]:
-    """The rule files the analysis includes, ancestors first."""
+                texts: dict[Path, str | None] | None = None) -> list[tuple[str, Path]]:
+    """The rule files the analysis includes, ancestors first.
+
+    A ``None`` entry in ``texts`` denotes a file removed in a virtual overlay.
+    """
     texts = texts or {}
-    return [(n, f) for n, f in candidate_files(project, resolved) if f.is_file() or f in texts]
+    out: list[tuple[str, Path]] = []
+    for n, f in candidate_files(project, resolved):
+        if f in texts:
+            if texts[f] is not None:
+                out.append((n, f))
+        elif f.is_file():
+            out.append((n, f))
+    return out
 
 
-def plan(project: Project, resolved: Resolved, texts: dict[Path, str] | None = None) -> OverridePlan:
+def plan(project: Project, resolved: Resolved, texts: dict[Path, str | None] | None = None) -> OverridePlan:
     p = analyze(chain_files(project, resolved, texts), project=project, texts=texts)
     texts = texts or {}
     for _a, f in candidate_files(project, resolved):
@@ -171,7 +204,10 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
                         f"'#: @supersedes: {newest.name}' on the line above."
                     )
             if define(u.new, f, u.line):
-                versions.append(Version(u.new, analysis, f, u.line, u.base, copied=not own(u.line)))
+                versions.append(
+                    Version(u.new, analysis, f, u.line, u.base, copied=not own(u.line),
+                            supersedes=u.doc.get("supersedes"))
+                )
     return p
 
 

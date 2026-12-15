@@ -73,7 +73,7 @@ rule all:
         SM.targets(["results/stats/top_words.tsv"]),
 
 
-# Modules: one per stage. In a real project each is a git submodule.
+# Modules: one per stage (local directory or optional git submodule). Direct edits are project-wide.
 module stats:
     snakefile: SM.path("modules/stats/workflow/Snakefile")
     config: config
@@ -99,8 +99,8 @@ cat config/defaults.yaml
 ```
 
 ```output
-# Every default of the project, including each module's section.
-# Analyses override these in config/<analysis>.yaml.
+# Every project-wide default of the project, including each module's section.
+# Analyses override these privately in config/<analysis>.yaml.
 
 # Input text files, one per sample: <data_dir>/<sample>.txt (relative to results/<analysis>/).
 data_dir: ../../data

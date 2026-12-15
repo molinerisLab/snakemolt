@@ -24,7 +24,7 @@ import time
 from itertools import groupby
 from pathlib import Path
 
-from . import __version__, gitutil, yamlio
+from . import __version__, gitutil, scripts, yamlio
 from .errors import SnakemoltError
 from .overrides import FINGERPRINT_VERSION, added_blocks, fingerprint, version_blocks
 
@@ -416,6 +416,8 @@ class RunRecorder:
                 for root, vs in version_blocks(ctx.override_plan).items()
             },
             "added_rules": {name: fingerprint(text) for name, text in added_blocks(ctx.override_plan).items()},
+            "script_fingerprint_version": scripts.SCRIPT_FINGERPRINT_VERSION,
+            "scripts": {k: dict(v) for k, v in sorted((getattr(ctx, "effective_scripts", None) or {}).items())},
             "git": {
                 "commit": gitutil.head(root) if repo else None,
                 "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(ext_untracked)) if repo else None,
@@ -454,6 +456,7 @@ class RunRecorder:
         ctx = self.ctx
         project, r = ctx.project, ctx.resolved
         files = [project.analysis_file(n) for n in r.chain] + [f for _, f in ctx.override_plan.files]
+        files += scripts.candidate_files(project, r)
         files += [project.defaults_file, project.settings_file]
         return [f for f in files if f.exists() or f.is_symlink()]
 
@@ -516,7 +519,15 @@ class RunRecorder:
         start, end_ = getattr(self, "_planned_start", None), self._planned_outputs()
         planned = None if start is None and end_ is None else (start or set()) | (end_ or set())
         self.record.pop("planned_outputs", None)
-        self.record["writers"] = writers if planned is None else [w for w in writers if w["path"] in planned]
+        kept = writers if planned is None else [w for w in writers if w["path"] in planned]
+        rec_scripts = self.record.get("scripts") or {}
+        for w in kept:
+            rname = w.get("rule")
+            if rname:
+                sinfo = rec_scripts.get(self.ctx.override_plan.root_of(rname))
+                if sinfo is not None:
+                    w["script"] = dict(sinfo)
+        self.record["writers"] = kept
         _write(self.path, self.record)
 
     def onsuccess(self, log=None) -> None:

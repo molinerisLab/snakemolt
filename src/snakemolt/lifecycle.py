@@ -5,12 +5,13 @@ They return an :class:`Outcome` listing the tracked files they changed and a sug
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
-from . import REPOSITORY, __version__, gitutil, lineage, overrides, yamlio
+from . import REPOSITORY, __version__, gitutil, lineage, overrides, scripts, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import SETTINGS_FILE, Project
@@ -123,6 +124,7 @@ def ensure_unused(project: Project, name: str) -> None:
             project.analysis_file(name),
             project.lineage_file(name),
             project.rules_file(name),
+            project.scripts_dir(name),
             project.workdir(name),
         )
         if p.exists() or p.is_symlink()
@@ -143,6 +145,7 @@ def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
     if resolved.base == "defaults":
         files.append(project.defaults_file)
     files += [f for _, f in overrides.candidate_files(project, resolved)]  # deleted ones too
+    files += scripts.candidate_files(project, resolved)
     return files
 
 
@@ -295,6 +298,7 @@ def live_children(project: Project, name: str, *, strict: bool = False) -> list[
 class FreezeChanges:
     writes: dict  # Path -> text: the snapshot config and, if anything is copied, the rules file
     event: dict  # fields of the lineage event (without type/date/commit)
+    stats: dict = field(default_factory=dict)  # Path -> {"mode", "mtime_ns"} of copied scripts
 
 
 def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> FreezeChanges:
@@ -312,14 +316,17 @@ def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> Fre
                 + f"\nCheck how {project.rel(f)} is laid out (its '#: @module:' block, then the rules)."
             )
         writes[f] = rules_text
+    script_writes, copied_scripts, script_stats = scripts.freeze_script_changes(project, name, res)
+    writes.update(script_writes)
     event = dict(
         frozen_from=res.parent,
         keys=_leaf_pointers(own.data),
         rules=sorted({v.name for vs in plan.versions.values() for v in vs if v.analysis == name}
                      | {r for r, a, _ in plan.new_rules if a == name}),
         copied=[project.rel(f) for a, f in files if a != name],
+        **({"copied_scripts": copied_scripts} if copied_scripts else {}),
     )
-    return FreezeChanges(writes, event)
+    return FreezeChanges(writes, event, script_stats)
 
 
 def ensure_link(project: Project, name: str) -> str | None:
@@ -362,13 +369,14 @@ def freeze(project: Project, name: str) -> Outcome:
 
         fc = freeze_changes(project, name, res, plan, own)
         for path, text in fc.writes.items():
-            tx.write(path, text)
+            tx.write(path, text, **fc.stats.get(path, {}))
         rules_text = fc.writes.get(rules)
         data = lineage.load(project, name) or lineage.empty(name)
         data.setdefault("events", []).append(lineage.event(project, "freeze", **fc.event))
         tx.write(lin, lineage.dumps(data))
     link_note = ensure_link(project, name)
-    changed = [cfg, lin] + ([rules] if rules_text is not None else [])
+    script_paths = [p for p in fc.writes if p not in (cfg, rules)]
+    changed = [cfg, lin] + ([rules] if rules_text is not None else []) + sorted(script_paths)
     notes = [link_note] if link_note else []
     kids = live_children(project, name)
     if kids:
@@ -377,9 +385,11 @@ def freeze(project: Project, name: str) -> Outcome:
             f"{name}'s former ancestors and to config/defaults.yaml no longer reach them."
         )
     source = f"from {res.parent}" if res.parent else "from config/defaults.yaml"
+    tail = f", {project.rel(rules)} its full overrides" if rules_text is not None else ""
+    if script_paths:
+        tail += f", and {project.rel(project.scripts_dir(name))}/ its copied private scripts"
     return Outcome(
-        f"Froze {name!r} {source}: {project.rel(cfg)} now holds its full configuration"
-        + (f", {project.rel(rules)} its full overrides." if rules_text is not None else "."),
+        f"Froze {name!r} {source}: {project.rel(cfg)} now holds its full configuration{tail}.",
         changed=changed,
         commit_message=f"Freeze {name}",
         notes=notes,
@@ -401,12 +411,24 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
                 f"('snakemolt freeze <child>') or delete them."
             )
         cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
-        files = [f for f in (cfg, rules, lin) if f.exists() or f.is_symlink()]
+        managed_scripts, unmanaged_scripts = scripts.managed_files_of(project, name)
+        if unmanaged_scripts:
+            raise SnakemoltError(
+                f"Cannot delete {name!r}: {project.rel(project.scripts_dir(name))}/ contains unmanaged files "
+                "that Snakemolt will not delete or orphan:\n"
+                + "\n".join(f"  {project.rel(u)}" for u in unmanaged_scripts)
+                + "\nMove or remove them first, then retry."
+            )
+        files = [f for f in (cfg, rules, lin) if f.exists() or f.is_symlink()] + managed_scripts
         tx.require_clean(files, why="deleted files must be recoverable from Git", follow_links=False)
         tx.require_committed(files, why="deleted files must be recoverable from Git")
         tx.require_not_running([name])
         for f in files:
             tx.delete(f)
+        if os.path.lexists(project.scripts_dir(name)):
+            for f in managed_scripts:
+                tx.prune_empty_dirs(f.parent, project.analysis_scripts_dir)
+            tx.prune_empty_dirs(project.scripts_dir(name), project.analysis_scripts_dir)
         if workdir:
             tx.remove_workdir(name)
     frozen = []
@@ -449,8 +471,10 @@ def known_rules(project: Project) -> set[str]:
     return {name for name, (fd, r) in rule_index(docs).items() if fd.group != "analysis" and r.kind != "override"}
 
 
-def override(project: Project, analysis: str, rule: str) -> Outcome:
-    """Append a stub that extends the newest version of ``rule`` in the analysis's chain."""
+def override(project: Project, analysis: str, rule: str, *, script: bool = False) -> Outcome:
+    """Append a rule override stub, or with ``script=True`` create a private editable script copy."""
+    if script:
+        return override_script(project, analysis, rule)
     check_name(analysis)
     with Transaction(project, f"override {analysis} {rule}") as tx:  # recovers a crashed operation first
         res = resolve(project, analysis)
@@ -484,11 +508,7 @@ def override(project: Project, analysis: str, rule: str) -> Outcome:
         stub = (
             f"\n#:\n#: @summary: TODO what {analysis} changes in {root}\n#:\n"
             f"use rule {base} as {new_name} with:\n"
-            f"    # Change only what this analysis needs, for example:\n"
-            f"    # params:\n"
-            f"    #     threshold=0.01,\n"
-            f"    # Relative paths resolve like those of {root}; for a file of\n"
-            f"    # your own use SM.path(\"scripts/...\"), a path under workflow/.\n"
+            + "".join(f"    {h}\n" for h in overrides.stub_hint(root))
         )
         tx.require_not_running([analysis])
         tx.write(f, old + stub)
@@ -499,5 +519,107 @@ def override(project: Project, analysis: str, rule: str) -> Outcome:
         f"Appended 'use rule {base} as {new_name} with:' to {project.rel(f)} (extends {extends}).",
         changed=[f],
         commit_message=f"{analysis}: override {root}",
+        notes=notes,
+    )
+
+
+def override_script(project: Project, analysis: str, rule: str) -> Outcome:
+    """Create a private tracked copy of ``rule``'s effective local script for ``analysis``."""
+    check_name(analysis)
+    scripts.check_rule_ident(rule)
+    with Transaction(project, f"override {analysis} {rule} --script") as tx:
+        res = resolve(project, analysis)
+        plan = overrides.plan(project, res)
+        overrides.require_clean(plan)
+        root = plan.root_of(rule)
+        own_manifest = scripts.load_manifest(project, analysis)
+        if root in own_manifest:
+            raise SnakemoltError(
+                f"{analysis} already has a private script for {root!r}: "
+                f"{project.rel(own_manifest[root].abs_path)}; edit that file instead."
+            )
+        chain = scripts.chain_analyses(res)
+        pos = {n: i for i, n in enumerate(chain)}
+        # Ancestor positions whose bindings an explicit @supersedes bypasses: strictly after the
+        # version the superseding rule extends, up to the superseded version's owner, and before
+        # the superseding analysis itself (the same window check_supersedes_compat reports).
+        bypassed: set[int] = set()
+        vs = plan.versions.get(root) or []
+        by_name = {v.name: v for v in vs}
+        for v in vs:
+            if not v.supersedes or v.analysis not in pos:
+                continue
+            sup = by_name.get(v.supersedes)
+            if sup is None or sup.analysis not in pos:
+                continue
+            base_v = by_name.get(v.extends)
+            base_pos = pos[base_v.analysis] if (base_v and base_v.analysis in pos) else -1
+            bypassed.update(range(base_pos + 1, min(pos[v.analysis], pos[sup.analysis] + 1)))
+
+        inherited_binding = None
+        for anc in chain[:-1]:
+            if pos[anc] in bypassed:
+                continue
+            mb = scripts.load_manifest(project, anc)
+            if root in mb:
+                inherited_binding = mb[root]
+
+        if inherited_binding is not None:
+            where = project.rel(project.scripts_manifest(inherited_binding.owner))
+            scripts._check_contained_regular(project, inherited_binding.owner, inherited_binding.abs_path, where)
+            src_path = inherited_binding.abs_path
+            src_owner = inherited_binding.owner
+            src_rel = project.rel(src_path)
+            scripts.check_supported_script(src_path)
+        else:
+            src_path = scripts.resolve_shared_script(project, root, override_plan=plan)
+            src_owner = "shared"
+            src_rel = project.rel(src_path)
+            scripts.check_supported_script(src_path)
+
+        clean_inputs = (
+            [f for a, f in overrides.candidate_files(project, res) if a != analysis]
+            + [project.scripts_manifest(a) for a in chain[:-1]]
+            + [src_path]
+        )
+        tx.require_clean(
+            clean_inputs,
+            why="the private script copy records the committed version it was copied from",
+        )
+        tx.require_not_running([analysis])
+        rel_in_dir = f"{root}/{src_path.name}"
+        dst = project.scripts_dir(analysis) / rel_in_dir
+        scripts._check_no_symlinks_under(project.analysis_scripts_dir, dst, project.rel(dst))
+        if os.path.lexists(dst) or project.exact_exists(dst):
+            raise SnakemoltError(
+                f"{project.rel(dst)} already exists; refusing to overwrite an existing private script."
+            )
+        mf = project.scripts_manifest(analysis)
+        if os.path.lexists(mf):
+            scripts._check_no_symlinks_under(project.analysis_scripts_dir, mf, project.rel(mf))
+        data = src_path.read_bytes()
+        src_stat = scripts.file_stat(src_path)
+        entries = {r: scripts.binding_to_entry(b) for r, b in own_manifest.items()}
+        entries[root] = {
+            "path": rel_in_dir,
+            "source_owner": src_owner,
+            "source_path": src_rel,
+            "base_sha256": scripts.sha256_bytes(data),
+            "base_rule": plan.newest(root),
+        }
+        # Same bytes and mtime as the source: Snakemake's script-mtime check does not rerun
+        # anything until the copy is edited.
+        tx.write(dst, data, **src_stat)
+        tx.write(mf, scripts.dump_manifest(analysis, entries))
+    notes = [
+        f"Edit {project.rel(dst)} directly; {src_rel} was left unchanged.",
+        f"This copy is private to {analysis} and its live descendants (whole-file replacement; "
+        f"later edits to the source script do not merge automatically). Direct edits to shared "
+        f"files under workflow/ remain project-wide.",
+    ]
+    return Outcome(
+        f"Copied private script for {root!r} (from {src_owner}: {src_rel}) to {project.rel(dst)}.",
+        changed=[dst, mf],
+        commit_message=f"{analysis}: private script for {root}",
         notes=notes,
     )

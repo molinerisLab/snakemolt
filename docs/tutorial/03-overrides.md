@@ -134,4 +134,17 @@ Nothing to be done...
 ...
 ```
 
+## Override a rule's script privately
+
+Snakemake's `use rule ... with:` syntax cannot replace a rule's `script:` directive. To edit a rule's executable script for one analysis (and its live descendants) without touching the shared file, run:
+
+<!-- tutorial: skip -->
+```bash
+snakemolt override <analysis> stats_top_words --script
+```
+
+This copies the rule's currently effective standalone local script (the shared script, or an ancestor's private copy if one exists) into `workflow/analysis_scripts/<analysis>/stats_top_words/top_words.py` and records the binding in `workflow/analysis_scripts/<analysis>/manifest.yaml`. The original file is never edited, symlinked, or overwritten, and the copy is independent of ordinary parameter overrides.
+
+A private script is a **whole-file replacement**: later edits to the shared or ancestor script do not merge into it automatically. In the initial release, only standalone local `.py`, `.R`, and `.sh` scripts without dynamic templates, relative/sibling imports, `__file__` lookups, or sourced companion files are copied automatically. See [chapter 6](06-promote.md#selective-promotion) for a runnable example.
+
 Next: [freezing and checking](04-freeze-and-check.md).

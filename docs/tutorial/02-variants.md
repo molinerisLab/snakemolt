@@ -48,7 +48,7 @@ git add config
 git commit -qm "Derive long_words from base"
 ```
 
-`derive` also wrote `config/lineage/long_words.yaml`. Snakemolt maintains that file: it records the parent's configuration at the moment the child was derived.
+`derive` also wrote `config/lineage/long_words.yaml`. Snakemolt maintains that file: it records the parent's configuration and per-ancestor baseline evidence (effective settings, rule chains, shared rule identities, and private script digests) at the moment the child was derived, so later promotions can detect divergent edits.
 
 ## See where each value comes from
 
@@ -175,6 +175,9 @@ rules	3
 snake	3
 ```
 
-This is what live inheritance is for: a fix or a new setting in a parent reaches every live child, without editing each one.
+This is what live inheritance is for: a fix or a new setting in a parent reaches every live child, without editing each one. You can derive arbitrarily deep trees (`A` → `B` → `C` → …) with ordinary local modules and no Git submodules. Changes flow downward along live `parent:` edges only; moving a correction upward always requires an explicit `snakemolt promote`.
+
+!!! note "Shared files vs. private variants"
+    `workflow/Snakefile`, shared modules under `workflow/modules/`, shared scripts, shared rules, and `config/defaults.yaml` are project-wide. Direct edits there affect every analysis that uses them (including frozen analyses). Keep experiments private inside `config/<analysis>.yaml`, `workflow/rules/<analysis>.smk`, and `workflow/analysis_scripts/<analysis>/`.
 
 Next: [changing a rule for one analysis](03-overrides.md).

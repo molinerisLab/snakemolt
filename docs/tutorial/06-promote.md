@@ -2,9 +2,16 @@
 chapter: 6
 ---
 
-# 6. Promoting a variant into its parent
+# 6. Promoting a variant into an ancestor
 
-Variants are often experiments. Say ten words turn out to be the better summary, and from now on `base` and everything that follows it should keep ten. You could edit `config/base.yaml` by hand. `promote` does it for you, and does more:
+Variants are often experiments. Snakemolt supports two promotion modes:
+
+- **Full promotion** (`snakemolt promote <child>`, with no selectors): moves all of a child's changes into its immediate parent and freezes the child.
+- **Selective promotion** (`snakemolt promote <child>` with one or more of `--config`, `--rule`, or `--script`, and optional `--to <ancestor>`): transfers only the chosen corrections to a strict live ancestor while keeping the source live and leaving unselected experiments private.
+
+## Full promotion (into the immediate parent)
+
+Say ten words turn out to be the better summary, and from now on `base` and everything that follows it should keep ten. You could edit `config/base.yaml` by hand. Full `promote` does it for you, and does more:
 
 - it moves exactly what the child changed into the parent: settings, and rule overrides if it has any;
 - it checks each setting against what the parent changed since the child was derived, so the child doesn't silently undo a change to the parent;
@@ -57,7 +64,7 @@ snakemolt promote top10
 
 ```output
 snakemolt: Promote top10 into base (derived ...):
-  base's effective configuration and rules do not change.
+  base's effective configuration, rules and scripts do not change.
   top10 freezes at its current state (frozen_from: base); its outputs are left unchanged.
   Conflicts: base also changed these keys since top10 was derived (blocks the promotion):
     /stats/top_n: baseline 2, base now 4, top10 10
@@ -122,6 +129,123 @@ git commit -qm "Promote top10 into base"
 
 If `top10` had rule overrides, they would have moved too: its rule file moves to the end of `base`'s, and each rule it owns is renamed from `..._top10` to `..._base`.
 
-Promote changes configuration only. It copies no outputs, so `base`'s results were still made with `top_n: 2`. Snakemake will notice the changed setting at the next run, and the next chapter shows how to see the difference yourself.
+Promote changes definitions and lineage only. It copies no outputs, so `base`'s results were still made with `top_n: 2`. Snakemake will notice the changed setting at the next run, and the next chapter shows how to see the difference yourself.
+
+## Selective promotion (keep the source live) {#selective-promotion}
+
+Often a grandchild variant `C` holds both private experiments (a smaller sample subset, an extra plotting rule) and one reviewed correction that belongs back in `B` or root `A`. Pass one or more repeatable selectors to enter selective mode:
+
+- `--config POINTER` — one explicitly owned scalar, `null`, or whole-list value, addressed by RFC 6901 JSON Pointer (escape `/` as `~1` and `~` as `~0`; list indices, mappings, and reserved keys `parent`/`frozen_from` are rejected).
+- `--rule RULE` — one whole explicitly owned override statement (by canonical root, e.g. `stats_top_words`) or added rule (by exact name, e.g. `plot_C`).
+- `--script RULE` — one explicitly owned private managed script (by canonical rule name).
+
+Each selector transfers one whole unit (there is no automatic splitting of two edits inside the same rule or script; inspect the preview diff first and split mixed edits manually if needed). Use `--to <ancestor>` to target any strict live ancestor (default: immediate parent). `--to` alone and `--accept-conflicts` are refused in selective mode. A local value, rule, or script that already equals the target is reported as redundant and preserved as a local pin.
+
+### Three-generation worked example
+
+To keep the main `demo` project unchanged for chapter 7, start a fresh example project next to it. The example keeps `workflow/modules/stats` as an ordinary local module (no Git submodules required):
+
+```bash
+cd ..
+snakemolt init family --example
+cd family
+git add -A
+git commit -qm "Snakemolt project skeleton"
+snakemolt new A
+git add config/A.yaml
+git commit -qm "New analysis A"
+snakemolt derive A B
+git add config
+git commit -qm "Derive B from A"
+snakemolt derive B C
+git add config
+git commit -qm "Derive C from B"
+```
+
+In `C`, keep `samples: [s1]` and `count.min_length: 4` private, add a private `plot_C` rule, add a rule override of `stats_top_words` that you want to send back to `A`, and make a private copy of `stats_top_words`'s script to fix formatting without touching `workflow/modules/stats/workflow/scripts/top_words.py`:
+
+```yaml title="config/C.yaml"
+parent: B
+# Settings of C that differ from B:
+samples: [s1]
+count:
+  min_length: 4
+```
+
+```python title="workflow/rules/C.smk"
+#: @module: Rule overrides of analysis C.
+
+#:
+#: @summary: Keep the top 3 words in the summary
+#:
+use rule stats_top_words as stats_top_words_C with:
+    params:
+        n=3,
+
+#:
+#: @summary: Private diagnostic output for C
+#:
+rule plot_C:
+    output: "results/plot.txt"
+    shell: "echo private > {output}"
+```
+
+```bash
+snakemolt override C stats_top_words --script
+```
+
+```output
+Copied private script for 'stats_top_words' (from shared: workflow/modules/stats/workflow/scripts/top_words.py) to workflow/analysis_scripts/C/stats_top_words/top_words.py.
+...
+```
+
+Commit `C`'s changes, then preview promoting only the `stats_top_words` rule override directly to `A` (leaving `samples`, `count.min_length`, `plot_C`, and `C`'s private script private):
+
+```bash
+git add config workflow
+git commit -qm "C: private experiment, rule correction, and private script"
+snakemolt promote C --to A --rule stats_top_words --preview
+```
+
+```output
+Selective promotion  C -> A
+Move                 stats_top_words_C -> stats_top_words_A
+Adopt correction     A, B
+Keep correction      C (now inherits through B)
+Keep private in C    /samples, /count/min_length, plot_C, script:stats_top_words
+Source after apply   C remains live, parent B
+...
+Conflicts            none
+Note                 shared workflow files and config/defaults.yaml are NOT modified (direct edits there remain project-wide).
+...
+Preview only         no files changed
+```
+
+Apply the selective promotion and commit the changed paths:
+
+```bash
+snakemolt promote C --to A --rule stats_top_words
+```
+
+```output
+Selectively promoted 1 item(s) from C into A; C remains live (parent B).
+...
+```
+
+```bash
+git add config workflow
+git commit -qm "Promote stats_top_words rule override from C to A"
+snakemolt check
+```
+
+```output
+All analyses resolve, validate and agree with their lineage.
+```
+
+`A` and `B` now use `stats_top_words_A`, while `C` stays live under `B`, inherits `stats_top_words_A`, and retains `/samples`, `/count/min_length`, `plot_C`, and its private script. Neither `config/defaults.yaml` nor any file under `workflow/modules/` was modified. Return to `demo` to continue the tutorial:
+
+```bash
+cd ../demo
+```
 
 Next: [comparing analyses and tracing results](07-diff-and-trace.md).
