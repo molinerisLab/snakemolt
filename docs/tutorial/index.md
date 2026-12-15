@@ -1,65 +1,107 @@
-# Tutorial
+---
+title: Tutorial
+hide:
+  - navigation
+  - toc
+---
 
-In about half an hour you'll build a small project and grow it into several related analyses. Along the way you'll see what Snakemolt adds to a Snakemake workflow. The tutorial assumes you already know Snakemake and Git.
+<div class="sm-guide-intro" markdown>
 
-1. [A project and its first analysis](01-first-analysis.md): create a project, add an analysis, run it.
-2. [Variants that follow their parent](02-variants.md): derive an analysis and see where each setting comes from.
-3. [Changing a rule for one analysis](03-overrides.md): override a shared rule in one analysis only.
-4. [Freezing and checking](04-freeze-and-check.md): stop an analysis from following its parent, validate the whole project, and delete an analysis.
-5. [Reusing a parent's results](05-reuse.md): start a child from its parent's outputs, so only the steps that changed run again.
-6. [Promoting a variant into its parent](06-promote.md): move a child's changes into its parent, and resolve a conflict.
-7. [Comparing analyses and tracing results](07-diff-and-trace.md): see how two analyses or two results differ, and which run made a file.
-8. [Documentation generated from the workflow](08-docs.md): turn the workflow's comments into reference pages, and keep them current.
+<div markdown>
 
-The example workflow counts words in three short text files, so every run takes a few seconds and needs no conda environments.
+# Explore a word-count workflow
 
-## What you need
+Which words occur most often in three text files? Build a table, change the counting rules for one analysis and trace both results back to the runs that produced them.
 
-- macOS or Linux. On Windows, use [WSL](https://learn.microsoft.com/windows/wsl/).
-- Git.
-- Python 3.11 or newer, and Snakemake 9.27. Snakemolt pins the Snakemake version it was tested with.
+[Set up your terminal](#prepare-your-terminal){ .md-button .md-button--primary }
+[Command reference](reference.md){ .md-button }
 
-## Install
+</div>
 
-A separate conda environment keeps Snakemolt's Snakemake version apart from any other you have. These steps use `mamba`; `micromamba` and `conda` take the same arguments.
+<figure class="sm-workflow" aria-labelledby="sample-workflow">
+  <figcaption id="sample-workflow">How the example produces a table</figcaption>
+  <ol>
+    <li><code>count_words</code><span>Count each of three samples separately</span></li>
+    <li><code>merge_counts</code><span>Sum the three counts for each word</span></li>
+    <li><code>stats_top_words</code><span>Write the five most frequent words</span></li>
+  </ol>
+</figure>
 
-Create the environment:
+</div>
+
+## Follow the tutorial
+
+<div class="grid cards sm-lessons" markdown>
+
+-   :material-source-branch:{ .lg } **Build a family of analyses**
+
+    1. [Run your first analysis](01-first-analysis.md)
+    2. [Derive a variant and follow its settings](02-variants.md)
+    3. [Give one variant its own rule](03-overrides.md)
+    4. [Freeze, validate and delete an analysis](04-freeze-and-check.md)
+
+-   :material-file-search-outline:{ .lg } **Work with results**
+
+    5. [Reuse the parent’s completed jobs](05-reuse.md)
+    6. [Promote a reviewed change](06-promote.md)
+    7. [Find out why two results differ](07-diff-and-trace.md)
+
+-   :material-book-open-page-variant-outline:{ .lg } **Maintain the workflow**
+
+    8. [Generate reference pages from rules](08-docs.md)
+    9. [Restore a project after cloning](09-restore.md)
+    10. [Adapt the Snakefile to your own inputs](10-workflow-helpers.md)
+
+</div>
+
+Start with the [first analysis](01-first-analysis.md) if Snakemolt is already installed. Use the same terminal for all ten chapters so the files and commits you create carry forward.
+
+## Prepare your terminal
+
+Use a Bash-compatible shell on macOS, Linux or Windows with WSL, Git configured with your commit name and email, and a text editor. The example uses a little Snakemake syntax. Each run uses one core and the input files come with the project.
+
+Create an isolated environment for the tested Snakemake version. These commands use `mamba`. You can substitute `micromamba` or `conda` if that is your environment manager.
 
 <!-- tutorial: skip -->
-```bash
+```bash { .copy title="Run in terminal" }
 mamba create -n snakemolt -c conda-forge -c bioconda python=3.12 git snakemake-minimal=9.27.2
 ```
 
-Activate it. Do this again in every new terminal:
+Activate the environment after it finishes installing. Repeat activation when you open a new terminal.
 
 <!-- tutorial: skip -->
-```bash
+```bash { .copy title="Run in terminal" }
 mamba activate snakemolt
 ```
 
-Install Snakemolt into it:
+With the environment active, install Snakemolt. If you have the source checkout open, run this from its directory to follow the version of the code you have locally.
 
 <!-- tutorial: skip -->
-```bash
-pip install "git+https://github.com/warrok97ao/snakemolt"
+```bash { .copy title="Run in terminal" }
+python -m pip install -e .
 ```
 
-!!! tip "No access to the repository?"
-    Snakemolt is not on PyPI or Bioconda yet, and its GitHub repository is private for now, so the command above works only if you have access to it. If you have a copy of the repository, install that instead: `pip install -e path/to/snakemolt`.
+For installation directly from the project repository, use the following command instead.
 
-Check that the `snakemolt` command works:
+<!-- tutorial: skip -->
+```bash { .copy title="Run in terminal" }
+python -m pip install "git+https://github.com/molinerisLab/snakemolt"
+```
 
-```bash
+## Read your first example
+
+Copy the command below into the terminal and press Enter. Compare what it prints with the **Expected output** panel. In this guide, `...` in output stands for variable text or omitted lines.
+
+```bash { .copy title="Run in terminal" }
 snakemolt --version
 ```
 
-```output
+```output title="Expected output"
 snakemolt ...
 ```
 
-## How to read the pages
+A panel headed **Edit file** gives you a path and the complete contents to save in your editor. Paths are relative to the project you are working in. If the example asks you to inspect a file with `cat`, its contents appear as expected output.
 
-- Each dark box is a terminal. The lines after `$` are commands: the copy button in the corner copies them, without the `$`. Paste them into your terminal and press Enter.
-- The lower, dimmer part of a box shows what you should see. A `...` stands for lines that vary, such as timestamps and paths, or that don't matter here.
-- A light box with a file name on top shows a file's whole content: make the file read exactly that.
-- Run everything in the same terminal, starting from an empty directory **outside** any Git repository. The pages build on each other.
+Start chapter 1 in an empty working directory **outside any Git repository**, with the environment still active. Keep the same terminal as you go. The chapters build on the files and commits you create.
+
+[Create your first analysis :material-arrow-right:](01-first-analysis.md){ .md-button .md-button--primary }

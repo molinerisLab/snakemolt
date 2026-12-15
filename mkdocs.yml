@@ -2,12 +2,15 @@
 # src/snakemolt/skeleton/base/mkdocs.yml, which `snakemolt init` writes into new projects.
 site_name: Snakemolt
 site_description: One Snakemake workflow, many related analyses side by side.
-repo_url: https://github.com/warrok97ao/snakemolt
-repo_name: warrok97ao/snakemolt
+repo_url: https://github.com/molinerisLab/snakemolt
+repo_name: molinerisLab/snakemolt
 docs_dir: docs
 exclude_docs: |
   design/
   requirements.txt
+
+not_in_nav: |
+  /tutorial/coming-soon.md
 
 theme:
   name: material
@@ -21,7 +24,7 @@ theme:
     - navigation.sections
     - navigation.footer
     - navigation.indexes
-    - content.code.copy
+    # Copy is enabled only on runnable commands and file edits (.copy).
   palette:
     # Colours are set in stylesheets/extra.css.
     - media: "(prefers-color-scheme: light)"
@@ -46,16 +49,13 @@ markdown_extensions:
   - admonition
   - attr_list
   - md_in_html
+  - sane_lists
   - pymdownx.details
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
       pygments_lang_class: true
-      # One span per line, so that stylesheets/extra.css can draw a "$" prompt before each command.
-      line_spans: __span
-      # ```output blocks show what a command prints (tests/tutorial/mdrun.py checks them):
-      # plain text, styled and labelled in stylesheets/extra.css.
       extend_pygments_lang:
         - {name: output, lang: text}
   - pymdownx.inlinehilite
@@ -75,4 +75,6 @@ nav:
       - tutorial/06-promote.md
       - tutorial/07-diff-and-trace.md
       - tutorial/08-docs.md
-      - tutorial/coming-soon.md
+      - tutorial/09-restore.md
+      - tutorial/10-workflow-helpers.md
+      - tutorial/reference.md

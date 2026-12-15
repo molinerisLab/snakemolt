@@ -5,7 +5,7 @@
 <p align="center"><b>One Snakemake workflow, many related analyses side by side.</b></p>
 
 <p align="center">
-  <a href="https://warrok97ao.github.io/snakemolt/"><b>Tutorial</b></a> ·
+  <a href="https://molinerislab.github.io/snakemolt/tutorial/"><b>Tutorial</b></a> ·
   version 0.1, in early development: commands may still change
 </p>
 
@@ -62,6 +62,8 @@ git commit -qm "Derive long_words from base"
 snakemolt show-config long_words
 ```
 
+**Expected output**
+
 ```output
 # long_words: live, parent base; chain: base > long_words
 data_dir: ../../data  # defaults
@@ -72,16 +74,20 @@ stats:
   top_n: 5  # defaults
 ```
 
+Show the analysis tree.
+
 ```bash
 snakemolt tree
 ```
+
+**Expected output**
 
 ```output
 base  [last run succeeded]
 └── long_words  [never run]
 ```
 
-The [tutorial](https://warrok97ao.github.io/snakemolt/) goes on from here: overriding a rule for one analysis, freezing, checking the whole project, reusing a parent's results, promoting a variant into its parent, comparing and tracing results, and generated documentation.
+The [tutorial in this checkout](docs/tutorial/index.md) walks through private rules and scripts, reuse, promotion, tracing results, generated documentation, restoring a clone and adapting the Snakefile. The [command and Snakefile reference](docs/tutorial/reference.md) links each operation to a worked example.
 
 ## Install
 
@@ -99,7 +105,7 @@ mamba activate snakemolt
 
 <!-- tutorial: skip -->
 ```bash
-pip install "git+https://github.com/warrok97ao/snakemolt"
+pip install "git+https://github.com/molinerisLab/snakemolt"
 ```
 
 Snakemolt is not on PyPI or Bioconda yet.

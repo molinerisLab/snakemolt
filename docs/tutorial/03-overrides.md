@@ -10,13 +10,13 @@ Some variants need more than a different setting: a rule that reads another inpu
 
 Derive an analysis that will ignore stop words such as *the* and *a*:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt derive base no_stopwords
 ```
 
 Commit it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 git add config
 git commit -qm "Derive no_stopwords from base"
 ```
@@ -25,11 +25,11 @@ git commit -qm "Derive no_stopwords from base"
 
 Create an override of the shared rule `count_words` for `no_stopwords`:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt override no_stopwords count_words
 ```
 
-```output
+```output title="Expected output"
 Appended 'use rule count_words as count_words_no_stopwords with:' to workflow/rules/no_stopwords.smk (extends the shared rule 'count_words').
 docs/reference/ is now out of date: run 'snakemolt docs build' and commit it (CI's 'snakemolt docs check' fails until you do).
 
@@ -41,11 +41,11 @@ You can ignore the `docs/reference/` line for now: [chapter 8](08-docs.md) expla
 
 Look at the stub it wrote:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat workflow/rules/no_stopwords.smk
 ```
 
-```output
+```output title="Expected output"
 #: @module: Rule overrides of analysis no_stopwords.
 
 #:
@@ -61,9 +61,11 @@ use rule count_words as count_words_no_stopwords with:
 
 The stub uses Snakemake's own `use rule ... with:`. Snakemolt includes `workflow/rules/no_stopwords.smk` only when it runs `no_stopwords` or one of its children, and it makes the overriding rule win over the shared one.
 
+In a deeper family, pass the same shared rule name to `override`. The generated stub extends the most recent version in the live chain, so a grandchild can change one directive while keeping its parent’s other changes. If you deliberately base an override on an earlier version, `#: @supersedes: <active_version>` in the rule’s documentation block identifies the version you are replacing. `snakemolt check` reports a chain that skips an active version without that declaration.
+
 Now fill it in. The override below makes `count_words` read a cleaned copy of each sample, and adds a rule that makes that copy. A rule an analysis adds carries the analysis name, here `clean_no_stopwords`. Replace the whole content of `workflow/rules/no_stopwords.smk` with:
 
-```python title="workflow/rules/no_stopwords.smk"
+```python { .copy title="workflow/rules/no_stopwords.smk" }
 #: @module: Rule overrides of analysis no_stopwords.
 
 #:
@@ -88,20 +90,22 @@ rule clean_no_stopwords:
 
 Commit it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 git add workflow/rules
 git commit -qm "no_stopwords: count words without stop words"
 ```
+
+Follow one sample through the two declarations. For `s1`, the new `input.txt` of `count_words_no_stopwords` expands to `results/clean/s1.txt`. Snakemake looks for a rule with that output and schedules `clean_no_stopwords` first. The inherited counting command still reads `input.txt`, so it counts the filtered words. Naming the new input `txt` preserves the interface the shared command expects.
 
 ## Run it
 
 Run `no_stopwords`. It has three more steps than `base`, one cleaning step per sample:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run no_stopwords -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 9 of 9 steps (100%) done
 ...
@@ -109,11 +113,11 @@ snakemolt run no_stopwords -c1
 
 Look at the result:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat results/no_stopwords/results/stats/top_words.tsv
 ```
 
-```output
+```output title="Expected output"
 word	count
 skin	4
 rules	3
@@ -124,11 +128,11 @@ In `no_stopwords` the override replaces `count_words`: Snakemake never runs the 
 
 The other analyses don't see the override. Run `base`: nothing changed for it, so there's nothing to do:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run base -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 Nothing to be done...
 ...
@@ -136,15 +140,50 @@ Nothing to be done...
 
 ## Override a rule's script privately
 
-Snakemake's `use rule ... with:` syntax cannot replace a rule's `script:` directive. To edit a rule's executable script for one analysis (and its live descendants) without touching the shared file, run:
+The summary rule runs a Python file. To change the text in the table header for this variant, first ask Snakemolt for a private copy. Use the imported rule name you saw in the main Snakefile.
 
-<!-- tutorial: skip -->
-```bash
-snakemolt override <analysis> stats_top_words --script
+```bash { .copy title="Run in terminal" }
+snakemolt override no_stopwords stats_top_words --script
 ```
 
-This copies the rule's currently effective standalone local script (the shared script, or an ancestor's private copy if one exists) into `workflow/analysis_scripts/<analysis>/stats_top_words/top_words.py` and records the binding in `workflow/analysis_scripts/<analysis>/manifest.yaml`. The original file is never edited, symlinked, or overwritten, and the copy is independent of ordinary parameter overrides.
+```output title="Expected output"
+Copied private script for 'stats_top_words' (from shared: workflow/modules/stats/workflow/scripts/top_words.py) to workflow/analysis_scripts/no_stopwords/stats_top_words/top_words.py.
+...
+```
 
-A private script is a **whole-file replacement**: later edits to the shared or ancestor script do not merge into it automatically. In the initial release, only standalone local `.py`, `.R`, and `.sh` scripts without dynamic templates, relative/sibling imports, `__file__` lookups, or sourced companion files are copied automatically. See [chapter 6](06-promote.md#selective-promotion) for a runnable example.
+The command copies the currently effective script and records its binding in the analysis’s `manifest.yaml`. Edit the copy at the path below. The single change to the original script is the header written by `out.write`.
+
+```python { .copy title="workflow/analysis_scripts/no_stopwords/stats_top_words/top_words.py" }
+rows = []
+with open(snakemake.input.merged) as f:
+    for line in f:
+        word, count = line.rstrip("\n").split("\t")
+        rows.append((word, int(count)))
+rows.sort(key=lambda r: (-r[1], r[0]))
+with open(snakemake.output.top, "w") as out:
+    out.write("filtered_word\tcount\n")
+    for word, count in rows[: snakemake.params.n]:
+        out.write(f"{word}\t{count}\n")
+```
+
+Commit the script and its manifest together. Force the summary rule for this demonstration, then compare the first line of the two tables.
+
+```bash { .copy title="Run in terminal" }
+git add workflow/analysis_scripts
+git commit -qm "Label the filtered summary"
+snakemolt run no_stopwords -c1 -R stats_top_words
+```
+
+```bash { .copy title="Run in terminal" }
+head -n 1 results/no_stopwords/results/stats/top_words.tsv
+head -n 1 results/base/results/stats/top_words.tsv
+```
+
+```output title="Expected output"
+filtered_word	count
+word	count
+```
+
+A live descendant inherits this private script and can request its own copy. Each copy is a whole file. Bring later upstream edits into it explicitly. Automatic copying supports standalone local Python, R and shell scripts. A script that locates companion files via relative imports or sourcing needs attention before it can move into an analysis directory.
 
 Next: [freezing and checking](04-freeze-and-check.md).

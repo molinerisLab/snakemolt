@@ -10,11 +10,11 @@ Say you want the same analysis, counting only words of four letters or more. Ins
 
 Create `long_words` as a child of `base`:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt derive base long_words
 ```
 
-```output
+```output title="Expected output"
 Derived 'long_words' from 'base', with no outputs.
 
 Suggested commit (snakemolt never commits):
@@ -23,18 +23,18 @@ Suggested commit (snakemolt never commits):
 
 Look at its configuration file:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat config/long_words.yaml
 ```
 
-```output
+```output title="Expected output"
 parent: base
 # Settings of long_words that differ from base:
 ```
 
 The child starts with no settings of its own and no results. Open `config/long_words.yaml` in an editor and add the one setting that differs, so that it reads:
 
-```yaml title="config/long_words.yaml"
+```yaml { .copy title="config/long_words.yaml" }
 parent: base
 # Settings of long_words that differ from base:
 count:
@@ -43,7 +43,7 @@ count:
 
 Commit it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 git add config
 git commit -qm "Derive long_words from base"
 ```
@@ -54,11 +54,11 @@ git commit -qm "Derive long_words from base"
 
 Show the configuration a run of `long_words` will see:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt show-config long_words
 ```
 
-```output
+```output title="Expected output"
 # long_words: live, parent base; chain: base > long_words
 data_dir: ../../data  # defaults
 samples: [s1, s2, s3]  # defaults
@@ -68,26 +68,42 @@ stats:
   top_n: 5  # defaults
 ```
 
-The comment after each value says where it comes from: the project defaults, this analysis, or a parent.
+Read the header from left to right. Snakemolt starts with `config/defaults.yaml`, applies `config/base.yaml`, then applies `config/long_words.yaml`. The comment beside each value names the layer that supplied it. Nested mappings merge key by key. A scalar or a list replaces the earlier value in full, so a child setting `samples: [s1]` selects just that sample.
+
+Use `--plain` when you want the resolved YAML without per-value annotations. The first comment still identifies the analysis.
+
+```bash { .copy title="Run in terminal" }
+snakemolt show-config long_words --plain
+```
+
+```output title="Expected output"
+# long_words: live, parent base; chain: base > long_words
+data_dir: ../../data
+samples: [s1, s2, s3]
+count:
+  min_length: 4
+stats:
+  top_n: 5
+```
 
 Show how the analyses relate:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt tree
 ```
 
-```output
+```output title="Expected output"
 base  [last run succeeded]
 └── long_words  [never run]
 ```
 
 Run the child:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run long_words -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 6 of 6 steps (100%) done
 ...
@@ -95,11 +111,11 @@ snakemolt run long_words -c1
 
 Look at its result. Short words like *the* and *a* are gone:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat results/long_words/results/stats/top_words.tsv
 ```
 
-```output
+```output title="Expected output"
 word	count
 skin	4
 rules	3
@@ -112,7 +128,7 @@ grows	2
 
 `long_words` is *live*: it follows `base` for every setting it doesn't set itself. Change `base` to keep only the three most frequent words, so that `config/base.yaml` reads:
 
-```yaml title="config/base.yaml"
+```yaml { .copy title="config/base.yaml" }
 # Analysis base: only the settings that differ from config/defaults.yaml.
 stats:
   top_n: 3
@@ -120,17 +136,17 @@ stats:
 
 Commit it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 git commit -qam "base: keep the top 3 words"
 ```
 
 Show the child's configuration again:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt show-config long_words
 ```
 
-```output
+```output title="Expected output"
 # long_words: live, parent base; chain: base > long_words
 data_dir: ../../data  # defaults
 samples: [s1, s2, s3]  # defaults
@@ -142,21 +158,21 @@ stats:
 
 `top_n` is now 3, inherited from `base`. Run both analyses. Snakemake sees that a parameter changed and reruns only the last step:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run base -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 2 of 2 steps (100%) done
 ...
 ```
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run long_words -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 2 of 2 steps (100%) done
 ...
@@ -164,20 +180,20 @@ snakemolt run long_words -c1
 
 Look at the child's result again:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat results/long_words/results/stats/top_words.tsv
 ```
 
-```output
+```output title="Expected output"
 word	count
 skin	4
 rules	3
 snake	3
 ```
 
-This is what live inheritance is for: a fix or a new setting in a parent reaches every live child, without editing each one. You can derive arbitrarily deep trees (`A` → `B` → `C` → …) with ordinary local modules and no Git submodules. Changes flow downward along live `parent:` edges only; moving a correction upward always requires an explicit `snakemolt promote`.
+The change to `top_n` reached the child through its `parent` entry. If you derive another child from `long_words`, it inherits both `min_length: 4` and `top_n: 3`. To send a child's change back up the tree, use [promotion](06-promote.md).
 
-!!! note "Shared files vs. private variants"
-    `workflow/Snakefile`, shared modules under `workflow/modules/`, shared scripts, shared rules, and `config/defaults.yaml` are project-wide. Direct edits there affect every analysis that uses them (including frozen analyses). Keep experiments private inside `config/<analysis>.yaml`, `workflow/rules/<analysis>.smk`, and `workflow/analysis_scripts/<analysis>/`.
+!!! tip "Where to make the next edit"
+    Put an experiment in the analysis YAML, its private rule file or its private script. Edit shared files under `workflow/` for a project-wide code change. Live analyses also inherit new defaults for settings they have left open. A frozen analysis takes its configuration from a snapshot.
 
 Next: [changing a rule for one analysis](03-overrides.md).

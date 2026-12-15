@@ -6,10 +6,13 @@
   --sm-green-dark: #134a37;
   --sm-amber: #c7871f;
   --sm-term-bg: #10201a;
-  --sm-term-out-bg: #0c1914;
   --sm-term-fg: #e2ece7;
   --sm-term-dim: #a3b8ae;
-  --sm-term-prompt: #f3c04f;
+  --sm-output-bg: #f2f5f8;
+  --sm-output-line: #b7c8d3;
+  --sm-output-ink: #304558;
+  --sm-file-accent: #8b550c;
+  --sm-file-tab: #faf3e6;
 }
 
 [data-md-color-primary="custom"] {
@@ -33,6 +36,11 @@
 
 [data-md-color-scheme="slate"] {
   --md-hue: 155;
+  --sm-output-bg: #26333e;
+  --sm-output-line: #586e7f;
+  --sm-output-ink: #d7e5ef;
+  --sm-file-accent: #ecc07d;
+  --sm-file-tab: #383126;
   --md-typeset-a-color: #62c79f;
 }
 
@@ -91,11 +99,36 @@
   background: var(--md-typeset-a-color);
 }
 
-/* Terminal cards. A ```bash block is a dark card with a "$" before each command (drawn here,
-   so the copy button copies the command only). The ```output block right after it joins the
-   same card: dimmer and without a copy button. tests/tutorial/mdrun.py checks that output. */
-.md-typeset .language-bash.highlight,
-.md-typeset .language-output.highlight {
+/* Use the frame and its caption to distinguish a shell action, a result and a file edit.
+   Copy controls are an explicit opt-in on the source fence. */
+.md-typeset .highlight:has(> .filename) {
+  min-width: 0;
+  margin: 0.9em 0;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.35rem;
+  overflow: hidden;
+}
+.md-typeset .highlight > .filename {
+  display: block;
+  margin: 0;
+  padding: 0.4rem 0.75rem;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font: 650 0.68rem/1.35 var(--md-text-font-family);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.md-typeset .highlight > .filename + pre {
+  margin: 0;
+  border-radius: 0;
+}
+.md-typeset .highlight > .filename + pre > code {
+  border-radius: 0;
+  padding: 0.6rem 0.75rem;
+}
+.md-typeset .language-bash.highlight {
+  background: var(--sm-term-bg);
   --md-code-bg-color: var(--sm-term-bg);
   --md-code-fg-color: var(--sm-term-fg);
   --md-code-hl-color: #ffffff14;
@@ -112,72 +145,152 @@
   --md-code-hl-generic-color: #b9c9c1;
   --md-code-hl-variable-color: #e8c47c;
 }
-.md-typeset .language-bash.highlight pre > code {
-  position: relative;
-  padding-top: 2.2em;
-  border-radius: 0.4rem;
+.md-typeset .language-bash > .filename {
+  color: #b6e4cc;
+  background: #193b30;
 }
-.md-typeset .language-bash.highlight pre > code::before {
-  /* Three dots: the card's title bar. */
+.md-typeset .language-bash .md-code__nav {
+  background: var(--sm-term-bg);
+}
+.md-typeset .language-bash .md-code__button {
+  color: var(--sm-term-dim);
+}
+.md-typeset .language-bash .md-code__button:is(:hover, :focus-visible) {
+  color: white;
+}
+.md-typeset .language-output.highlight {
+  --md-code-bg-color: var(--sm-output-bg);
+  --md-code-fg-color: var(--sm-output-ink);
+  background: var(--sm-output-bg);
+  border-color: var(--sm-output-line);
+  border-inline-start-width: 0.18rem;
+}
+.md-typeset .language-output > .filename {
+  padding-bottom: 0;
+  background: transparent;
+  color: var(--sm-output-ink);
+}
+.md-typeset .language-bash + .language-output {
+  margin-top: -0.45em;
+}
+.md-typeset .copy:not(.language-bash) > .filename {
+  background: var(--sm-file-tab);
+  color: var(--sm-file-accent);
+  font-family: var(--md-code-font-family);
+}
+.md-typeset .copy:not(.language-bash) > .filename::before {
+  content: "Edit file";
+  display: inline-block;
+  margin-inline-end: 0.65rem;
+  padding-inline-end: 0.65rem;
+  border-inline-end: 1px solid currentColor;
+  font-family: var(--md-text-font-family);
+}
+.md-typeset .sm-lessons {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+.md-typeset .grid.cards.sm-lessons > ul > li {
+  border-radius: 0.35rem;
+  border-top: 0.15rem solid var(--md-typeset-a-color);
+}
+.md-typeset .sm-lessons .lg {
+  color: var(--md-typeset-a-color);
+}
+.md-typeset .grid.cards.sm-lessons ol {
+  list-style-type: decimal;
+  margin: 0;
+}
+.md-typeset .sm-lessons ol > li {
+  margin: 0.55em 0 0 1.25em;
+}
+@media print {
+  .md-typeset .highlight > .filename {
+    break-after: avoid;
+  }
+}
+
+
+/* Tutorial entry point. The three jobs pictured here are the rules in the example project. */
+.md-typeset:has(.sm-guide-intro) {
+  max-width: 56rem;
+  margin-inline: auto;
+}
+.md-typeset .sm-guide-intro {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: clamp(1.25rem, 5vw, 4rem);
+  align-items: center;
+  margin: 0.6rem 0 1.8rem;
+}
+.md-typeset .sm-guide-intro h1 {
+  margin-bottom: 0.65rem;
+  max-width: 16em;
+  font-size: clamp(1.65rem, 3.4vw, 2.45rem);
+  line-height: 1.1;
+  letter-spacing: -0.035em;
+}
+.md-typeset .sm-guide-intro .md-button {
+  margin: 0.2rem 0.2rem 0 0;
+  padding: 0.42rem 0.8rem;
+}
+.md-typeset .sm-workflow {
+  justify-self: stretch;
+  margin: 0;
+  padding: 1rem 1.2rem;
+  border-radius: 0.55rem;
+  background: #143b30;
+  color: #eef7f1;
+  text-align: left;
+}
+.md-typeset .sm-workflow figcaption {
+  max-width: none;
+  margin: 0 0 0.6rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+  font-style: normal;
+}
+.md-typeset .sm-workflow ol {
+  margin: 0;
+  padding: 0;
+  list-style-type: none;
+}
+.md-typeset .sm-workflow li {
+  position: relative;
+  margin: 0 0 0 0.25rem;
+  padding: 0 0 0.6rem 0.85rem;
+  border-inline-start: 1px solid #6b9b84;
+}
+.md-typeset .sm-workflow li:last-child {
+  padding-bottom: 0;
+  border-color: transparent;
+}
+.md-typeset .sm-workflow li::before {
   content: "";
   position: absolute;
-  top: 0.9em;
-  left: 1.2em;
-  width: 0.55em;
-  height: 0.55em;
+  inset: 0.32rem auto auto -0.19rem;
+  width: 0.33rem;
+  height: 0.33rem;
   border-radius: 50%;
-  background: #e2675d;
-  box-shadow: 0.9em 0 #e3b34f, 1.8em 0 #5fb57b;
-  opacity: 0.8;
+  background: #f5ca72;
 }
-.md-typeset .language-bash.highlight .md-code__nav {
-  background-color: transparent;
+.md-typeset .sm-workflow code {
+  padding: 0;
+  background: transparent;
+  color: #c8efd8;
 }
-.md-typeset .language-bash.highlight .md-code__button {
-  color: var(--sm-term-dim);
+.md-typeset .sm-workflow li span {
+  display: block;
+  font-size: 0.73rem;
 }
-.md-typeset .language-bash.highlight .md-code__button:hover {
-  color: var(--sm-term-prompt);
+.md-typeset .sm-lessons li::marker {
+  font-weight: 600;
+  color: var(--md-default-fg-color--light);
 }
-.md-typeset .language-bash.highlight code > span[id^="__span"]::before {
-  content: "$ ";
-  color: var(--sm-term-prompt);
-  user-select: none;
-}
-
-.md-typeset .language-output.highlight {
-  --md-code-bg-color: var(--sm-term-out-bg);
-}
-.md-typeset .language-output.highlight pre > code {
-  border-radius: 0.4rem;
-  color: var(--sm-term-dim);
-}
-.md-typeset .language-output .md-code__nav,
-.md-typeset .language-output .md-clipboard {
-  display: none;
-}
-
-/* On the dark page, an outline keeps the card's edge visible. */
-[data-md-color-scheme="slate"] .md-typeset .language-bash.highlight pre > code,
-[data-md-color-scheme="slate"] .md-typeset .language-output.highlight pre > code {
-  box-shadow: inset 0 0 0 1px #ffffff12;
-}
-
-/* Joined: no gap and no inner corners between a command and its output. */
-.md-typeset .language-bash.highlight:has(+ .language-output) pre {
-  margin-bottom: 0;
-}
-.md-typeset .language-bash.highlight:has(+ .language-output) pre > code {
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-}
-.md-typeset .language-bash.highlight + .language-output.highlight pre {
-  margin-top: 0;
-}
-.md-typeset .language-bash.highlight + .language-output.highlight pre > code {
-  border-top: 1px solid #ffffff12;
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
+@media screen and (max-width: 42em) {
+  .md-typeset .sm-guide-intro {
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
 }
 
 /* Landing page (docs/index.md). */

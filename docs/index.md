@@ -15,17 +15,17 @@ hide:
 Try a stricter threshold, another aligner or a subset of the samples without copying the project. Snakemolt keeps every variant in one Git repository, shows where each setting comes from, and records what produced each result.
 
 [Start the tutorial](tutorial/index.md){ .md-button .md-button--primary }
-[View on GitHub](https://github.com/warrok97ao/snakemolt){ .md-button }
+[View on GitHub](https://github.com/molinerisLab/snakemolt){ .md-button }
 
 </div>
 
 <div class="sm-hero__demo" markdown>
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt tree
 ```
 
-```output
+```output title="Expected output"
 base  [last run succeeded]
 ├── long_words  [frozen, last run succeeded]
 └── no_stopwords  [last run succeeded]

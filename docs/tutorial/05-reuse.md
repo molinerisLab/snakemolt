@@ -12,11 +12,11 @@ A child made with `derive` starts with no results, so its first run repeats ever
 
 Reuse starts from the parent's results as they are, so first make `base` current. Chapter 4 changed its `top_n` to 2 without running it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run base -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 2 of 2 steps (100%) done
 ...
@@ -24,7 +24,7 @@ snakemolt run base -c1
 
 Say you also saved a note next to `base`'s results, a file the workflow didn't make:
 
-```bash
+```bash { .copy title="Run in terminal" }
 echo "Checked by hand: the counts look right." > results/base/notes.txt
 ```
 
@@ -32,11 +32,11 @@ echo "Checked by hand: the counts look right." > results/base/notes.txt
 
 Plan a child `top10` that keeps the ten most frequent words. Only the last step reads `top_n`, so the word counts of `base` can be reused as they are. Ask first what reuse would transfer, without changing anything:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt derive base top10 --reuse-results --dry-run
 ```
 
-```output
+```output title="Expected output"
 Reusing the results of 'base' (results/base):
   10 files (... kB), 0 links, 5 Snakemake metadata records, 3 run records to inherit.
   reflink  ...
@@ -45,13 +45,30 @@ Reusing the results of 'base' (results/base):
   1 file(s) without current Snakemake metadata stay behind (notes.txt): Snakemake could not tell whether they are up to date, so the child's run rebuilds the ones that are outputs.
 ```
 
-The report lists the files to transfer, then the three ways Snakemolt can transfer them and whether each works on your filesystem:
+Read the three method lines before choosing how to create a child. The probe checks the filesystem holding the results.
 
-- **reflink**, what `--reuse-results` uses. A reflink is a copy-on-write clone: the child's file shares the parent's data on disk until one of them changes, so reuse takes no extra space and almost no time, however large the results. Reflinks work on APFS (macOS) and on Btrfs, XFS and ZFS on Linux. On ext4, the most common Linux filesystem, the line says *does not work here*, and `--reuse-results` stops without creating anything.
-- **copy** (`--copy`) makes ordinary copies. It works everywhere and needs as much free space as the files take.
-- **hardlink** (`--hardlink`) makes hard links: no extra space, but the two analyses then share each file. Snakemake deletes an output before rewriting it, so a rerun doesn't touch the parent's file, but a tool that writes into an existing file changes it in both analyses.
+| Option | How the child's file starts | What happens when either analysis edits the file in place |
+| --- | --- | --- |
+| `--reuse-results` | A copy-on-write clone (reflink). Requires filesystem support. | Only changed blocks need new storage. Each analysis sees its own contents. |
+| `--copy` | An ordinary independent copy. Budget space for all copied files. | Only the edited copy changes. |
+| `--hardlink` | A second name for the same file on disk. Requires hard-link support. | Both names see the edit. Replacing a file creates a separate file, while writing through an existing link changes both. |
 
-The last line is about `notes.txt`. Reuse transfers only the outputs it can vouch for. Each needs a current Snakemake metadata record (complete, and unchanged since Snakemake wrote it) and a run record of `base` that says a real run wrote it: not `--touch`, not a run with `--no-hooks`, not a run that was killed. No other output of the same job may stay behind, since Snakemake checks a job's settings only when all its outputs have metadata, and nothing it was made from may stay behind either. With each output go its metadata record and the logs the record lists. Anything else stays behind, here your note. If a workflow output stayed behind, the child's run would make it again, and everything made from it.
+You can also ask for a dry run of the hard-link method. Read the `hardlink` line for the probe result on your filesystem.
+
+```bash { .copy title="Run in terminal" }
+snakemolt derive base top10 --hardlink --dry-run
+```
+
+```output title="Expected output"
+Reusing the results of 'base' (results/base):
+...
+  hardlink ...
+...
+```
+
+Omitting `--dry-run` would create the child with hard links. For the next step we will use independent copies.
+
+The last line explains why your note stays behind. For each job, Snakemolt checks for a recorded writer and current Snakemake metadata for its outputs. If a sibling output lacks evidence, or an upstream output must be rebuilt, dependent results stay behind too. The eligible outputs travel with their metadata, recorded logs and writer history. That gives the child's first run enough information to decide which jobs it can skip.
 
 ## Derive with reuse
 
@@ -59,11 +76,11 @@ So that this page works on every filesystem, the tutorial uses `--copy`. If the 
 
 Derive `top10` from `base`, starting from a copy of its results:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt derive base top10 --copy
 ```
 
-```output
+```output title="Expected output"
 Derived 'top10' from 'base', reusing base's results by copy (10 files, ... kB, 5 metadata records).
 1 file(s) without current Snakemake metadata stay behind (notes.txt): Snakemake could not tell whether they are up to date, so the child's run rebuilds the ones that are outputs.
 
@@ -73,11 +90,11 @@ Suggested commit (snakemolt never commits):
 
 The child's working directory already holds `base`'s results:
 
-```bash
+```bash { .copy title="Run in terminal" }
 ls results/top10/results/count
 ```
 
-```output
+```output title="Expected output"
 all.counts.tsv
 s1.counts.tsv
 s2.counts.tsv
@@ -88,7 +105,7 @@ s3.counts.tsv
 
 Now set what differs, so that `config/top10.yaml` reads:
 
-```yaml title="config/top10.yaml"
+```yaml { .copy title="config/top10.yaml" }
 parent: base
 # Settings of top10 that differ from base:
 stats:
@@ -97,7 +114,7 @@ stats:
 
 Commit it:
 
-```bash
+```bash { .copy title="Run in terminal" }
 git add config
 git commit -qm "Derive top10 from base"
 ```
@@ -106,11 +123,11 @@ git commit -qm "Derive top10 from base"
 
 Run `top10`:
 
-```bash
+```bash { .copy title="Run in terminal" }
 snakemolt run top10 -c1
 ```
 
-```output
+```output title="Expected output"
 ...
 2 of 2 steps (100%) done
 ...
@@ -120,11 +137,11 @@ Two steps instead of six: Snakemake found the reused word counts up to date and 
 
 Look at the result:
 
-```bash
+```bash { .copy title="Run in terminal" }
 cat results/top10/results/stats/top_words.tsv
 ```
 
-```output
+```output title="Expected output"
 word	count
 the	5
 skin	4
@@ -138,7 +155,7 @@ make	2
 new	2
 ```
 
-!!! note "Reuse copies results, not settings"
+!!! tip "When to force a job"
     `top10` is an ordinary live child of `base`: reuse decides only what its working directory starts with. Its settings still follow `base` as in chapter 2, and the reused outputs are rebuilt whenever Snakemake finds them out of date (including when a config change or override adds a new output to a producer whose earlier outputs were reused). Keep in mind two Snakemake rerun-trigger caveats: swapping the values of two `params` of one rule, or only reordering a rule's input list (such as `samples: [s3, s2, s1]`), does not trigger a rerun automatically — force one with `snakemolt run <analysis> -R <rule>`, or derive without `--reuse-results` to start fresh.
 
 Next: [promoting a variant into its parent](06-promote.md).
