@@ -83,6 +83,35 @@ def cmd_derive(args):
     _report(p, derive(p, args.parent, args.child, reuse=reuse))
 
 
+_SHORT_BOOL_FLAGS = frozenset("fFklnptaDSv")
+
+
+def _check_run_args(extra: list[str]) -> None:
+    """Refuse Snakemake flags that would redirect 'snakemolt run <A>' to another analysis or Snakefile."""
+    for arg in extra:
+        if arg == "--":
+            break
+        bad = None
+        if arg in ("-d", "--directory", "-s", "--snakefile"):
+            bad = arg
+        elif arg.startswith("--"):
+            opt = arg.split("=", 1)[0]
+            if len(opt) >= 4 and ("--directory".startswith(opt) or "--snakefile".startswith(opt)):
+                bad = opt
+        elif arg.startswith("-") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch in ("d", "s"):
+                    bad = f"-{ch}"
+                    break
+                if ch not in _SHORT_BOOL_FLAGS:
+                    break
+        if bad is not None:
+            raise SnakemoltError(
+                f"'snakemolt run' sets --snakefile and --directory for the chosen analysis; "
+                f"do not pass {bad!r}."
+            )
+
+
 def cmd_run(args):
     p = _project(args)
     wd = p.workdir(args.analysis)
@@ -91,6 +120,7 @@ def cmd_run(args):
     if not wd.is_dir():
         raise SnakemoltError(f"results/{args.analysis} does not exist (a clone has no results/): "
                              f"create it with 'snakemolt restore {args.analysis}'.")
+    _check_run_args(args.snakemake_args)
     cmd = [sys.executable, "-m", "snakemake", "--snakefile", str(p.workflow_dir / "Snakefile"),
            "--directory", str(wd), *args.snakemake_args]
     return subprocess.call(cmd)

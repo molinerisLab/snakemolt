@@ -369,3 +369,138 @@ def test_promote_blocks_a_parent_rule_file_it_breaks(example, monkeypatch):
     monkeypatch.setattr(promote, "freeze_changes", lambda *a: type("F", (), {"writes": {}, "event": {}})())
     plan = promote.make_plan(Project(p.root), "kid")
     assert any(b.startswith("par's rule file after promotion: Competing overrides") for b in plan.blocked)
+
+
+def test_backup_fault_leaves_original_untouched(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    orig = p.read("config/kid.yaml")
+    # Simulate an interrupted backup (exception and hard crash); rollback must never clobber original
+    r = p.sm("freeze", "kid", check=False, extra_env={"SNAKEMOLT_FAULT_AT": "during-backup"})
+    assert r.returncode != 0 and p.read("config/kid.yaml") == orig
+    r = p.sm("freeze", "kid", check=False,
+             extra_env={"SNAKEMOLT_FAULT_AT": "during-backup", "SNAKEMOLT_FAULT_MODE": "crash"})
+    assert r.returncode == 99 and p.read("config/kid.yaml") == orig
+    # Corrupt any leftover backup file in the crashed journal to prove recovery never restores from 'preparing'
+    for bf in (p.root / ".snakemolt/journal").rglob("kid.yaml*"):
+        bf.write_text("# TRUNC")
+    out = p.sm("freeze", "kid")
+    assert "rolled back the unfinished operation 'freeze kid'" in out.stderr
+    assert "frozen_from: par" in p.read("config/kid.yaml")
+    assert "# TRUNC" not in p.read("config/kid.yaml")
+
+
+def test_regular_file_at_modifications_smk_preserved(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.commit()
+    # Place regular files where modifications.smk symlinks would be created
+    p.write("results/kid/modifications.smk", "# custom user note\n")
+    p.write("results/par/modifications.smk", "# par note\n")
+    out_ov = p.sm("override", "kid", "stats_top_words").stdout
+    assert "not a symlink; kept it as is" in out_ov
+    assert p.read("results/kid/modifications.smk") == "# custom user note\n"
+    p.append("workflow/rules/kid.smk", "    params:\n        n=2\n")
+    p.commit()
+    out_pr = p.sm("promote", "kid").stdout
+    assert "results/par/modifications.smk already exists and is not a symlink" in out_pr
+    assert p.read("results/par/modifications.smk") == "# par note\n"
+    assert p.read("results/kid/modifications.smk") == "# custom user note\n"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_freeze_refuses_clean_flagged_config_and_succeeds_when_cleared(example, tmp_path, flag):
+    import subprocess
+
+    from .conftest import Proj
+
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    p.git("update-index", flag, "config/base.yaml")
+    r = p.sm("freeze", "base", check=False)
+    assert r.returncode == 2 and "Git index flags" in r.stderr and "config/base.yaml" in r.stderr
+    # Clear flag, freeze, commit, and verify frozen state survives in a clone
+    p.git("update-index", flag.replace("--", "--no-"), "config/base.yaml")
+    p.sm("freeze", "base")
+    p.git("add", "config/base.yaml", "config/lineage/base.yaml")
+    p.git("commit", "-qm", "Freeze base")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(p.root), str(clone)], check=True)
+    q = Proj(clone)
+    assert "frozen root" in q.sm("show-config", "base").stdout
+    assert q.sm("check").returncode == 0
+
+
+def test_failed_transaction_preserves_committed_symlink(example):
+    import os
+
+    p = example
+    p.sm("new", "base")
+    (p.root / "defs").mkdir()
+    (p.root / "config/base.yaml").rename(p.root / "defs/base.yaml")
+    os.symlink("../defs/base.yaml", p.root / "config/base.yaml")
+    p.commit()
+    # Both exception rollback and crash recovery must preserve the symlink verbatim
+    r = p.sm("freeze", "base", check=False, extra_env={"SNAKEMOLT_FAULT_AT": "before-apply"})
+    assert r.returncode != 0
+    assert (p.root / "config/base.yaml").is_symlink()
+    assert os.readlink(p.root / "config/base.yaml") == "../defs/base.yaml"
+    assert p.git("status", "--porcelain") == ""
+
+    r = p.sm("freeze", "base", check=False,
+             extra_env={"SNAKEMOLT_FAULT_AT": "before-apply", "SNAKEMOLT_FAULT_MODE": "crash"})
+    assert r.returncode == 99
+    # Next lifecycle command triggers recovery; ensure symlink is still intact before its own write fails
+    p.sm("restore")
+    assert (p.root / "config/base.yaml").is_symlink()
+    assert os.readlink(p.root / "config/base.yaml") == "../defs/base.yaml"
+    assert p.git("status", "--porcelain") == ""
+
+
+def test_check_reports_broken_rule_symlink_once_and_handles_bad_ref_and_defaults_key(example):
+    import os
+
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    os.symlink("missing.smk", p.root / "workflow/rules/base.smk")
+    r = p.sm("check", check=False)
+    broken_lines = [l for l in (r.stdout + r.stderr).splitlines() if "broken symlink" in l]
+    assert r.returncode == 1 and len(broken_lines) == 1
+    (p.root / "workflow/rules/base.smk").unlink()
+
+    p.append(
+        "workflow/schemas/config.schema.yaml",
+        "\nallOf:\n  - properties:\n      samples: {$ref: '#/$defs/absent'}\n",
+    )
+    r_ref = p.sm("check", check=False)
+    assert r_ref.returncode == 1 and "Traceback" not in r_ref.stderr and "unresolved $ref" in r_ref.stdout + r_ref.stderr
+
+    p.git("checkout", "--", "workflow/schemas/config.schema.yaml")
+    p.append("config/defaults.yaml", "\nmodes:\n  1: bad\n")
+    r_def = p.sm("check", check=False)
+    assert r_def.returncode == 1 and "must be a string" in r_def.stdout + r_def.stderr
+
+
+def test_check_shared_broken_link_even_if_parent_invalid(example):
+    p = example
+    p.sm("new", "base")
+    p.commit()
+    p.sm("derive", "base", "kid")
+    (p.root / "workflow/rules/base.smk").symlink_to("missing.smk")
+    for invalid in (False, True):
+        if invalid:
+            p.append("config/base.yaml", "modes: {1: bad}\n")
+        result = p.sm("check", check=False)
+        text = result.stdout + result.stderr
+        assert result.returncode == 1 and text.count("broken symlink") == 1
+        assert "workflow/rules/base.smk" in text
+        if invalid:
+            assert "mapping key" in text and "names parent 'base'" not in text

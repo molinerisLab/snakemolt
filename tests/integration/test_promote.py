@@ -250,3 +250,48 @@ def test_promote_blocks_when_a_renamed_rule_would_not_reach_the_parent(example, 
     monkeypatch.setattr(overrides, "_split_header", lambda text: (text, ""))  # loses every rule
     plan = promote.make_plan(Project(p.root), "kid")
     assert any("would not reach par's rule file: extra_kid -> extra_par" in b for b in plan.blocked)
+
+
+def test_promote_blocks_when_descendant_fails_schema(example):
+    p = example
+    p.append(
+        "workflow/schemas/config.schema.yaml",
+        "\nif:\n"
+        "  properties:\n"
+        "    count:\n"
+        "      properties:\n"
+        "        min_length: {minimum: 4}\n"
+        "      required: [min_length]\n"
+        "  required: [count]\n"
+        "then:\n"
+        "  properties:\n"
+        "    stats:\n"
+        "      properties:\n"
+        "        top_n: {maximum: 3}\n"
+        "      required: [top_n]\n"
+        "  required: [stats]\n",
+    )
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.sm("derive", "par", "sib")
+    p.append("config/kid.yaml", "count: {min_length: 4}\nstats: {top_n: 2}\n")
+    p.append("config/sib.yaml", "stats: {top_n: 10}\n")  # valid while par has min_length: 1
+    p.commit()
+    preview = p.sm("promote", "kid", "--preview").stdout
+    assert "sib's configuration would not validate" in preview
+    r = p.sm("promote", "kid", "--accept-conflicts", check=False)
+    assert r.returncode == 2 and "sib's configuration would not validate" in r.stderr
+    assert state(p) == ("", [], [])
+
+
+def test_promote_preview_shows_blockers_instead_of_crashing_on_freeze_error(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.sm("override", "kid", "count_words")
+    p.sm("override", "par", "count_words")
+    p.commit()
+    r = p.sm("promote", "kid", "--preview")
+    assert "Cannot promote:" in r.stdout and "preview: nothing was changed" in r.stdout

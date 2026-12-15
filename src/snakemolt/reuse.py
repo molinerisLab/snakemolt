@@ -340,9 +340,9 @@ def _downstream(wd: Path, entries: list[tuple[Path, str, dict]], ok: set[str], b
         bad.update(i for i in ins if i not in ok and not os.path.lexists(wd / i))
     found: set[str] = set()
     while True:
-        ancestors = {a.as_posix() for b in bad for a in Path(b).parents}
+        ancestors = {a.as_posix() for b in bad for a in Path(b).parents if a != Path(".")}
         new = {path for path in ok - found
-               if any(i in bad or i in ancestors or any(d.as_posix() in bad for d in Path(i).parents)
+               if any(i in bad or i in ancestors or any(d != Path(".") and d.as_posix() in bad for d in Path(i).parents)
                       for i in inputs.get(path, []))}
         if not new:
             return found
@@ -382,19 +382,32 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]
                 for x in (rec.get("log") or []) if isinstance(x, str)}
 
     behind = {path for path, why in verdicts.items() if why is not None}
-    behind |= {rel.as_posix() for rel in inv.files + inv.links
-               if rel.parts[0] != ".snakemake" and not under(rel.as_posix(), recorded)} - logs_of(ok)
+    unrecorded = {rel.as_posix() for rel in inv.files + inv.links
+                  if rel.parts[0] != ".snakemake" and not under(rel.as_posix(), recorded)}
     # Snakemake checks a job's params, code and input only if every output has a record: one
-    # output without usable evidence leaves the job's other outputs looking current.
-    for outputs in _jobs(wd):
-        if outputs - ok:
-            for path in outputs & ok:
-                verdicts[path] = SIBLING
+    # output without usable evidence leaves the job's other outputs looking current. Iterate to a
+    # fixpoint so logs of sibling- or downstream-dropped jobs also enter ``behind`` and pull any
+    # downstream consumer behind with them.
+    job_groups = _jobs(wd)
+    while True:
+        changed = False
+        for outputs in job_groups:
+            if outputs - ok:
+                for path in outputs & ok:
+                    verdicts[path] = SIBLING
+                    ok.discard(path)
+                    behind.add(path)
+                    changed = True
+        behind |= unrecorded - logs_of(ok)
+        dropped = _downstream(wd, entries, ok, behind)
+        if dropped:
+            for path in dropped:
+                verdicts[path] = DOWNSTREAM
                 ok.discard(path)
                 behind.add(path)
-    for path in _downstream(wd, entries, ok, behind):
-        verdicts[path] = DOWNSTREAM
-        ok.discard(path)
+            changed = True
+        if not changed:
+            break
 
     ok_records = {f.relative_to(wd) for f, path, _rec in entries if path in ok}
     logs = logs_of(ok)
@@ -430,7 +443,7 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]
         elif rel.parts[0] != ".snakemake":  # a record whose output stays behind is dropped
             left.setdefault(reason(rel), []).append(rel)
     needed = {d for rel in kept.files + kept.links for d in rel.parents}
-    kept.dirs = [d for d in inv.dirs if d in needed or d.as_posix() in ok]
+    kept.dirs = [d for d in inv.dirs if d in needed or under(d.as_posix(), ok)]
     return kept, left
 
 

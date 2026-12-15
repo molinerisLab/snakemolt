@@ -458,3 +458,87 @@ def test_outputs_of_older_records_stay_behind_with_the_rule_s_other_outputs(exam
     p.snakemake("par", "--cleanup-metadata", "results/pair/a")
     derive_reused_and_clean(p, "par", "--copy", "stats: {top_n: 2}\n", targets=["results/pair/final"])
     assert p.read("results/reused/results/pair/final").strip() == "2"
+
+
+@pytest.mark.parametrize("method", ["--copy", "--hardlink", "--reuse-results"])
+def test_adding_sibling_output_in_child_reruns_reused_producer(example, method):
+    # A rule gains a new output in the child (via config or override) while an existing output
+    # has valid metadata from the parent. Requesting only the downstream target must rerun
+    # the producer and consumer instead of keeping the stale parent value.
+    p = example
+    p.append("workflow/rules/count.smk", """
+rule first:
+    output: ["results/b"] + (["results/a"] if config["stats"]["top_n"] == 2 else [])
+    params: n=config["stats"]["top_n"]
+    shell: "for f in {output}; do echo {params.n} > $f; done"
+
+rule last:
+    input: "results/b"
+    output: "results/final"
+    shell: "cp {input} {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/final")
+    assert p.read("results/par/results/final").strip() == "5"
+    if method == "--reuse-results":
+        dry = p.sm("derive", "par", "probe_kid", "--reuse-results", "--dry-run").stdout
+        if "reflink  does not work here" in dry:
+            pytest.skip("reflinks unsupported on this filesystem")
+    p.sm("derive", "par", "kid", method)
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    p.snakemake("kid", "results/final")
+    assert p.read("results/kid/results/final").strip() == "2"
+    # Second run has complete metadata for both outputs: nothing to do
+    assert "Nothing to be done" in p.snakemake("kid", "-n", "results/final").stdout
+
+    # Same scenario when a child override adds the sibling output
+    p.sm("derive", "par", "ovkid", method)
+    p.write(
+        "workflow/rules/ovkid.smk",
+        "#: @module: ovkid\n\n#: @summary: add sibling output\n"
+        "use rule first as first_ovkid with:\n"
+        '    output: ["results/b", "results/a"]\n'
+        "    params: n=2\n",
+    )
+    p.sm("restore")
+    p.commit()
+    p.snakemake("ovkid", "results/final")
+    assert p.read("results/ovkid/results/final").strip() == "2"
+
+
+@pytest.mark.parametrize("method", ["--copy", "--hardlink"])
+def test_adding_sibling_output_after_checkpoint_schedules_on_first_run(example, method):
+    p = example
+    p.append("workflow/rules/count.smk", """
+checkpoint choose:
+    output: "results/selection"
+    params: n=config["stats"]["top_n"]
+    shell: "echo b > {output}"
+
+rule first:
+    output: ["results/b"] + (["results/a"] if config["stats"]["top_n"] == 2 else [])
+    params: n=config["stats"]["top_n"]
+    shell: "for f in {output}; do echo {params.n} > $f; done"
+
+def picked(wc):
+    with open(checkpoints.choose.get().output[0]) as f:
+        return "results/" + f.read().strip()
+
+rule last:
+    input: picked
+    output: "results/final"
+    shell: "cp {input} {output}"
+""")
+    p.sm("new", "par")
+    p.commit()
+    p.snakemake("par", "results/final")
+    assert p.read("results/par/results/final").strip() == "5"
+    p.sm("derive", "par", "kid", method)
+    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    p.commit()
+    # Must succeed on the very first run without -R or retry and produce 2
+    p.snakemake("kid", "results/final")
+    assert p.read("results/kid/results/final").strip() == "2"
+    assert "Nothing to be done" in p.snakemake("kid", "-n", "results/final").stdout

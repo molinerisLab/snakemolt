@@ -27,7 +27,23 @@ never falls back to the shared rule, even when an input of the override is
 missing: the run stops instead. An input given as `rules.<shared rule>.output`
 gets the override's output, even when the override writes it to another path
 (matched by output name, else by position). If no output of the override
-clearly matches, the run stops before it starts.
+clearly matches, the run stops before it starts. Lookups evaluated at runtime
+(input functions, `run:` blocks, and `lambda wc:` functions in `params:`) also
+see the override. Direct references such as `params: p=rules.count.output[0]`
+follow the override too. Declare file dependencies in `input:` and use
+`{input}` in shell commands. A parameter alone does not schedule a producer.
+
+Avoid converting a rule output to a string while the workflow loads. Once
+formatted, a path loses the link to its producer. Use a `lambda wc:` in
+`params:` for computed paths. Keep `log:` and `message:` independent of
+other rules' output paths.
+
+## Configuration values
+
+Use string keys, lists, mappings, strings, booleans, finite numbers and
+`null`. Quote dates such as `"2026-12-15"` so YAML reads them as text.
+Snakemolt rejects values that cannot be recorded faithfully. Diff and
+promotion distinguish `true`, `1` and `1.0`.
 
 ## What triggers a rerun
 
@@ -36,7 +52,10 @@ Snakemake's default rerun triggers. A script that reads settings directly
 from `config` hides a change from the scheduler. Snakemake compares the set
 of a rule's param values, not which param has which value: swapping the
 values of two params of one rule (`low=1, high=5` to `low=5, high=1`) does
-not trigger a rerun. Force one with `snakemake -R <rule>`.
+not trigger a rerun. Snakemake also compares a rule's input files as an
+unordered set (it sorts recorded input paths): reordering a list of inputs
+such as `samples: [s3, s2, s1]` does not trigger a rerun of a step whose
+result depends on input order. Force one with `snakemake -R <rule>`.
 
 ## Checking a result
 

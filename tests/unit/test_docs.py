@@ -272,3 +272,102 @@ def test_multiline_if_header_and_indented_module(make_project):
     })
     idx = docs.rule_index(docs.collect(p)[0])
     assert {"align_star", "top_cond"} <= set(idx)
+
+
+def test_single_line_multi_entry_directive():
+    fd, findings = parse('''#: @module: Pair rules.
+
+#: @summary: Combine two inputs
+rule pair:
+    input: a="results/a,1.txt", b=expand("results/{s}.txt", s=SAMPLES)  # inline comment, ignored
+    output:
+        left="results/l.txt", right="results/r.txt"
+    shell: "true"
+''')
+    assert not findings
+    r = fd.rules[0]
+    ins = [(e.name, e.pattern) for e in r.entries if e.directive == "input"]
+    outs = [(e.name, e.pattern) for e in r.entries if e.directive == "output"]
+    assert ins == [("a", "results/a,1.txt"), ("b", "results/{s}.txt")]
+    assert outs == [("left", "results/l.txt"), ("right", "results/r.txt")]
+
+
+def test_multiline_directive_opening_comments_and_trailing_siblings():
+    fd, _ = parse('''#: @module: Multi rules.
+
+#: @summary: Complex directives
+rule multi:
+    input: first="results/first.txt", a=expand(  # inline comment on open line
+        "results/{s}.txt",  # inline comment inside
+        s=SAMPLES,
+    ), extra="results/extra.txt"
+    output:
+        bams=expand(  # all bams
+            "results/{s} #1.bam",
+            s=SAMPLES,
+        )
+    shell: "true"
+''')
+    r = fd.rules[0]
+    ins = [(e.name, e.pattern, e.unsupported) for e in r.entries if e.directive == "input"]
+    outs = [(e.name, e.pattern) for e in r.entries if e.directive == "output"]
+    assert ins == [
+        ("first", "results/first.txt", None),
+        ("a", "results/{s}.txt", "expand() (the pattern is shown before expansion)"),
+        ("extra", "results/extra.txt", None),
+    ]
+    assert outs == [("bams", "results/{s} #1.bam")]
+
+
+def test_multiline_triple_quoted_input_does_not_swallow_output_directive():
+    assert docs._depth('a = """a " (b"""') == 0
+    fd, _ = parse('''#: @module: Triple quote.
+
+#: @summary: Triple quoted expand
+rule tq:
+    input:
+        a=expand("""
+results/{s}.txt
+""", s=SAMPLES)
+    output:
+        out="results/out.txt"
+    shell: "true"
+''')
+    r = fd.rules[0]
+    assert [(e.directive, e.name) for e in r.entries] == [("input", "a"), ("output", "out")]
+
+
+def test_module_header_running_into_rule_preserves_rule_tags():
+    fd, findings = parse('''#: @module: Kid overrides
+#: Continued description.
+#: @supersedes: stats_top_words_gp
+#: @summary: Keep top 2
+use rule stats_top_words as stats_top_words_kid with:
+    params:
+        n=2
+''', "workflow/rules/kid.smk")
+    assert findings == []
+    assert fd.description == "Kid overrides Continued description."
+    assert len(fd.rules) == 1
+    r = fd.rules[0]
+    assert r.summary == "Keep top 2"
+    assert r.tags.get("supersedes") == "stats_top_words_gp"
+
+
+def test_col0_string_inside_multiline_input_preserves_following_output():
+    fd, _ = parse('''#: @module: Copy.
+
+#: @summary: Copy a sample
+rule copy_sample:
+    input:
+        #: A sample
+        txt=(
+"../../data/s1.txt"
+        )
+    output:
+        #: The copy
+        copied="results/doccase.txt"
+    shell: "cp {input} {output}"
+''')
+    r = fd.rules[0]
+    assert [(e.directive, e.name) for e in r.entries] == [("input", "txt"), ("output", "copied")]

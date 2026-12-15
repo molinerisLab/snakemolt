@@ -154,7 +154,7 @@ def _diff(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan)
     b, a = _leaf_map(before_cfg), _leaf_map(after_cfg)
     for path in sorted(set(b) | set(a), key=lambda p: [str(x) for x in p]):
         vb, va = b.get(path, MISSING), a.get(path, MISSING)
-        if vb != va:
+        if not yamlio.values_equal(vb, va):
             imp.keys.append((pointer(path), vb, va))
     for root in sorted(set(before_plan.versions) | set(after_plan.versions)):
         nb, na = before_plan.newest(root), after_plan.newest(root)
@@ -205,11 +205,11 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         base = get_path(base_cfg, path, MISSING)
         now = get_path(pres.config, path, MISSING)
         mv = KeyMove(path, base, now, value)
-        if value == now:
+        if yamlio.values_equal(value, now):
             continue
-        if now == base:
+        if yamlio.values_equal(now, base):
             plan.moves.append(mv)
-        elif value == base:
+        elif yamlio.values_equal(value, base):
             plan.kept.append(mv)
         else:
             plan.conflicts.append(mv)
@@ -269,10 +269,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         )
 
     # the child's freeze, from its pre-promotion state
-    fc = freeze_changes(project, child, cres, cplan, own)
-    plan.writes.update(fc.writes)
-    plan.child_event = fc.event
-    texts.update({p: t for p, t in fc.writes.items() if p.suffix == ".smk"})
+    if not cplan.problems:
+        try:
+            fc = freeze_changes(project, child, cres, cplan, own)
+        except SnakemoltError as e:
+            plan.blocked.append(str(e))
+        else:
+            plan.writes.update(fc.writes)
+            plan.child_event = fc.event
+            texts.update({p: t for p, t in fc.writes.items() if p.suffix == ".smk"})
 
     # simulate: the parent with its new file, the child frozen
     new_parent = parse_analysis(parent, praw)
@@ -298,11 +303,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             f"Check how {project.rel(crules)} is laid out (its '#: @module:' block, then the rules)."
         )
     defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
+    composed = None
     try:
         composed = schema.compose(project)
         bad = schema.problems(after_p.config, composed, defaults)
         if bad:
             plan.blocked.append(f"{parent}'s configuration would not validate: " + "; ".join(bad))
+        child_bad = schema.problems(cres.config, composed, defaults)
+        if child_bad:
+            plan.blocked.append(f"{child}'s configuration does not validate: " + "; ".join(child_bad))
     except SnakemoltError as e:
         plan.blocked.append(str(e))
 
@@ -320,6 +329,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         after = resolve(project, name, loader=loader)
         imp = _diff(name, before.config, after.config, overrides.plan(project, before),
                     overrides.plan(project, after, texts))
+        if composed is not None:
+            try:
+                before_bad = set(schema.problems(before.config, composed, defaults))
+                after_bad = [x for x in schema.problems(after.config, composed, defaults) if x not in before_bad]
+            except SnakemoltError as e:
+                plan.blocked.append(str(e))
+                after_bad = []
+            if after_bad:
+                plan.blocked.append(f"{name}'s configuration would not validate: " + "; ".join(after_bad))
         if imp.changed:
             plan.impacts.append(imp)
     return plan
@@ -403,10 +421,9 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
         pl = lineage.load(project, P) or lineage.empty(P)
         pl.setdefault("events", []).append(lineage.event(project, "promoted_into", **{"from": C}, **fields))
         tx.write(project.lineage_file(P), lineage.dumps(pl))
-    ensure_link(project, P)
-    ensure_link(project, C)
+    link_notes = [n for who in (P, C) if (n := ensure_link(project, who))]
     changed = [p for p in plan.writes] + [project.lineage_file(C), project.lineage_file(P)]
-    notes = [text]
+    notes = [text, *link_notes]
     kids = live_children(project, C)
     if kids:
         notes.append(f"{C}'s live children ({', '.join(kids)}) now start from {C}'s snapshot.")

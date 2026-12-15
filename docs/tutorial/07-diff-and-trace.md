@@ -90,7 +90,7 @@ top10:results/stats/top_words.tsv
   Snakemake ..., Snakemolt ...
 ```
 
-It names the rule, the run and its outcome, the Git commit the run started from, the run record that holds the full configuration, and the software versions. *Recorded* means the file still matches what Snakemake recorded when it wrote it. If you edit an output by hand, or rewrite it outside the workflow, the writer state becomes *unknown* and `trace` says why, instead of vouching for a file it can't explain.
+It names the rule, the run and its outcome, the Git commit the run started from, the run record that holds the full configuration, and the software versions. *Recorded* means the file's size, modification time and Snakemake metadata fingerprint still match what was recorded when it was written. When a manual edit or an outside run changes any of those (for example, changing the file's size or timestamp), the writer state becomes *unknown* and `trace` says why, instead of vouching for a file it can't explain.
 
 Now trace one of the word counts that `top10` reused from `base` in chapter 5:
 

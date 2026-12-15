@@ -29,6 +29,18 @@ def empty(name: str) -> dict:
     return {"schema_version": SCHEMA_VERSION, "analysis": name, "derived": None, "events": []}
 
 
+def _content_blob(root, f):
+    """Git blob id of ``f``'s actual content (following file and directory symlinks in POSIX order)."""
+    if gitutil.is_repo(root):
+        top = gitutil.toplevel(root)
+        _entries, final, err = gitutil.resolve_chain(top, f)
+        if err is None and final is not None and gitutil.in_tree(top, final):
+            owner = gitutil.owning_repo(top, final)
+            return gitutil.blob_id(owner, final)
+        return None
+    return gitutil.blob_id(root, f)
+
+
 def baseline(project: Project, parent: Resolved) -> dict:
     files = overrides.chain_files(project, parent)
     root = project.root
@@ -36,7 +48,7 @@ def baseline(project: Project, parent: Resolved) -> dict:
         "config": parent.config,
         "chain": parent.chain,
         "overrides": {
-            project.rel(f): gitutil.blob_id(root, f) for _, f in files
+            project.rel(f): _content_blob(root, f) for _, f in files
         },
     }
 

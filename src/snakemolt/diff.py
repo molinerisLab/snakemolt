@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import overrides, runs
+from . import overrides, runs, yamlio
 from .errors import SnakemoltError
 from .project import Project
 from .resolve import pointer, resolve
@@ -33,7 +33,7 @@ def config_diff(a: dict, b: dict) -> list[tuple[str, object, object]]:
     out = []
     for path in sorted(set(la) | set(lb), key=lambda p: [str(x) for x in p]):
         va, vb = la.get(path, MISSING), lb.get(path, MISSING)
-        if va != vb:
+        if not yamlio.values_equal(va, vb):
             out.append((pointer(path), va, vb))
     return out
 
@@ -41,12 +41,12 @@ def config_diff(a: dict, b: dict) -> list[tuple[str, object, object]]:
 def _rules_now(project: Project, name: str) -> tuple[dict[str, list[list[str]]], dict[str, str]]:
     """(override versions, added rules) of an analysis as its files define them now."""
     plan = overrides.plan(project, resolve(project, name))
-    versions = {root: [[n, hashlib.sha256(t.encode()).hexdigest()[:12]] for n, t in vs]
+    versions = {root: [[n, overrides.fingerprint(t)] for n, t in vs]
                 for root, vs in overrides.version_blocks(plan).items()}
     return versions, {n: overrides.fingerprint(t) for n, t in overrides.added_blocks(plan).items()}
 
 
-def rules_diff(a: dict, b: dict) -> list[tuple[str, str, str]]:
+def rules_diff(a: dict, b: dict, compare_text: bool = True) -> list[tuple[str, str, str]]:
     """(rule, how A uses it, how B uses it) where the version chains or their texts differ."""
     out = []
     for root in sorted(set(a) | set(b)):
@@ -54,13 +54,13 @@ def rules_diff(a: dict, b: dict) -> list[tuple[str, str, str]]:
         if [x[0] for x in va] != [x[0] for x in vb]:
             fmt = lambda vs: " > ".join(x[0] for x in vs) if vs else f"{root} (shared rule)"  # noqa: E731
             out.append((root, fmt(va), fmt(vb)))
-        elif va != vb:
+        elif compare_text and va != vb:
             differ = [x[0] for x, y in zip(va, vb) if x != y]
             out.append((root, "same versions", f"different text in {', '.join(differ)}"))
     return out
 
 
-def added_diff(a: dict | None, b: dict | None) -> list[tuple[str, str, str]]:
+def added_diff(a: dict | None, b: dict | None, compare_text: bool = True) -> list[tuple[str, str, str]]:
     """(rule, A, B) for rules that only one side adds, or that both add with different text.
 
     None stands for a run record older than added-rule fingerprints: nothing is compared.
@@ -73,19 +73,40 @@ def added_diff(a: dict | None, b: dict | None) -> list[tuple[str, str, str]]:
             out.append((name, "added", "(none)"))
         elif name not in a:
             out.append((name, "(none)", "added"))
-        elif a[name] != b[name]:
+        elif compare_text and a[name] != b[name]:
             out.append((name, "added", "added, different text"))
     return out
 
 
+def _fingerprint_note(title_a: str, title_b: str, ver_a: int | None, ver_b: int | None) -> tuple[bool, str | None]:
+    """Return ``(compare_text, note)`` for two records' ``fingerprint_version`` values.
+
+    Records without a ``fingerprint_version`` were produced by incompatible unversioned
+    algorithms and are never compared by hash, even against each other.
+    """
+    if ver_a is not None and ver_a == ver_b:
+        return True, None
+    missing = [t for t, v in ((title_a, ver_a), (title_b, ver_b)) if v is None]
+    if missing:
+        return False, (
+            f"Note: the run record of {' and '.join(missing)} predates versioned rule fingerprints; "
+            "rule names are compared, but rule text hashes are not."
+        )
+    return False, (
+        f"Note: the run records of {title_a} and {title_b} use different rule-fingerprint "
+        f"formats ({ver_a} vs {ver_b}); rule names are compared, but rule text hashes are not."
+    )
+
+
 def _render(title_a: str, title_b: str, cfg_a: dict, cfg_b: dict, ver_a: dict, ver_b: dict,
             add_a: dict | None = None, add_b: dict | None = None,
-            header: list[str] | None = None, producers: tuple[str, str] | None = None) -> str:
+            header: list[str] | None = None, producers: tuple[str, str] | None = None,
+            compare_text: bool = True, fingerprint_note: str | None = None) -> str:
     """``add_a``/``add_b`` are None for a run record older than the added-rule fingerprints."""
     out = list(header or [])
     cd = config_diff(cfg_a, cfg_b)
-    rd = rules_diff(ver_a, ver_b)
-    ad = added_diff(add_a, add_b)
+    rd = rules_diff(ver_a, ver_b, compare_text=compare_text)
+    ad = added_diff(add_a, add_b, compare_text=compare_text)
     pd = producers if producers and producers[0] != producers[1] else None
     if pd:
         out.append(f"Producing rule ({title_a} | {title_b}): {pd[0]} | {pd[1]}")
@@ -104,6 +125,12 @@ def _render(title_a: str, title_b: str, cfg_a: dict, cfg_b: dict, ver_a: dict, v
     if old:
         out.append(f"Note: the run record of {' and '.join(old)} predates added-rule fingerprints; "
                    "rules an analysis adds are not compared.")
+    if not compare_text:
+        out.append(
+            fingerprint_note
+            or f"Note: the run records of {title_a} and {title_b} use different rule-fingerprint "
+               "formats; rule names are compared, but rule text hashes are not."
+        )
     return "\n".join(out) + "\n"
 
 
@@ -130,10 +157,14 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
             if not files:
                 raise SnakemoltError(f"{n} has no recorded run (results/{n}/.runs/ is empty).")
             recs[n] = runs.load_record(files[-1])
+        compare_text, fp_note = _fingerprint_note(
+            a, b, recs[a].get("fingerprint_version"), recs[b].get("fingerprint_version")
+        )
         return _render(a, b, recs[a].get("config") or {}, recs[b].get("config") or {},
                        recs[a].get("rule_versions") or {}, recs[b].get("rule_versions") or {},
                        recs[a].get("added_rules"), recs[b].get("added_rules"),
-                       header=[_record_header(a, recs[a]), _record_header(b, recs[b])])
+                       header=[_record_header(a, recs[a]), _record_header(b, recs[b])],
+                       compare_text=compare_text, fingerprint_note=fp_note)
     if recorded:
         raise SnakemoltError("--recorded compares two analyses' last runs; give two analysis names.")
     found = []
@@ -144,12 +175,16 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
         found.append(t)
     ta, tb = found
     la, lb = ta.label(), tb.label()
+    compare_text, fp_note = _fingerprint_note(
+        la, lb, ta.record.get("fingerprint_version"), tb.record.get("fingerprint_version")
+    )
     return _render(la, lb, ta.record.get("config") or {}, tb.record.get("config") or {},
                    ta.record.get("rule_versions") or {}, tb.record.get("rule_versions") or {},
                    ta.record.get("added_rules"), tb.record.get("added_rules"),
                    header=[_record_header(f"{la} written by", ta.record, ta.inherited_note()),
                            _record_header(f"{lb} written by", tb.record, tb.inherited_note())],
-                   producers=(str(ta.writer.get("rule")), str(tb.writer.get("rule"))))
+                   producers=(str(ta.writer.get("rule")), str(tb.writer.get("rule"))),
+                   compare_text=compare_text, fingerprint_note=fp_note)
 
 
 # --- trace --------------------------------------------------------------------------------

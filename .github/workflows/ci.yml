@@ -25,6 +25,7 @@ jobs:
           python -m pip install --no-deps --target "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/*.whl
           cd "$RUNNER_TEMP"
           PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt init demo --example
+          test -s demo/docs/index.md
           cmp demo/.github/workflows/snakemolt.yml "$GITHUB_WORKSPACE/src/snakemolt/skeleton/base/.github/workflows/snakemolt.yml"
 
   fs-macos:

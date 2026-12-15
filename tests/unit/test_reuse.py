@@ -37,3 +37,84 @@ def test_inventory_skips_entry_points_and_snakemake_state(tmp_path):
 
 def test_human():
     assert human(999) == "999 B" and human(4600) == "4.6 kB" and human(2.5e9) == "2.5 GB"
+
+
+def test_downstream_ignores_dot_ancestor(tmp_path):
+    from snakemolt.reuse import _downstream
+
+    (tmp_path / "out.txt").write_text("ok\n")
+    entries = [(tmp_path / "m", "out.txt", {"input": ["."]})]
+    assert _downstream(tmp_path, entries, {"out.txt"}, {"notes.txt"}) == set()
+
+
+def _record_output(wd: Path, rel: str, *, job: str, rule: str, inputs=(), logs=(), stale: bool = False):
+    import base64
+    import json
+
+    from snakemolt import reuse, runs
+
+    target = wd / rel
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{rel}\n")
+    for lg in logs:
+        lp = wd / lg
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        if not lp.exists():
+            lp.write_text(f"log {lg}\n")
+    ts = target / ".snakemake_timestamp"
+    st_mtime = os.stat(ts if target.is_dir() and ts.exists() else target, follow_symlinks=False).st_mtime
+    rec = {
+        "rule": rule,
+        "input": list(inputs),
+        "log": list(logs),
+        "incomplete": False,
+        "record_format_version": reuse._record_format() or 6,
+        "starttime": st_mtime - 0.1,
+        "endtime": st_mtime - 10.0 if stale else st_mtime,
+    }
+    mdir = wd / ".snakemake/metadata"
+    mdir.mkdir(parents=True, exist_ok=True)
+    (mdir / base64.urlsafe_b64encode(rel.encode()).decode()).write_text(json.dumps(rec))
+    return {
+        "path": rel,
+        "rule": rule,
+        "job": job,
+        "state": "recorded",
+        "metadata_sha256": runs.metadata_digest(rec),
+        "output_stamp": runs.output_stamp(target),
+    }
+
+
+def test_checkable_drops_downstream_of_sibling_dropped_log_and_keeps_empty_subdirs(tmp_path):
+    from snakemolt import reuse, yamlio
+
+    wd = tmp_path / "results/par"
+    wd.mkdir(parents=True)
+    writers = [
+        _record_output(wd, "results/a.txt", job="j1", rule="r1", logs=["logs/j1.log"]),
+        _record_output(wd, "results/b.txt", job="j1", rule="r1", logs=["logs/j1.log"], stale=True),
+        _record_output(wd, "results/qc.txt", job="j2", rule="r2", inputs=["logs/j1.log"], logs=["logs/j2.log"]),
+        _record_output(wd, "results/qc3.txt", job="j3", rule="r3", inputs=["logs/j2.log"]),
+    ]
+    # A valid directory() output containing an empty subdirectory
+    pdir = wd / "out/pdir"
+    (pdir / "empty_sub").mkdir(parents=True)
+    (pdir / "data.txt").write_text("ok\n")
+    (pdir / ".snakemake_timestamp").write_text("")
+    writers.append(_record_output(wd, "out/pdir", job="j4", rule="r4"))
+
+    rdir = wd / ".runs"
+    rdir.mkdir()
+    (rdir / "20260101T000001Z_aaa.yaml").write_text(yamlio.dumps({
+        "outcome": "succeeded",
+        "start_epoch": 1.0,
+        "writers": writers,
+    }))
+    inv = reuse.inventory(wd)
+    kept, left = reuse.checkable(wd, inv)
+    assert Path("results/qc.txt") not in kept.files
+    assert Path("results/qc3.txt") not in kept.files
+    assert Path("results/qc.txt") in left.get("downstream", [])
+    assert Path("results/qc3.txt") in left.get("downstream", [])
+    assert Path("out/pdir/empty_sub") in kept.dirs

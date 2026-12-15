@@ -15,7 +15,7 @@ Try a stricter threshold, another aligner or a subset of the samples without cop
 - **One small config file per analysis**, holding only what differs from its parent. `snakemolt show-config` prints the full configuration and where each value comes from.
 - **Analyses form a tree.** A child follows its parent's settings until you change them, and can override a shared rule without touching the other analyses.
 - **Freeze** an analysis when its results go into a figure: it keeps its full configuration and stops following its parent.
-- **Every run leaves a record**: the configuration it used, the Git commit, the software versions, and which rule wrote each output.
+- **Executed runs leave a record** (unless `--no-hooks` is passed): the configuration used, the Git commit, the software versions, and which rule wrote each output.
 - **Plain Snakemake underneath.** Each analysis has its own working directory under `results/`, where `snakemake` works as usual.
 
 ## A quick look
@@ -114,6 +114,11 @@ docs/            the tutorial site (MkDocs); docs/design/ holds design notes and
 <!-- tutorial: skip -->
 ```bash
 micromamba create -n snakemolt-dev -f environment-dev.yaml
+```
+
+<!-- tutorial: skip -->
+```bash
+micromamba activate snakemolt-dev
 ```
 
 <!-- tutorial: skip -->

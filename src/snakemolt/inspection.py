@@ -16,7 +16,7 @@ def _flow(value) -> str:
     text = yaml.safe_dump(value, default_flow_style=True, width=10_000).strip()
     if text.endswith("\n..."):
         text = text[: -len("\n...")]
-    return text.removesuffix("...").strip()
+    return text.strip()
 
 
 def _label(origin: str | None, name: str) -> str:

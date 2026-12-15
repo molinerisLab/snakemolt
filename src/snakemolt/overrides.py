@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
 import tokenize
 from dataclasses import dataclass, field
@@ -25,6 +26,9 @@ from .scan import scan_file, scan_text
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
 _TAGGED = re.compile(r"^\s*#:\s*@[\w-]+\s*:")
 FROZEN_BLOCK_END = "# <<< snakemolt"
+FINGERPRINT_VERSION = 2
+_FSTRING_START = getattr(tokenize, "FSTRING_START", None)
+_FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 
 
 @dataclass
@@ -78,7 +82,14 @@ def chain_files(project: Project, resolved: Resolved,
 
 
 def plan(project: Project, resolved: Resolved, texts: dict[Path, str] | None = None) -> OverridePlan:
-    return analyze(chain_files(project, resolved, texts), project=project, texts=texts)
+    p = analyze(chain_files(project, resolved, texts), project=project, texts=texts)
+    texts = texts or {}
+    for _a, f in candidate_files(project, resolved):
+        if f not in texts and f.is_symlink() and not f.exists():
+            p.problems.append(
+                f"{project.rel(f)}: broken symlink (points to {os.readlink(f)!r}, which does not exist)."
+            )
+    return p
 
 
 def copied_ranges(text: str) -> list[tuple[int, int]]:
@@ -239,38 +250,78 @@ def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Pa
     return text if text.endswith("\n") else text + "\n"
 
 
-def _statement_end(lines: list[str], line: int) -> int | None:
-    """Index of the first line after the statement at ``line`` (1-based), by Python's tokenizer.
+def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]:
+    """``(end, keep_through)`` (0-based exclusive) for the statement at ``line`` (1-based).
 
-    A multi-line string or bracket may hold lines that start at column 0; only a token that
-    starts at column 0 outside them ends the statement. None if the text does not tokenize.
+    A multi-line string, f-string, bracketed expression, or backslash continuation may hold lines
+    at or left of the statement's indentation; ``keep_through`` marks the last line of the last
+    non-trivia token belonging to the statement so trailing comment stripping never drops a closing
+    multiline-string line that begins with ``#``. Returns ``(None, None)`` if the text does not
+    tokenize.
     """
-    source = "".join(l + "\n" for l in lines[line - 1:])
+    # Tokenize from line 1 so outer indentation levels remain on the tokenizer's stack; otherwise a
+    # dedent to an enclosing block after a deeply nested rule raises IndentationError.
+    source = "".join(l + "\n" for l in lines)
+    level = 0
+    base_level: int | None = None
+    depth = 0
+    fdepth = 0
+    at_start = True
+    last_tok_end: int | None = None
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if (tok.start[0] > 1 and tok.start[1] == 0
-                    and tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT,
-                                         tokenize.DEDENT, tokenize.ENDMARKER)):
-                return line - 1 + tok.start[0] - 1
+            if tok.type == tokenize.INDENT:
+                level += 1
+                continue
+            if tok.type == tokenize.DEDENT:
+                level = max(0, level - 1)
+                continue
+            if tok.type == tokenize.NEWLINE:
+                at_start = True
+                continue
+            if tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER, tokenize.ENCODING):
+                continue
+            if tok.start[0] >= line:
+                if base_level is None:
+                    base_level = level
+                    at_start = False
+                elif at_start and depth == 0 and fdepth == 0 and level <= base_level and tok.start[0] > line:
+                    return tok.start[0] - 1, last_tok_end
+                else:
+                    at_start = False
+                last_tok_end = tok.end[0]
+            else:
+                at_start = False
+            if tok.type == tokenize.OP:
+                if tok.string in "([{":
+                    depth += 1
+                elif tok.string in ")]}":
+                    depth = max(0, depth - 1)
+            elif tok.type == _FSTRING_START:
+                fdepth += 1
+            elif tok.type == _FSTRING_END:
+                fdepth = max(0, fdepth - 1)
     except (tokenize.TokenError, IndentationError, SyntaxError):
-        return None
-    return len(lines)
+        return None, None
+    return len(lines), last_tok_end
 
 
 def block_text(text: str, line: int) -> str:
-    """The ``use rule``/``rule`` statement starting at ``line`` (1-based), up to the next top-level one."""
+    """The ``use rule``/``rule`` statement starting at ``line`` (1-based), up to the next sibling."""
     lines = text.splitlines()
-    end = _statement_end(lines, line)
+    end, keep_through = _statement_end(lines, line)
+    base_indent = len(lines[line - 1]) - len(lines[line - 1].lstrip())
     out = [lines[line - 1]]
     for i, l in enumerate(lines[line:], start=line):
         if end is not None and i >= end:
             break
-        if end is None and l.strip() and not l[0].isspace() and not l.lstrip().startswith("#"):
+        if end is None and l.strip() and (len(l) - len(l.lstrip())) <= base_indent and not l.lstrip().startswith("#"):
             break
         if l.startswith(FROZEN_BLOCK_END):
             break
         out.append(l)
-    while out and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
+    min_len = max(1, keep_through - (line - 1)) if keep_through is not None else 0
+    while len(out) > min_len and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
         out.pop()  # trailing blank lines and the next statement's comments
     return "\n".join(out) + "\n"
 

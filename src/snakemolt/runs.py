@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import __version__, gitutil, yamlio
 from .errors import SnakemoltError
-from .overrides import added_blocks, fingerprint, version_blocks
+from .overrides import FINGERPRINT_VERSION, added_blocks, fingerprint, version_blocks
 
 RUNS_DIR = ".runs"
 INHERITED_DIR = "inherited"
@@ -203,11 +203,14 @@ def latest_writers(workdir: Path):
     for inherited in (False, True):
         for path in reversed(list_records(workdir, inherited=inherited)):
             rec = load_record(path)
+            interrupted = rec.get("outcome") == "interrupted"
             for writer in rec.get("writers") or []:
                 if not isinstance(writer, dict) or not isinstance(writer.get("path"), str):
                     raise SnakemoltError(f"Malformed writer in {path}")
                 if writer["path"] not in seen:
                     seen.add(writer["path"])
+                    if interrupted and writer.get("state") == "recorded":
+                        writer = {**writer, "state": "unconfirmed"}
                     yield path, rec, writer, inherited
 
 
@@ -281,13 +284,17 @@ class RunRecorder:
 
         Snakemake lets runs with disjoint outputs share a working directory, and a run with
         --no-hooks records nothing: a write that falls in this run's time window is this
-        run's only if one of its own jobs produces that file. A finished checkpoint leaves
-        the DAG when Snakemake re-evaluates it, so the run unions the outputs planned at
-        ``onstart`` with those planned at the end.
+        run's only if one of its own jobs produces that file. A finished checkpoint leaves the DAG
+        when Snakemake re-evaluates it (and clears ``_needrun`` without re-adding already-finished
+        jobs discovered after an earlier checkpoint), so the run unions
+        ``needrun_jobs(exclude_finished=False)`` with ``dag._finished`` and combines ``onstart``
+        with the end of the run.
         """
         dag = getattr(self.workflow, "dag", None) or getattr(self.workflow, "_dag", None)
         try:
-            return {str(f) for job in dag.needrun_jobs(exclude_finished=False) for f in job.output}
+            planned = list(dag.needrun_jobs(exclude_finished=False))
+            planned.extend(getattr(dag, "_finished", ()) or ())
+            return {str(f) for job in planned for f in job.output}
         except Exception:
             return None
 
@@ -368,6 +375,9 @@ class RunRecorder:
         repo = gitutil.is_repo(root)
         modules = gitutil.submodules(root) if repo else []
         ignored = self._ignored_inputs() if repo else []
+        outside = self._outside_inputs() if repo else []
+        ext_untracked = self._external_untracked_inputs() if repo else []
+        prefix = gitutil.project_prefix(root) if repo else None
         r = ctx.resolved
         self.record = {
             "schema_version": 1,
@@ -400,17 +410,20 @@ class RunRecorder:
             "divergent": r.divergent,
             "config": _jsonable(self.ctx.config),
             "overrides": [ctx.project.rel(f) for _, f in ctx.override_plan.files],
+            "fingerprint_version": FINGERPRINT_VERSION,
             "rule_versions": {
-                root: [[name, hashlib.sha256(text.encode()).hexdigest()[:12]] for name, text in vs]
+                root: [[name, fingerprint(text)] for name, text in vs]
                 for root, vs in version_blocks(ctx.override_plan).items()
             },
             "added_rules": {name: fingerprint(text) for name, text in added_blocks(ctx.override_plan).items()},
             "git": {
                 "commit": gitutil.head(root) if repo else None,
-                "dirty": (gitutil.is_dirty(root) or bool(ignored)) if repo else None,
+                "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(ext_untracked)) if repo else None,
                 "modules": modules,
+                **({"project_prefix": prefix} if prefix else {}),
                 # analysis files Git ignores: no commit has them, so the patch carries them
-                "ignored_inputs": [path for path, _rule in ignored],
+                "ignored_inputs": [path for path, _abs_p, _rule in ignored],
+                **({"outside_inputs": [path for path, _target in outside]} if outside else {}),
             },
             "software": self._software(),
             "input_manifest": _jsonable(ctx.input_manifest(ctx.config)) if ctx.input_manifest else None,
@@ -420,27 +433,50 @@ class RunRecorder:
         self._planned_start = self._planned_outputs()
         if self._planned_start is not None:  # removed when the run ends: used to close a killed run
             self.record["planned_outputs"] = sorted(self._planned_start)
-        for path, rule in ignored:
-            print(f"Snakemolt: {path} is ignored by Git ({rule}), so no commit contains it; "
-                  "the run's patch keeps its content.", file=sys.stderr)
         self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"),
-                         extra=self.record["git"]["ignored_inputs"])
+                         extra=[*[abs_p for _disp, abs_p, _rule in ignored], *ext_untracked])
+        saved = bool(self.record["git"].get("patch")) and not self.record["git"].get("patch_truncated") and not self.record["git"].get("patch_error")
+        for path, _abs_p, rule in ignored:
+            tail = ("the run's patch keeps its content." if saved
+                    else "the run's patch could not keep its content.")
+            print(f"Snakemolt: {path} is ignored by Git ({rule}), so no commit contains it; {tail}",
+                  file=sys.stderr)
+        for path, target in outside:
+            print(f"Snakemolt: {path} is a symlink pointing outside the Git repository ({target}), "
+                  "so neither the commit nor the run's patch captures its content.", file=sys.stderr)
         for i, module in enumerate(modules):
             if module["dirty"]:
                 self._save_patch(root / module["path"], module, self.path.with_suffix(f".module-{i}.patch"))
         _write(self.path, self.record)
         self.close_interrupted()
 
-    def _ignored_inputs(self) -> list[tuple[str, str]]:
-        """(path, ignore rule) for the analysis files this run reads that Git ignores."""
+    def _read_inputs(self) -> list[Path]:
         ctx = self.ctx
         project, r = ctx.project, ctx.resolved
         files = [project.analysis_file(n) for n in r.chain] + [f for _, f in ctx.override_plan.files]
         files += [project.defaults_file, project.settings_file]
+        return [f for f in files if f.exists() or f.is_symlink()]
+
+    def _ignored_inputs(self) -> list[tuple[str, Path, str]]:
+        """(display_path, abs_path, ignore rule) for analysis files/symlink chains this run reads that Git ignores."""
         try:
-            return gitutil.ignored(project.root, [f for f in files if f.exists()])
+            return gitutil.ignored_entries(self.ctx.project.root, self._read_inputs(), follow_links=True)
         except SnakemoltError as e:
             print(f"Snakemolt: could not ask Git which files it ignores: {e}", file=sys.stderr)
+            return []
+
+    def _outside_inputs(self) -> list[tuple[str, str]]:
+        """(path, target) for symlinks read by this run that point outside the Git repository."""
+        try:
+            return gitutil.outside_links(self.ctx.project.root, self._read_inputs())
+        except SnakemoltError:
+            return []
+
+    def _external_untracked_inputs(self) -> list[Path]:
+        """Untracked symlink-chain hops outside the nested project (inside the Git repository)."""
+        try:
+            return gitutil.external_untracked_links(self.ctx.project.root, self._read_inputs())
+        except SnakemoltError:
             return []
 
     @staticmethod
@@ -452,9 +488,12 @@ class RunRecorder:
             patch = gitutil.patch(root, extra=list(extra))
             if patch:
                 info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
+                base = None
                 for u in patch["untracked"]:
                     if u.get("repository"):
-                        print(f"Snakemolt: {root}/{u['path']} is an untracked Git repository; "
+                        if base is None:
+                            base = gitutil.toplevel(root) if gitutil.is_repo(root) else root
+                        print(f"Snakemolt: {base}/{u['path']} is an untracked Git repository; "
                               "its files are not in the run's patch.", file=sys.stderr)
                 if patch["truncated"]:
                     print(f"Snakemolt: patch for {root} exceeds 5 MiB. Changes cannot be restored.", file=sys.stderr)

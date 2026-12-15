@@ -83,3 +83,27 @@ def test_both_reserved_keys_is_error(make_project):
 def test_unknown_analysis(make_project):
     with pytest.raises(SnakemoltError, match="does not exist"):
         resolve(make_project(), "zzz")
+
+
+def test_rejects_non_string_mapping_keys_recursively(make_project):
+    p = make_project({"config/a.yaml": "modes:\n  1: first\n  '1': same\n"})
+    with pytest.raises(SnakemoltError, match=r"config/a\.yaml at /modes.*must be a string"):
+        resolve(p, "a")
+    p_bool = make_project({"config/a.yaml": "modes:\n  - {true: enabled}\n"})
+    with pytest.raises(SnakemoltError, match=r"config/a\.yaml at /modes/0.*must be a string.*'true'"):
+        resolve(p_bool, "a")
+    p_def = make_project({"config/defaults.yaml": "modes:\n  1: x\n", "config/a.yaml": "{}\n"})
+    with pytest.raises(SnakemoltError, match=r"config/defaults\.yaml at /modes.*must be a string"):
+        resolve(p_def, "a")
+    p_cli = make_project({"config/a.yaml": "{}\n"})
+    with pytest.raises(SnakemoltError, match=r"--config/--configfile at /modes.*must be a string"):
+        resolve(p_cli, "a", cli={"modes": {1: "x"}})
+
+
+@pytest.mark.parametrize("value", ["2026-12-15", "2026-12-15T00:00:00Z", ".nan", ".inf", "!!binary YQ=="])
+def test_rejects_lossy_config_values(make_project, value):
+    project = make_project({"config/a.yaml": f"modes: [{{x: {value}}}]\n"})
+    with pytest.raises(SnakemoltError, match=r"config/a.yaml at /modes/0/x: .*quote"):
+        resolve(project, "a")
+    project.analysis_file("a").write_text(f'modes: [{{x: "{value}"}}]\n')
+    assert resolve(project, "a").config["modes"][0]["x"] == value

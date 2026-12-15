@@ -139,6 +139,6 @@ new	2
 ```
 
 !!! note "Reuse copies results, not settings"
-    `top10` is an ordinary live child of `base`: reuse decides only what its working directory starts with. Its settings still follow `base` as in chapter 2, and the reused outputs are rebuilt whenever Snakemake finds them out of date.
+    `top10` is an ordinary live child of `base`: reuse decides only what its working directory starts with. Its settings still follow `base` as in chapter 2, and the reused outputs are rebuilt whenever Snakemake finds them out of date (including when a config change or override adds a new output to a producer whose earlier outputs were reused). Keep in mind two Snakemake rerun-trigger caveats: swapping the values of two `params` of one rule, or only reordering a rule's input list (such as `samples: [s3, s2, s1]`), does not trigger a rerun automatically — force one with `snakemolt run <analysis> -R <rule>`, or derive without `--reuse-results` to start fresh.
 
 Next: [promoting a variant into its parent](06-promote.md).

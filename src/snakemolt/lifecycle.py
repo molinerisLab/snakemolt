@@ -322,11 +322,23 @@ def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> Fre
     return FreezeChanges(writes, event)
 
 
-def ensure_link(project: Project, name: str) -> None:
-    """Add the modifications.smk link once an analysis has a rules file."""
+def ensure_link(project: Project, name: str) -> str | None:
+    """Add the modifications.smk link once an analysis has a rules file.
+
+    Preserves an existing non-symlink file or directory and returns a warning instead of crashing.
+    """
+    if not (project.rules_file(name).exists() and project.workdir(name).is_dir()):
+        return None
     link = project.workdir(name) / "modifications.smk"
-    if project.rules_file(name).exists() and project.workdir(name).is_dir() and not link.is_symlink():
-        link.symlink_to(f"../../workflow/rules/{name}.smk")
+    if link.is_symlink():
+        return None
+    if link.exists():
+        return (
+            f"Warning: results/{name}/modifications.smk already exists and is not a symlink; "
+            f"kept it as is (expected a symlink to ../../workflow/rules/{name}.smk)."
+        )
+    link.symlink_to(f"../../workflow/rules/{name}.smk")
+    return None
 
 
 def freeze(project: Project, name: str) -> Outcome:
@@ -355,9 +367,9 @@ def freeze(project: Project, name: str) -> Outcome:
         data = lineage.load(project, name) or lineage.empty(name)
         data.setdefault("events", []).append(lineage.event(project, "freeze", **fc.event))
         tx.write(lin, lineage.dumps(data))
-    ensure_link(project, name)
+    link_note = ensure_link(project, name)
     changed = [cfg, lin] + ([rules] if rules_text is not None else [])
-    notes = []
+    notes = [link_note] if link_note else []
     kids = live_children(project, name)
     if kids:
         notes.append(
@@ -389,8 +401,8 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
                 f"('snakemolt freeze <child>') or delete them."
             )
         cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
-        files = [f for f in (cfg, rules, lin) if f.exists()]
-        tx.require_clean(files, why="deleted files must be recoverable from Git")
+        files = [f for f in (cfg, rules, lin) if f.exists() or f.is_symlink()]
+        tx.require_clean(files, why="deleted files must be recoverable from Git", follow_links=False)
         tx.require_committed(files, why="deleted files must be recoverable from Git")
         tx.require_not_running([name])
         for f in files:
@@ -480,9 +492,8 @@ def override(project: Project, analysis: str, rule: str) -> Outcome:
         )
         tx.require_not_running([analysis])
         tx.write(f, old + stub)
-    link = project.workdir(analysis) / "modifications.smk"
-    if project.workdir(analysis).is_dir() and not link.is_symlink():
-        link.symlink_to(f"../../workflow/rules/{analysis}.smk")
+    if link_note := ensure_link(project, analysis):
+        notes.append(link_note)
     extends = f"the shared rule {root!r}" if base == root else f"{base!r}"
     return Outcome(
         f"Appended 'use rule {base} as {new_name} with:' to {project.rel(f)} (extends {extends}).",
