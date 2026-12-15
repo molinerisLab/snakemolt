@@ -83,6 +83,35 @@ def cmd_derive(args):
     _report(p, derive(p, args.parent, args.child, reuse=reuse))
 
 
+_SHORT_BOOL_FLAGS = frozenset("fFklnptaDSv")
+
+
+def _check_run_args(extra: list[str]) -> None:
+    """Refuse Snakemake flags that would redirect 'snakemolt run <A>' to another analysis or Snakefile."""
+    for arg in extra:
+        if arg == "--":
+            break
+        bad = None
+        if arg in ("-d", "--directory", "-s", "--snakefile"):
+            bad = arg
+        elif arg.startswith("--"):
+            opt = arg.split("=", 1)[0]
+            if len(opt) >= 4 and ("--directory".startswith(opt) or "--snakefile".startswith(opt)):
+                bad = opt
+        elif arg.startswith("-") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch in ("d", "s"):
+                    bad = f"-{ch}"
+                    break
+                if ch not in _SHORT_BOOL_FLAGS:
+                    break
+        if bad is not None:
+            raise SnakemoltError(
+                f"'snakemolt run' sets --snakefile and --directory for the chosen analysis; "
+                f"do not pass {bad!r}."
+            )
+
+
 def cmd_run(args):
     p = _project(args)
     wd = p.workdir(args.analysis)
@@ -91,6 +120,7 @@ def cmd_run(args):
     if not wd.is_dir():
         raise SnakemoltError(f"results/{args.analysis} does not exist (a clone has no results/): "
                              f"create it with 'snakemolt restore {args.analysis}'.")
+    _check_run_args(args.snakemake_args)
     cmd = [sys.executable, "-m", "snakemake", "--snakefile", str(p.workflow_dir / "Snakefile"),
            "--directory", str(wd), *args.snakemake_args]
     return subprocess.call(cmd)
@@ -120,6 +150,29 @@ def cmd_promote(args):
     from .promote import promote
 
     p = _project(args)
+    has_selectors = bool(args.config or args.rule or args.script)
+    if args.to is not None and not has_selectors:
+        raise SnakemoltError(
+            "--to requires at least one selector (--config, --rule, or --script). "
+            "Refusing to run full promotion with --to; omit --to for full promotion into the immediate parent."
+        )
+    if has_selectors:
+        if args.accept_conflicts:
+            raise SnakemoltError(
+                "--accept-conflicts is not supported in selective promotion mode; resolve conflicts explicitly."
+            )
+        from .selective import build_request, promote_selective
+
+        req = build_request(
+            args.analysis,
+            target=args.to,
+            configs=args.config or (),
+            rules=args.rule or (),
+            scripts=args.script or (),
+        )
+        out, rc = promote_selective(p, req, apply=not args.preview)
+        _report(p, out)
+        return rc
     out = promote(p, args.analysis, apply=not args.preview, accept_conflicts=args.accept_conflicts)
     _report(p, out)
 
@@ -135,7 +188,7 @@ def cmd_override(args):
     from .lifecycle import override
 
     p = _project(args)
-    _report(p, override(p, args.analysis, args.rule))
+    _report(p, override(p, args.analysis, args.rule, script=args.script))
 
 
 def cmd_check(args):
@@ -244,12 +297,32 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("analysis")
     s.set_defaults(func=cmd_freeze)
 
-    s = sub.add_parser("promote", help="move a child's changes into its parent; the child freezes")
+    s = sub.add_parser(
+        "promote",
+        help="promote changes into an ancestor (full: immediate parent and freezes child; selective: --config/--rule/--script keeps source live)",
+        description=(
+            "Without selectors, performs FULL promotion into the immediate parent and freezes the child.\n"
+            "With one or more of --config, --rule, or --script, performs SELECTIVE promotion into --to\n"
+            "(default: immediate parent) while keeping the source live and leaving unselected experiments\n"
+            "private. Direct edits to workflow/ shared files and config/defaults.yaml remain project-wide;\n"
+            "promotion never modifies shared files, run records, or outputs."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     s.add_argument("analysis")
-    s.add_argument("--preview", action="store_true", help="show what would change, change nothing")
+    s.add_argument("--to", metavar="ANCESTOR",
+                   help="target strict live ancestor (selective mode only; default: immediate parent)")
+    s.add_argument("--config", action="append", metavar="POINTER",
+                   help="select one owned config value by JSON Pointer (repeatable; scalar, null, or whole list)")
+    s.add_argument("--rule", action="append", metavar="RULE",
+                   help="select one whole owned rule override (canonical root) or added rule (repeatable)")
+    s.add_argument("--script", action="append", metavar="RULE",
+                   help="select one owned private managed script by canonical rule name (repeatable)")
+    s.add_argument("--preview", action="store_true",
+                   help="show what would change without writing files (exits nonzero for blocked selective plans)")
     s.add_argument("--accept-conflicts", action="store_true",
-                   help="take the child's value where the parent also changed a key since the derivation, "
-                        "and go ahead although some live analyses will stop on competing overrides")
+                   help="full promotion only: take the child's value where the parent also changed a key since "
+                        "derivation, and proceed despite competing overrides in descendants")
     s.set_defaults(func=cmd_promote)
 
     s = sub.add_parser("delete", help="delete an analysis that has no live children")
@@ -257,9 +330,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--workdir", action="store_true", help="also remove results/<analysis>/")
     s.set_defaults(func=cmd_delete)
 
-    s = sub.add_parser("override", help="append an override stub for a rule")
+    s = sub.add_parser("override", help="add a private rule override stub or copy a rule's script privately")
     s.add_argument("analysis")
     s.add_argument("rule")
+    s.add_argument("--script", action="store_true",
+                   help="copy the rule's effective local script into workflow/analysis_scripts/<analysis>/ "
+                        "without modifying the shared script")
     s.set_defaults(func=cmd_override)
 
     s = sub.add_parser("check", help="resolve, validate and lint every analysis")

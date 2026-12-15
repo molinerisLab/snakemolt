@@ -217,3 +217,81 @@ rule note_kid:
     assert "# note_kid is a file label" in text
     p.snakemake("par")
     assert p.read("results/par/results/note_kid.txt") == p.read("results/kid/results/note_kid.txt")
+
+
+def test_rule_right_below_the_module_comment_is_promoted(example):
+    # With no blank line after '#: @module:', the whole file was taken as its header and dropped.
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.append("config/kid.yaml", "snakemolt: {targets: [results/extra.txt]}\n")
+    p.write("workflow/rules/kid.smk",
+            '#: @module: Child\nrule extra_kid:\n    output: "results/extra.txt"\n    shell: "echo hi > {output}"\n')
+    p.commit()
+    p.sm("promote", "kid")
+    assert "rule extra_par:" in p.read("workflow/rules/par.smk")
+    p.commit()
+    p.sm("check")
+    assert "extra_par" in jobs(p.snakemake("par", "-n"))
+
+
+def test_promote_blocks_when_a_renamed_rule_would_not_reach_the_parent(example, monkeypatch):
+    from snakemolt import overrides, promote
+    from snakemolt.project import Project
+
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.write("workflow/rules/kid.smk",
+            '#: @module: Child\n\nrule extra_kid:\n    output: "results/extra.txt"\n    shell: "echo hi > {output}"\n')
+    p.commit()
+    monkeypatch.setattr(overrides, "_split_header", lambda text: (text, ""))  # loses every rule
+    plan = promote.make_plan(Project(p.root), "kid")
+    assert any("would not reach par's rule file: extra_kid -> extra_par" in b for b in plan.blocked)
+
+
+def test_promote_blocks_when_descendant_fails_schema(example):
+    p = example
+    p.append(
+        "workflow/schemas/config.schema.yaml",
+        "\nif:\n"
+        "  properties:\n"
+        "    count:\n"
+        "      properties:\n"
+        "        min_length: {minimum: 4}\n"
+        "      required: [min_length]\n"
+        "  required: [count]\n"
+        "then:\n"
+        "  properties:\n"
+        "    stats:\n"
+        "      properties:\n"
+        "        top_n: {maximum: 3}\n"
+        "      required: [top_n]\n"
+        "  required: [stats]\n",
+    )
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.sm("derive", "par", "sib")
+    p.append("config/kid.yaml", "count: {min_length: 4}\nstats: {top_n: 2}\n")
+    p.append("config/sib.yaml", "stats: {top_n: 10}\n")  # valid while par has min_length: 1
+    p.commit()
+    preview = p.sm("promote", "kid", "--preview").stdout
+    assert "sib's configuration would not validate" in preview
+    r = p.sm("promote", "kid", "--accept-conflicts", check=False)
+    assert r.returncode == 2 and "sib's configuration would not validate" in r.stderr
+    assert state(p) == ("", [], [])
+
+
+def test_promote_preview_shows_blockers_instead_of_crashing_on_freeze_error(example):
+    p = example
+    p.sm("new", "par")
+    p.commit()
+    p.sm("derive", "par", "kid")
+    p.sm("override", "kid", "count_words")
+    p.sm("override", "par", "count_words")
+    p.commit()
+    r = p.sm("promote", "kid", "--preview")
+    assert "Cannot promote:" in r.stdout and "preview: nothing was changed" in r.stdout

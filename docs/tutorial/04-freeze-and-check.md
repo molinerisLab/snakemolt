@@ -106,11 +106,11 @@ base  [last run succeeded]
 ```
 
 !!! note "What freezing does not freeze"
-    Freezing fixes an analysis's *configuration*, including the rule overrides it inherited. The shared workflow code stays shared, so a later change to a shared rule still reaches a frozen analysis. To get back the exact code a result was made with, use the Git commit in its run record.
+    Freezing fixes an analysis's *configuration*, copies the rule overrides it inherited, and materializes independent copies of any inherited private managed scripts (so later edits to or deletion of a former owner cannot change the frozen analysis or its live children). The shared workflow code (`workflow/Snakefile`, shared modules, shared scripts, and shared rules), software environment, and external data stay shared, so a later direct edit to a shared rule or shared script still reaches a frozen analysis. To get back the exact code a result was made with, use the Git commit in its run record.
 
 ## Check the whole project
 
-`snakemolt check` resolves every analysis's configuration, validates it against the workflow's schema, and compares it with its lineage file:
+`snakemolt check` resolves every analysis's configuration, validates it against the workflow's schema, checks private script manifests (containment, symlink safety, compatibility with `@supersedes`, and unmanaged/orphan files under `workflow/analysis_scripts/`), and compares each analysis with its lineage file:
 
 ```bash
 snakemolt check
@@ -202,6 +202,6 @@ base  [last run succeeded]
 └── long_words  [frozen, last run succeeded]
 ```
 
-That's the core of Snakemolt: analyses that share one workflow, inherit their settings, override rules locally, freeze, and leave a record of every run. The next chapters build on it: a child that starts from its parent's results, a variant promoted into its parent, comparing and tracing results, and documentation generated from the workflow.
+That's the core of Snakemolt: analyses that share one workflow, inherit their settings, override rules and scripts locally, freeze (materializing inherited overrides and managed scripts), and leave a record of every run. When deleting an analysis, Snakemolt also removes its tracked managed scripts and refuses if `workflow/analysis_scripts/<analysis>/` holds unmanaged files. The next chapters build on it: a child that starts from its parent's results, a variant promoted into its parent, comparing and tracing results, and documentation generated from the workflow.
 
 Next: [reusing a parent's results](05-reuse.md).

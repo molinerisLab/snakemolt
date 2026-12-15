@@ -10,11 +10,11 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import overrides, schema, yamlio
+from . import overrides, schema, scripts, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import Project
-from .resolve import read_analysis, resolve
+from .resolve import read_analysis, validate_config_values, resolve
 
 
 @dataclass
@@ -79,9 +79,10 @@ def check_defaults(project: Project, composed: dict) -> list[Problem]:
         return [Problem(where, "is missing.")]
     try:
         defaults = yamlio.load(project.defaults_file)
+        validate_config_values(defaults, where)
+        return [Problem(where, p) for p in schema.problems(defaults, composed)]
     except SnakemoltError as e:
         return [Problem(where, str(e))]
-    return [Problem(where, p) for p in schema.problems(defaults, composed)]
 
 
 def check_analysis(project: Project, name: str, composed: dict | None, defaults: dict) -> list[Problem]:
@@ -94,8 +95,12 @@ def check_analysis(project: Project, name: str, composed: dict | None, defaults:
         return [Problem(where, str(e))]
     out: list[Problem] = []
     if composed is not None:
-        out += [Problem(where, p) for p in schema.problems(res.config, composed, defaults)]
-    plan = overrides.plan(project, res)
+        try:
+            out += [Problem(where, p) for p in schema.problems(res.config, composed, defaults)]
+        except SnakemoltError as e:
+            out.append(Problem("schema", str(e)))
+    # Check links once per path in check_ignored, even when resolution fails.
+    plan = overrides.analyze(overrides.chain_files(project, res), project=project)
     out += [Problem(where, p) for p in plan.problems]
     rules = project.rules_file(name)
     if rules.is_file():
@@ -105,6 +110,7 @@ def check_analysis(project: Project, name: str, composed: dict | None, defaults:
         if starts != ends:
             out.append(Problem(project.rel(rules), f"{starts} copied-block start(s) but {ends} end(s)."))
     out += check_lineage(project, name, own)
+    out += [Problem(where, e) for e in scripts.check_analysis_scripts(project, name, res, plan)]
     return out
 
 
@@ -182,6 +188,82 @@ def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]
     ]
 
 
+def check_orphan_scripts(project: Project, analyses: list[str]) -> list[Problem]:
+    base = project.analysis_scripts_dir
+    if not os.path.lexists(base):
+        return []
+    if base.is_symlink():
+        return [Problem(project.rel(base), "is a symlink; workflow/analysis_scripts must be a real directory.")]
+    if not base.is_dir():
+        return []
+    out: list[Problem] = []
+    for d in sorted(base.iterdir()):
+        if d.name.startswith("."):
+            continue
+        if d.name not in analyses:
+            out.append(Problem(project.rel(d), f"belongs to no analysis (config/{d.name}.yaml does not exist).", "warning"))
+            continue
+        try:
+            _managed, unmanaged = scripts.managed_files_of(project, d.name)
+        except SnakemoltError as e:
+            out.append(Problem(project.rel(d), str(e)))
+            continue
+        for u in unmanaged:
+            out.append(Problem(project.rel(u), "is not listed in manifest.yaml (unmanaged file under analysis_scripts).", "warning"))
+    return out
+
+
+def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
+    """Analysis files (and symlink targets) that Git ignores, or symlinks that are broken or leave the repo."""
+    from . import gitutil
+
+    files = [project.settings_file, project.defaults_file]
+    for name in analyses:
+        files += [project.analysis_file(name), project.rules_file(name), project.lineage_file(name)]
+        try:
+            managed, _unmanaged = scripts.managed_files_of(project, name)
+            files += managed
+        except SnakemoltError:
+            mf = project.scripts_manifest(name)
+            if os.path.lexists(mf):
+                files.append(mf)
+    present = [f for f in files if f.exists() or f.is_symlink()]
+    out: list[Problem] = []
+    if not gitutil.is_repo(project.root):
+        for f in present:
+            if f.is_symlink() and not f.exists():
+                rel = project.rel(f)
+                out.append(Problem(
+                    rel,
+                    f"is a broken symlink (points to {os.readlink(f)!r}, which does not exist).",
+                ))
+        return out
+    try:
+        for path, kind, detail in gitutil.link_problems(project.root, present):
+            if kind == "broken":
+                out.append(Problem(
+                    path,
+                    f"is a broken symlink (points to {detail!r}, which does not exist)."
+                    if detail else "is a broken symlink.",
+                ))
+            elif kind == "loop":
+                out.append(Problem(path, "is a symlink loop."))
+            elif kind == "outside":
+                out.append(Problem(
+                    path,
+                    f"is a symlink pointing outside the Git repository ({detail}), so a clone of the "
+                    "project cannot read it.",
+                ))
+        hidden = gitutil.ignored(project.root, present, follow_links=True)
+    except SnakemoltError as e:
+        out.append(Problem("git", f"could not ask Git which files it ignores: {e}", "warning"))
+        return out
+    out += [Problem(path, f"is ignored by Git ({rule}), so no commit contains it: a clone of the "
+                    "project runs differently. Change the ignore rule and commit the file.")
+            for path, rule in hidden]
+    return out
+
+
 def check(project: Project) -> list[Problem]:
     out = check_settings(project)
     composed = None
@@ -199,7 +281,9 @@ def check(project: Project) -> list[Problem]:
     for name in analyses:
         out += check_analysis(project, name, composed, defaults)
     out += check_orphan_lineage(project, analyses)
+    out += check_orphan_scripts(project, analyses)
     out += check_workdirs(project, analyses)
+    out += check_ignored(project, analyses)
     return out
 
 

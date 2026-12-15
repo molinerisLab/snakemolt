@@ -135,10 +135,107 @@ def _string_mask(lines: list[str]) -> list[bool]:
     return mask
 
 
+def _depth_state(text: str, in_quote: str | None = None) -> tuple[int, str | None, str]:
+    """Return ``(bracket_delta, ending_quote, stripped_text)`` skipping strings and ``#`` comments."""
+    delta = 0
+    quote = in_quote
+    i = 0
+    n = len(text)
+    end = n
+    while i < n:
+        ch = text[i]
+        if quote:
+            if len(quote) == 3 and text[i:i + 3] == quote:
+                quote = None
+                i += 3
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if len(quote) == 1 and ch == quote:
+                quote = None
+        elif text[i:i + 3] in ('"""', "'''"):
+            quote = text[i:i + 3]
+            i += 3
+            continue
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            end = i
+            break
+        elif ch in "([{":
+            delta += 1
+        elif ch in ")]}":
+            delta -= 1
+        i += 1
+    return delta, quote, text[:end]
+
+
 def _depth(text: str) -> int:
     """Open brackets minus closed ones, ignoring strings and comments."""
-    t = re.sub(r"#.*$", "", STRING_RE.sub('""', text))
-    return sum(t.count(c) for c in "([{") - sum(t.count(c) for c in ")]}")
+    return _depth_state(text)[0]
+
+
+def _strip_comment(text: str) -> str:
+    """Strip a trailing ``#`` comment outside quotes."""
+    return _depth_state(text)[2]
+
+
+def _split_entries(text: str) -> list[str]:
+    """Split top-level comma-separated directive entries, ignoring commas inside strings or brackets."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if len(quote) == 3 and text[i:i + 3] == quote:
+                cur.append(quote)
+                quote = None
+                i += 3
+                continue
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                cur.append(text[i])
+            elif len(quote) == 1 and ch == quote:
+                quote = None
+        elif text[i:i + 3] in ('"""', "'''"):
+            quote = text[i:i + 3]
+            cur.append(quote)
+            i += 3
+            continue
+        elif ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+        elif ch == "#":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            cur.append("\n")
+            i = nl + 1
+            continue
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    part = "".join(cur).strip()
+    if part:
+        parts.append(part)
+    return parts
 
 
 def _doc_parts(block: list[str]) -> tuple[dict, list[str]]:
@@ -210,12 +307,19 @@ class _Parser:
 
     def body_end(self, i: int, indent: int) -> int:
         """Index after the last line of the block that starts at line index ``i``."""
+        open_depth, open_quote, _ = _depth_state(self.lines[i])
+        if open_quote and len(open_quote) == 1:
+            open_quote = None
         j = i + 1
         last = i
         while j < len(self.lines):
             l = self.lines[j]
-            if self.mask[j] or (l.strip() and _indent(l) > indent):
+            if self.mask[j] or open_quote is not None or open_depth > 0 or (l.strip() and _indent(l) > indent):
                 last = j
+                delta, open_quote, _ = _depth_state(l, open_quote)
+                if open_quote and len(open_quote) == 1:
+                    open_quote = None
+                open_depth = max(0, open_depth + delta)
             elif l.strip():
                 break
             j += 1
@@ -304,9 +408,12 @@ class _Parser:
 
     def _take_module(self, doc: FileDoc, block):
         """A block that starts with @module documents the file, even right above a rule."""
-        if block and TAG_RE.match(block[0][1]) and TAG_RE.match(block[0][1]).group("tag") == "module":
-            self._module_or_orphan(doc, block, "")
-            return []
+        if block and (m0 := TAG_RE.match(block[0][1])) and m0.group("tag") == "module":
+            split = 1
+            while split < len(block) and not ((tm := TAG_RE.match(block[split][1])) and tm.group("tag") != "module"):
+                split += 1
+            self._module_or_orphan(doc, block[:split], "")
+            return block[split:]
         return block
 
     def _module_or_orphan(self, doc: FileDoc, block, why: str) -> None:
@@ -341,11 +448,16 @@ class _Parser:
                 pending = []
                 directive = m.group("name")
                 block_end = k + 1
+                open_depth, open_quote, _ = _depth_state(m.group("rest"))
+                if open_quote and len(open_quote) == 1:
+                    open_quote = None
                 while block_end < len(lines):
-                    l2 = lines[block_end][1]
-                    if lines[block_end][2] or not l2.strip() or _indent(l2) > d or (
-                        l2.strip().startswith("#") and _indent(l2) > d
-                    ):
+                    l2, mk2 = lines[block_end][1], lines[block_end][2]
+                    if mk2 or open_quote is not None or open_depth > 0 or not l2.strip() or _indent(l2) > d:
+                        delta, open_quote, _ = _depth_state(l2, open_quote)
+                        if open_quote and len(open_quote) == 1:
+                            open_quote = None
+                        open_depth = max(0, open_depth + delta)
                         block_end += 1
                         continue
                     break
@@ -373,19 +485,53 @@ class _Parser:
     def _directive_entries(self, directive: str, ln: int, rest: str, block, rule: Rule) -> list[Entry]:
         out: list[Entry] = []
         items: list[tuple[int, str, list[str], bool]] = []  # line, text, doc, multi-line
-        rest = re.sub(r"\s#.*$", "", rest).strip()
-        if rest:
-            items.append((ln, rest, [], False))
         doc: list[tuple[int, str]] = []
         cur: list[str] = []
-        cur_line, cur_doc, depth = 0, [], 0
+        cur_line, cur_doc, depth, cur_quote = 0, [], 0, None
+
+        def flush(end_ln: int) -> None:
+            nonlocal cur, cur_quote
+            for idx, part in enumerate(_split_entries("\n".join(cur))):
+                is_multi = "\n" in part
+                clean = " ".join(p.strip() for p in part.split("\n")).strip()
+                if clean:
+                    items.append((cur_line if idx == 0 else end_ln, clean, cur_doc if idx == 0 else [], is_multi))
+            cur = []
+            cur_quote = None
+
+        def start_line(line_no: int, raw: str, d_lines: list[str]) -> None:
+            nonlocal cur, cur_line, cur_doc, depth, cur_quote
+            dd, q, stripped = _depth_state(raw)
+            if q and len(q) == 1:
+                q = None
+            cleaned = stripped.strip()
+            if not cleaned:
+                return
+            if dd > 0 or q is not None:
+                parts = _split_entries(cleaned)
+                for idx, part in enumerate(parts[:-1]):
+                    items.append((line_no, part, d_lines if idx == 0 else [], False))
+                cur = [parts[-1]] if parts else [cleaned]
+                cur_line = line_no
+                cur_doc = d_lines if len(parts) <= 1 else []
+                depth = max(0, dd)
+                cur_quote = q
+            else:
+                for idx, part in enumerate(_split_entries(cleaned)):
+                    items.append((line_no, part, d_lines if idx == 0 else [], False))
+
+        start_line(ln, rest, [])
         for ln2, l2, mk in block:
             if cur:
-                cur.append(l2.strip())
-                depth += 0 if mk else _depth(l2)
-                if depth <= 0 and not mk:
-                    items.append((cur_line, " ".join(cur), cur_doc, True))
-                    cur = []
+                dd, cur_quote, stripped = _depth_state(l2, cur_quote)
+                if cur_quote and len(cur_quote) == 1:
+                    cur_quote = None
+                piece = stripped.strip()
+                if piece:
+                    cur.append(piece)
+                depth += dd
+                if depth <= 0 and cur_quote is None:
+                    flush(ln2)
                 continue
             s = l2.strip()
             if not s:
@@ -399,17 +545,12 @@ class _Parser:
                 continue
             if s.startswith("#"):
                 continue
-            dd = _depth(s)
-            if dd > 0:
-                cur, cur_line, cur_doc, depth = [s], ln2, [t for _, t in doc], dd
-            else:
-                items.append((ln2, s, [t for _, t in doc], False))
+            start_line(ln2, s, [t for _, t in doc])
             doc = []
         if cur:
-            items.append((cur_line, " ".join(cur), cur_doc, True))
+            flush(cur_line)
         self.orphan(doc, "nothing follows it")
         for line, text, d, multi in items:
-            text = re.sub(r"\s#.*$", "", text).strip()
             m = NAMED_RE.match(text)
             name, expr = (m.group("name"), m.group("expr")) if m else (None, text)
             e = Entry(directive, name, expr.strip().rstrip(","), line, [x[1:] if x.startswith(" ") else x for x in d])
@@ -440,7 +581,7 @@ def source_files(project: Project) -> list[Path]:
     out = []
     for p in sorted(wf.rglob("*")):
         rel = p.relative_to(wf)
-        if not p.is_file() or any(part.startswith(".") for part in rel.parts) or rel.parts[0] == "profiles":
+        if not p.is_file() or any(part.startswith(".") for part in rel.parts) or rel.parts[0] in ("profiles", "analysis_scripts"):
             continue
         if p.name == "Snakefile" or p.suffix in (".smk", ".snakefile"):
             out.append(p)

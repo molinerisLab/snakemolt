@@ -134,3 +134,33 @@ def test_restore_after_a_clone(example, tmp_path):
     assert q.sm("restore").stdout.startswith("Every analysis already has")
     assert q.sm("restore", "nope", check=False).returncode == 2
     assert q.sm("check").returncode == 0
+
+
+@pytest.mark.parametrize("bad_args", [
+    ["-d", "results/b"],
+    ["--directory", "results/b"],
+    ["--directory=results/b"],
+    ["--dir=results/b"],
+    ["-dresults/b"],
+    ["-nd", "results/b"],
+    ["-s", "workflow/Snakefile"],
+    ["--snakefile=workflow/Snakefile"],
+    ["--snake=workflow/Snakefile"],
+    ["--sn=workflow/Snakefile"],
+    ["--sna", "workflow/Snakefile"],
+    ["-ns", "workflow/Snakefile"],
+])
+def test_run_refuses_directory_and_snakefile_flags(example, bad_args):
+    p = example
+    p.sm("new", "a")
+    p.commit()
+    r = p.sm("run", "a", *bad_args, check=False)
+    assert r.returncode == 2 and "do not pass" in r.stderr
+
+
+def test_check_run_args_allows_value_flags_T_and_q_before_d():
+    from snakemolt.cli import _check_run_args
+
+    _check_run_args(["-T2", "-q", "all"])
+    # -T and -q take arguments in Snakemake, so 'd' in '-Td' / '-qd' is their argument, not -d
+    _check_run_args(["-Td", "-qd"])

@@ -25,7 +25,25 @@ jobs:
           python -m pip install --no-deps --target "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/*.whl
           cd "$RUNNER_TEMP"
           PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt init demo --example
+          test -s demo/docs/index.md
           cmp demo/.github/workflows/snakemolt.yml "$GITHUB_WORKSPACE/src/snakemolt/skeleton/base/.github/workflows/snakemolt.yml"
+          cd demo
+          git add -A && git commit -qm "init"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt docs check
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt check
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt new A
+          git add -A && git commit -qm "A"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt derive A B
+          git add -A && git commit -qm "B"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt derive B C
+          git add -A && git commit -qm "C"
+          printf "stats:\n  top_n: 2\n" >> config/C.yaml
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt override C stats_top_words --script
+          git add -A && git commit -qm "C edits"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt promote C --to A --config /stats/top_n --preview
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt promote C --to A --config /stats/top_n
+          git add -A && git commit -qm "promote"
+          PYTHONPATH="$RUNNER_TEMP/installed" python -m snakemolt check
 
   fs-macos:
     name: reflinks on APFS (macOS)

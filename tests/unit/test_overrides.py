@@ -120,3 +120,122 @@ def test_frozen_rules_text_nothing_to_copy(make_project):
 
     p = make_project()
     assert frozen_rules_text(p, "solo", [], None) is None
+
+
+def test_block_text_includes_multiline_strings_at_column_zero():
+    from snakemolt.overrides import block_text
+
+    text = ('rule a_k:\n    output: "x"\n    shell:\n        """\necho one > {output}\n"""\n\n'
+            'rule b_k:\n    shell: "true"\n')
+    block = block_text(text, 1)
+    assert "echo one" in block and "rule b_k" not in block
+
+
+def test_block_text_stops_before_the_next_rules_documentation():
+    from snakemolt.overrides import block_text
+
+    text = ('#: @summary: a\nrule a_k:\n    shell: "a"\n#: @summary: b\nrule b_k:\n    shell: "b"\n')
+    assert block_text(text, 2) == 'rule a_k:\n    shell: "a"\n'
+    assert block_text(text, 5) == 'rule b_k:\n    shell: "b"\n'
+
+
+def test_block_text_tracks_bracket_and_fstring_depth_at_col0():
+    from snakemolt.overrides import block_text, fingerprint
+
+    base = (
+        'rule extra_a:\n'
+        '    output: "results/extra.txt"\n'
+        '    shell:\n'
+        '        (\n'
+        '"echo {color} > {{output}}"\n'
+        ')\n'
+        '\n'
+        '#: @summary: next rule\n'
+        'rule next_a:\n'
+        '    shell: "true"\n'
+    )
+    red = base.format(color="red")
+    blue = base.format(color="blue")
+    b_red, b_blue = block_text(red, 1), block_text(blue, 1)
+    assert "echo red" in b_red and "rule next_a" not in b_red and "@summary" not in b_red
+    assert b_red.rstrip().endswith(")")
+    assert fingerprint(b_red) != fingerprint(b_blue)
+
+    fstr = (
+        'rule f_a:\n'
+        '    params:\n'
+        '        s=f"""\n'
+        'line {1}\n'
+        '"""\n'
+        'rule g_a:\n'
+        '    shell: "true"\n'
+    )
+    b_f = block_text(fstr, 1)
+    assert "line {1}" in b_f and '"""' in b_f and "rule g_a" not in b_f
+
+
+def test_block_text_handles_indented_rules_and_backslash_continuation():
+    from snakemolt.overrides import block_text
+
+    indented = (
+        'if config.get("use_a"):\n'
+        '    use rule count_words as count_words_a with:\n'
+        '        params:\n'
+        '            n=1\n'
+        '    rule extra_a:\n'
+        '        output: "results/extra.txt"\n'
+        '        shell: "touch {output}"\n'
+        'else:\n'
+        '    pass\n'
+    )
+    b1 = block_text(indented, 2)
+    assert "n=1" in b1 and "rule extra_a" not in b1
+    b2 = block_text(indented, 5)
+    assert "touch {output}" in b2 and "else:" not in b2
+
+    backslash = (
+        'rule a:\n'
+        '    params: x = 1 + \\\n'
+        '2\n'
+        '    output: "y"\n'
+        'rule b:\n'
+        '    shell: "true"\n'
+    )
+    ba = block_text(backslash, 1)
+    assert "2" in ba and 'output: "y"' in ba and "rule b" not in ba
+
+
+def test_block_text_keeps_multiline_string_closing_line_starting_with_hash():
+    from snakemolt.overrides import block_text
+
+    text = (
+        'rule a_k:\n'
+        '    output: "x"\n'
+        '    shell: """echo hi\n'
+        '# done"""\n'
+        '# comment for b\n'
+        'rule b_k:\n'
+        '    shell: "true"\n'
+    )
+    ba = block_text(text, 1)
+    assert '# done"""' in ba and "# comment for b" not in ba and "rule b_k" not in ba
+
+
+def test_block_text_nested_if_with_col0_string_and_outer_dedent():
+    from snakemolt.overrides import block_text, fingerprint
+
+    tmpl = (
+        'if True:\n'
+        '    if True:\n'
+        '        rule extra_base:\n'
+        '            output: "results/extra.txt"\n'
+        '            shell:\n'
+        '                (\n'
+        '"echo {color} > {{output}}"\n'
+        '                )\n'
+        '    label = "case"\n'
+    )
+    br = block_text(tmpl.format(color="red"), 3)
+    bb = block_text(tmpl.format(color="blue"), 3)
+    assert "echo red" in br and 'label = "case"' not in br
+    assert fingerprint(br) != fingerprint(bb)

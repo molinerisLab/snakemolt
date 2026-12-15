@@ -51,7 +51,7 @@ The report lists the files to transfer, then the three ways Snakemolt can transf
 - **copy** (`--copy`) makes ordinary copies. It works everywhere and needs as much free space as the files take.
 - **hardlink** (`--hardlink`) makes hard links: no extra space, but the two analyses then share each file. Snakemake deletes an output before rewriting it, so a rerun doesn't touch the parent's file, but a tool that writes into an existing file changes it in both analyses.
 
-The last line is about `notes.txt`. Reuse transfers only what Snakemake can vouch for: each output with a current metadata record (complete, and unchanged since Snakemake wrote it), that record, and the logs it lists. Anything else stays behind, here your note. If one of the files left behind were a workflow output, the child's run would simply make it again.
+The last line is about `notes.txt`. Reuse transfers only the outputs it can vouch for. Each needs a current Snakemake metadata record (complete, and unchanged since Snakemake wrote it) and a run record of `base` that says a real run wrote it: not `--touch`, not a run with `--no-hooks`, not a run that was killed. No other output of the same job may stay behind, since Snakemake checks a job's settings only when all its outputs have metadata, and nothing it was made from may stay behind either. With each output go its metadata record and the logs the record lists. Anything else stays behind, here your note. If a workflow output stayed behind, the child's run would make it again, and everything made from it.
 
 ## Derive with reuse
 
@@ -139,6 +139,6 @@ new	2
 ```
 
 !!! note "Reuse copies results, not settings"
-    `top10` is an ordinary live child of `base`: reuse decides only what its working directory starts with. Its settings still follow `base` as in chapter 2, and the reused outputs are rebuilt whenever Snakemake finds them out of date.
+    `top10` is an ordinary live child of `base`: reuse decides only what its working directory starts with. Its settings still follow `base` as in chapter 2, and the reused outputs are rebuilt whenever Snakemake finds them out of date (including when a config change or override adds a new output to a producer whose earlier outputs were reused). Keep in mind two Snakemake rerun-trigger caveats: swapping the values of two `params` of one rule, or only reordering a rule's input list (such as `samples: [s3, s2, s1]`), does not trigger a rerun automatically — force one with `snakemolt run <analysis> -R <rule>`, or derive without `--reuse-results` to start fresh.
 
 Next: [promoting a variant into its parent](06-promote.md).

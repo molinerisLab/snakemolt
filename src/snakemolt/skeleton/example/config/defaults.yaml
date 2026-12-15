@@ -1,5 +1,5 @@
-# Every default of the project, including each module's section.
-# Analyses override these in config/<analysis>.yaml.
+# Every project-wide default of the project, including each module's section.
+# Analyses override these privately in config/<analysis>.yaml.
 
 # Input text files, one per sample: <data_dir>/<sample>.txt (relative to results/<analysis>/).
 data_dir: ../../data

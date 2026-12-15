@@ -1,2 +1,3 @@
-# Every default of the project, including each module's section.
-# Analyses override these in config/<analysis>.yaml.
+# Every project-wide default of the project, including each module's section.
+# Direct edits here affect all live analyses (not frozen snapshots).
+# Keep per-analysis overrides in config/<analysis>.yaml.

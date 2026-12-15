@@ -14,6 +14,7 @@ inherits. There is no deletion. Cycles and missing parents are errors.
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,9 +45,33 @@ class AnalysisFile:
         return not self.frozen and self.parent is None
 
 
+def validate_config_values(data: Any, source: str, path: Path_ = ()) -> None:
+    """Require values that round-trip through the JSON run record without coercion."""
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if not isinstance(k, str):
+                where = f" at {pointer(path)}" if path else ""
+                hint = str(k).lower() if isinstance(k, bool) else str(k)
+                raise SnakemoltError(
+                    f"{source}{where}: mapping key {k!r} must be a string, not {type(k).__name__} "
+                    f"(quote it, e.g. {hint!r})."
+                )
+            validate_config_values(v, source, path + (k,))
+    elif isinstance(data, list):
+        for i, item in enumerate(data):
+            validate_config_values(item, source, path + (i,))
+    elif data is not None and (not isinstance(data, (str, bool, int, float))
+                               or isinstance(data, float) and not math.isfinite(data)):
+        raise SnakemoltError(
+            f"{source} at {pointer(path)}: unsupported configuration value {data!r} "
+            f"({type(data).__name__}). Use a JSON value or quote the YAML value to keep it as text."
+        )
+
+
 def parse_analysis(name: str, raw: dict, source: str = "") -> AnalysisFile:
     raw = dict(raw)
     source = source or f"config/{name}.yaml"
+    validate_config_values(raw, source)
     if "parent" in raw and "frozen_from" in raw:
         raise SnakemoltError(f"{source} sets both 'parent' and 'frozen_from'; keep one.")
     if "parent" in raw:
@@ -90,7 +115,7 @@ def chain(project: Project, name: str, loader=None) -> list[AnalysisFile]:
         try:
             f = loader(project, current)
         except SnakemoltError:
-            if current == name:
+            if current == name or project.exists(current):
                 raise
             raise SnakemoltError(
                 f"Analysis {seen[-2]!r} names parent {current!r}, which does not exist."
@@ -158,7 +183,8 @@ class Resolved:
         return bool(self.cli)
 
 
-def resolve(project: Project, name: str, cli: dict | None = None, loader=None) -> Resolved:
+def resolve(project: Project, name: str, cli: dict | None = None, loader=None,
+            defaults_loader=None) -> Resolved:
     files = chain(project, name, loader)
     config: dict = {}
     origins: dict = {}
@@ -167,11 +193,14 @@ def resolve(project: Project, name: str, cli: dict | None = None, loader=None) -
         base = f"frozen:{first.name}"
     else:
         base = "defaults"
-        _merge(config, yamlio.load(project.defaults_file), origins, "defaults", ())
+        defaults = defaults_loader(project) if defaults_loader is not None else yamlio.load(project.defaults_file)
+        validate_config_values(defaults, project.rel(project.defaults_file))
+        _merge(config, defaults, origins, "defaults", ())
     for f in files:
         label = f"frozen:{f.name}" if f.frozen else f"analysis:{f.name}"
         _merge(config, f.data, origins, label, ())
     if cli:
+        validate_config_values(cli, "--config/--configfile")
         _merge(config, cli, origins, "cli", ())
     own = files[-1]
     return Resolved(
@@ -198,3 +227,40 @@ def get_path(data: dict, path: Path_, default: Any = None) -> Any:
 
 def pointer(path: Path_) -> str:
     return "/" + "/".join(str(k).replace("~", "~0").replace("/", "~1") for k in path)
+
+
+def parse_pointer(raw: str) -> tuple[str, ...]:
+    """Parse an RFC 6901 JSON Pointer (exact inverse of :func:`pointer`).
+
+    Rejects empty strings, the document root (``"/"``), missing leading slashes,
+    malformed ``~`` escapes, and reserved top-level keys (``parent``, ``frozen_from``).
+    """
+    if not isinstance(raw, str) or not raw:
+        raise SnakemoltError("Invalid config pointer '': must be a non-empty JSON Pointer starting with '/'.")
+    if not raw.startswith("/"):
+        raise SnakemoltError(f"Invalid config pointer {raw!r}: must start with '/'.")
+    if raw == "/":
+        raise SnakemoltError("Invalid config pointer '/': cannot select the document root.")
+    parts: list[str] = []
+    for seg in raw[1:].split("/"):
+        i = 0
+        decoded: list[str] = []
+        while i < len(seg):
+            ch = seg[i]
+            if ch == "~":
+                if i + 1 >= len(seg) or seg[i + 1] not in ("0", "1"):
+                    raise SnakemoltError(
+                        f"Invalid config pointer {raw!r}: malformed escape in segment {seg!r} "
+                        "(only '~0' and '~1' are valid)."
+                    )
+                decoded.append("~" if seg[i + 1] == "0" else "/")
+                i += 2
+            else:
+                decoded.append(ch)
+                i += 1
+        parts.append("".join(decoded))
+    if parts[0] in RESERVED_KEYS:
+        raise SnakemoltError(
+            f"Invalid config pointer {raw!r}: {parts[0]!r} is a reserved key and cannot be promoted."
+        )
+    return tuple(parts)

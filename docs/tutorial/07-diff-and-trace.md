@@ -18,7 +18,7 @@ snakemolt diff base top10
 No differences in configuration or rule versions between base and top10.
 ```
 
-`diff` compares the configuration each analysis would run with now, every value resolved, and the version of each rule it uses, so rule overrides count too. After the promotion, `base` and `top10` agree.
+`diff` compares the configuration each analysis would run with now, every value resolved, the version of each rule it uses (so rule overrides count too), the rules it adds, and effective script identities (owner, path, and SHA-256 content digest, so even an edit at the same path is shown). After the promotion, `base` and `top10` agree.
 
 Compare `base` with `long_words`:
 
@@ -90,7 +90,7 @@ top10:results/stats/top_words.tsv
   Snakemake ..., Snakemolt ...
 ```
 
-It names the rule, the run and its outcome, the Git commit the run started from, the run record that holds the full configuration, and the software versions. *Recorded* means the file still matches what Snakemake recorded when it wrote it. If you edit an output by hand, or rewrite it outside the workflow, the writer state becomes *unknown* and `trace` says why, instead of vouching for a file it can't explain.
+It names the rule, the run and its outcome, the Git commit the run started from, the run record that holds the full configuration, and the software versions. *Recorded* means the file's size, modification time and Snakemake metadata fingerprint still match what was recorded when it was written. When a manual edit or an outside run changes any of those (for example, changing the file's size or timestamp), the writer state becomes *unknown* and `trace` says why, instead of vouching for a file it can't explain.
 
 Now trace one of the word counts that `top10` reused from `base` in chapter 5:
 
@@ -125,6 +125,6 @@ Configuration (long_words:results/stats/top_words.tsv | top10:results/stats/top_
   /stats/top_n: 3 | 10
 ```
 
-This is the question you face with two figures made months apart: not which settings the analyses have today, but which settings made these two files. To get back the exact workflow code as well, check out the commit that `trace` names. If the run had uncommitted changes, `trace` also lists the patch the run record saved; apply it with `git apply`.
+This is the question you face with two figures made months apart: not which settings the analyses have today, but which settings made these two files. `diff --recorded` and output-based `diff` also compare recorded script identities (treating older run records without script identity fields as unknown rather than reusing incompatible hashes), and `trace` prints the managed private script path, owner, and digest when a rule ran with a private script. To get back the exact workflow code as well, check out the commit that `trace` names. If the run had uncommitted changes, `trace` also lists the patch the run record saved; apply it with `git apply`.
 
 Next: [documentation generated from the workflow](08-docs.md).

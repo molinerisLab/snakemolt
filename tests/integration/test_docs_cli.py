@@ -5,11 +5,18 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("example_flag", [[], ["--example"]])
 def test_init_passes_both_checks(init_project, example_flag):
+    import shutil
+    import subprocess
+
     p = init_project(*example_flag)
+    assert (p.root / "docs/index.md").is_file()
     assert (p.root / "docs/reference/index.md").is_file()
     r = p.sm("docs", "check")
     assert "The generated reference is up to date." in r.stdout
     assert p.sm("check").returncode == 0
+    if mkdocs := shutil.which("mkdocs"):
+        subprocess.run([mkdocs, "build", "--strict", "-d", str(p.root / ".site")], cwd=p.root, check=True,
+                       capture_output=True)
 
 
 def test_lifecycle_note_build_and_check(example):
