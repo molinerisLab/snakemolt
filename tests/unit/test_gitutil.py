@@ -427,3 +427,43 @@ def test_symlink_add_patch_wraps_git_failure_as_snakemolt_error(tmp_path):
     root = repo(tmp_path / "p")
     with pytest.raises(SnakemoltError):
         gitutil._symlink_add_patch(root, ".git/evil", b"target")
+
+
+def test_main_worktree_with_nested_project_and_missing_marker(tmp_path):
+    assert gitutil.main_worktree(tmp_path) is None
+    root = repo(tmp_path / "main checkout")
+    (root / "nested").mkdir()
+    for repo_dir in (root, root / "nested"):
+        (repo_dir / "snakemolt.toml").touch()
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "projects")
+    other = tmp_path / "other"
+    git(root, "worktree", "add", "--detach", str(other))
+    assert gitutil.main_worktree(root) is None
+    assert gitutil.main_worktree(other) == root.resolve()
+    assert gitutil.main_worktree(other / "nested") == root.resolve() / "nested"
+    (root / "nested/snakemolt.toml").unlink()
+    assert gitutil.main_worktree(other / "nested") is None
+
+
+def test_main_worktree_does_not_pick_a_bare_repos_first_linked_checkout(tmp_path):
+    root = repo(tmp_path / "main")
+    (root / "snakemolt.toml").touch()
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "project")
+    bare = tmp_path / "bare"
+    git(root, "clone", "--bare", str(root), str(bare))
+    for name in ("one", "two"):
+        git(bare, "worktree", "add", "--detach", str(tmp_path / name))
+    assert gitutil.main_worktree(bare) is None
+    assert gitutil.main_worktree(tmp_path / "two") is None
+
+
+def test_submodule_checkout_is_not_a_linked_worktree(tmp_path):
+    root = repo(tmp_path / "main")
+    module = repo(tmp_path / "module")
+    (module / "snakemolt.toml").touch()
+    git(module, "add", "-A")
+    git(module, "commit", "-qm", "project")
+    git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module), "m")
+    assert gitutil.main_worktree(root / "m") is None

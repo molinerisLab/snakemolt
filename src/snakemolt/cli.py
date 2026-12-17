@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -56,31 +57,62 @@ def cmd_new(args):
     _report(p, new(p, args.name))
 
 
+def _resolve_reuse_source(args, project: Project) -> Project | None:
+    if not args.method and (args.source is not None or args.dry_run):
+        raise SnakemoltError("--from and --dry-run require --reuse-results, --copy or --hardlink.")
+    if args.source is None:
+        if args.command == "restore" and args.method:
+            from . import gitutil
+
+            main_worktree = gitutil.main_worktree(project.root)
+            hint = f" Try --from {shlex.quote(str(main_worktree))}." if main_worktree else ""
+            raise SnakemoltError("Restoring results requires --from DIR." + hint)
+        return None
+    if not args.source.is_dir():
+        raise SnakemoltError(f"--from {args.source} is not a directory.")
+    source = Project.find(args.source)
+    if source.root.samefile(project.root):
+        if args.command == "restore":
+            raise SnakemoltError("restore --from requires a different checkout.")
+        return None
+    return source
+
+
 def cmd_restore(args):
     from .lifecycle import restore
 
-    p = _project(args)
-    _report(p, restore(p, args.analyses or None))
+    project = _project(args)
+    source = _resolve_reuse_source(args, project)
+    _report(
+        project,
+        restore(
+            project, args.analyses or None, method=args.method, source_project=source, dry_run=args.dry_run
+        ),
+    )
 
 
 def cmd_derive(args):
     from .lifecycle import derive
+    from .naming import check_name
+    from .reuse import make_reuse, report
 
-    p = _project(args)
-    reuse = None
-    if args.reuse_results or args.copy or args.hardlink:
-        from .reuse import make_reuse
+    project = _project(args)
+    if args.worktree:
+        from .variants import derive_worktree
 
-        method = "copy" if args.copy else "hardlink" if args.hardlink else "reflink"
-        if args.dry_run:
-            from .reuse import report
-
-            print(report(p, args.parent, method))
-            return
-        reuse = make_reuse(method)
-    elif args.dry_run:
-        raise SnakemoltError("--dry-run only applies with --reuse-results.")
-    _report(p, derive(p, args.parent, args.child, reuse=reuse))
+        if args.source is not None or args.method == "hardlink":
+            raise SnakemoltError("--worktree seeds from the parent using --reuse-results or --copy only.")
+        destination, outcome = derive_worktree(project, args.parent, args.child, args.method, args.dry_run)
+        _report(destination, outcome)
+        return
+    source = _resolve_reuse_source(args, project)
+    if args.dry_run:
+        check_name(args.parent)
+        check_name(args.child)
+        print(report(project, args.parent, args.method, source, args.child))
+        return
+    reuse = make_reuse(args.method, source) if args.method else None
+    _report(project, derive(project, args.parent, args.child, reuse=reuse))
 
 
 _SHORT_BOOL_FLAGS = frozenset("fFklnptaDSv")
@@ -113,17 +145,28 @@ def _check_run_args(extra: list[str]) -> None:
 
 
 def cmd_run(args):
-    p = _project(args)
-    wd = p.workdir(args.analysis)
-    if not p.exists(args.analysis):
+    project = _project(args)
+    from .variants import checkout_for
+
+    project = checkout_for(project, args.analysis)
+    workdir = project.workdir(args.analysis)
+    if not project.exists(args.analysis):
         raise SnakemoltError(f"Analysis {args.analysis!r} does not exist.")
-    if not wd.is_dir():
+    if not workdir.is_dir():
         raise SnakemoltError(f"results/{args.analysis} does not exist (a clone has no results/): "
                              f"create it with 'snakemolt restore {args.analysis}'.")
     _check_run_args(args.snakemake_args)
-    cmd = [sys.executable, "-m", "snakemake", "--snakefile", str(p.workflow_dir / "Snakefile"),
-           "--directory", str(wd), *args.snakemake_args]
-    return subprocess.call(cmd)
+    snakemake_command = [
+        sys.executable,
+        "-m",
+        "snakemake",
+        "--snakefile",
+        str(project.workflow_dir / "Snakefile"),
+        "--directory",
+        str(workdir),
+        *args.snakemake_args,
+    ]
+    return subprocess.call(snakemake_command)
 
 
 def cmd_show_config(args):
@@ -250,6 +293,39 @@ def cmd_docs(args):
 # --- parser ----------------------------------------------------------------------------
 
 
+def _add_reuse_options(command: argparse.ArgumentParser) -> None:
+    reuse_methods = command.add_mutually_exclusive_group()
+    reuse_methods.add_argument(
+        "--reuse-results",
+        dest="method",
+        action="store_const",
+        const="reflink",
+        help="reuse eligible results by copy-on-write reflink",
+    )
+    reuse_methods.add_argument(
+        "--copy",
+        dest="method",
+        action="store_const",
+        const="copy",
+        help="reuse results by independent full copy",
+    )
+    reuse_methods.add_argument(
+        "--hardlink",
+        dest="method",
+        action="store_const",
+        const="hardlink",
+        help="share files by hard link (WARNING: in-place writes change both checkouts)",
+    )
+    command.add_argument(
+        "--from",
+        dest="source",
+        type=Path,
+        metavar="DIR",
+        help="source project for result reuse (required for restore with a reuse mode)",
+    )
+    command.add_argument("--dry-run", action="store_true", help="with a reuse mode: preview the transfer")
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="snakemolt", description="Manage the analyses of a Snakemolt project.")
     ap.add_argument("--version", action="version", version=f"snakemolt {__version__}")
@@ -268,16 +344,14 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("restore", help="create missing working directories of tracked analyses (e.g. after a clone)")
     s.add_argument("analyses", nargs="*", help="default: every analysis")
+    _add_reuse_options(s)
     s.set_defaults(func=cmd_restore)
 
     s = sub.add_parser("derive", help="create a live child analysis")
     s.add_argument("parent")
     s.add_argument("child")
-    g = s.add_mutually_exclusive_group()
-    g.add_argument("--reuse-results", action="store_true", help="start from reflinks of the parent's outputs and metadata")
-    g.add_argument("--copy", action="store_true", help="reuse results by full copy (uses disk)")
-    g.add_argument("--hardlink", action="store_true", help="reuse results by hard links (in-place writes reach both)")
-    s.add_argument("--dry-run", action="store_true", help="with a reuse mode: report what it would take")
+    s.add_argument("--worktree", action="store_true", help="isolate the child on a new Git branch")
+    _add_reuse_options(s)
     s.set_defaults(func=cmd_derive)
 
     s = sub.add_parser("run", help="run Snakemake for an analysis (extra arguments go to Snakemake)")

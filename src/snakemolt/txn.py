@@ -204,17 +204,17 @@ class Transaction:
         final = self.project.workdir(name)
         if final.exists() or final.is_symlink():
             raise SnakemoltError(f"results/{name} already exists.")
-        stage = self.project.results_dir / f".snakemolt-stage-{self.id}-{name}"
+        stage = final.parent / f".snakemolt-stage-{self.id}-{name}"
         self.stages.append((stage, final))
         self._write_journal("staging")
-        self.project.results_dir.mkdir(exist_ok=True)
+        final.parent.mkdir(exist_ok=True)
         stage.mkdir()
         return stage
 
     def remove_workdir(self, name: str) -> None:
-        d = self.project.workdir(name)
-        if d.exists():
-            self.trash.append((d, self.project.results_dir / f".snakemolt-trash-{self.id}-{name}"))
+        workdir = self.project.workdir(name)
+        if workdir.exists():
+            self.trash.append((workdir, workdir.parent / f".snakemolt-trash-{self.id}-{name}"))
 
     # --- journal ----------------------------------------------------------------------
     def _plan(self, state: str, created_dirs: list[str] | None = None) -> dict:

@@ -39,12 +39,12 @@ def test_human():
     assert human(999) == "999 B" and human(4600) == "4.6 kB" and human(2.5e9) == "2.5 GB"
 
 
-def test_downstream_ignores_dot_ancestor(tmp_path):
-    from snakemolt.reuse import _downstream
+def test_dependent_outputs_ignores_dot_ancestor(tmp_path):
+    from snakemolt.reuse import _dependent_outputs
 
     (tmp_path / "out.txt").write_text("ok\n")
     entries = [(tmp_path / "m", "out.txt", {"input": ["."]})]
-    assert _downstream(tmp_path, entries, {"out.txt"}, {"notes.txt"}) == set()
+    assert _dependent_outputs(tmp_path, entries, {"out.txt"}, {"notes.txt"}) == set()
 
 
 def _record_output(wd: Path, rel: str, *, job: str, rule: str, inputs=(), logs=(), stale: bool = False):
@@ -86,7 +86,7 @@ def _record_output(wd: Path, rel: str, *, job: str, rule: str, inputs=(), logs=(
     }
 
 
-def test_checkable_drops_downstream_of_sibling_dropped_log_and_keeps_empty_subdirs(tmp_path):
+def test_checkable_drops_dependent_outputs_of_sibling_dropped_log_and_keeps_empty_subdirs(tmp_path):
     from snakemolt import reuse, yamlio
 
     wd = tmp_path / "results/par"

@@ -83,8 +83,7 @@ def check_versions(project: Project) -> dict:
 
 def analysis_from_cwd(project: Project) -> str:
     cwd = Path.cwd().resolve()
-    results = project.results_dir.resolve()
-    if cwd.parent != results:
+    if cwd.parent != project.workdir(cwd.name).parent.resolve():
         raise SnakemoltError(
             f"Snakemake is running in {cwd}, which is not an analysis working directory. "
             f"Run it inside {project.rel(project.results_dir)}/<analysis>, or from the project root "
@@ -869,6 +868,49 @@ def _rebind_proxies(wf, replaced: dict, registry: dict, newest: dict[str, str]) 
                             setattr(cp_ns, old_name, type(val)(target, val.checkpoints))
 
 
+def _shared_envs(workflow, project: Project) -> None:
+    """Keep the standard Conda prefix stable and serialize only environment setup."""
+    import fcntl
+    from functools import wraps
+
+    settings = getattr(workflow, "deployment_settings", None)
+    prefix = getattr(settings, "conda_prefix", None)
+    if not prefix or Path(prefix).resolve() != (project.state_dir / "envs").resolve():
+        return  # respect a custom profile or --conda-prefix
+    from snakemake.settings.types import DeploymentMethod
+
+    if DeploymentMethod.CONDA not in settings.deployment_method:
+        return
+    # Conda may embed the installation path in scripts. A linked checkout can
+    # disappear while the environment is still used from the main checkout.
+    prefix = Path(prefix).resolve()
+    settings.conda_prefix = prefix
+
+    # Snakemake 9.27 builds the DAG after reading the Snakefile. Its normal
+    # locks are per workdir, so two creators can delete each other's partial
+    # environments. Wrap only this workflow's DAG, including checkpoint updates.
+    prepare = workflow._prepare_dag
+
+    @wraps(prepare)
+    def prepare_dag(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        dag = workflow.dag
+        create = dag.create_conda_envs
+
+        @wraps(create)
+        def create_envs(*a, **kw):
+            if workflow.dryrun or not dag.conda_envs:
+                return create(*a, **kw)
+            with (prefix.parent / "envs.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return create(*a, **kw)
+
+        dag.create_conda_envs = create_envs
+        return result
+
+    workflow._prepare_dag = prepare_dag
+
+
 def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
           preflight: Callable | None = None) -> Context:
     main = Path(workflow.main_snakefile).resolve()
@@ -879,6 +921,7 @@ def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
         )
     versions = check_versions(project)
     name = analysis_from_cwd(project)
+    _shared_envs(workflow, project)
 
     cs = getattr(workflow, "config_settings", None)
     if getattr(cs, "replace_workflow_config", False):

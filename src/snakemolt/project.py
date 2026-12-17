@@ -85,7 +85,20 @@ class Project:
         return self.root / "results"
 
     def workdir(self, name: str) -> Path:
+        # A managed checkout publishes only its own analysis into the primary
+        # results directory. Other definitions in the branch stay local.
+        store = self.state_dir / "shared-results"
+        if name == self.root.name and store.is_symlink():
+            return store / name
         return self.results_dir / name
+
+
+    def workdir_links(self, name: str) -> dict[str, str]:
+        directory = self.workdir(name).resolve()
+        targets = {"workflow": self.workflow_dir, "config.yaml": self.analysis_file(name)}
+        if self.rules_file(name).exists():
+            targets["modifications.smk"] = self.rules_file(name)
+        return {key: os.path.relpath(target, directory) for key, target in targets.items()}
 
     @property
     def state_dir(self) -> Path:

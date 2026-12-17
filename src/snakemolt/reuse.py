@@ -1,4 +1,4 @@
-"""``derive --reuse-results``: start a child from the parent's outputs and Snakemake metadata.
+"""Seed a derived or restored analysis with eligible outputs and Snakemake metadata.
 
 Methods:
 
@@ -20,16 +20,20 @@ records are copied to ``.runs/inherited/``.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import secrets
+import shlex
 import shutil
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import runs
+from . import gitutil, runs
 from .errors import SnakemoltError
 from .project import Project
+from .txn import running_analyses
 
 METHODS = ("reflink", "copy", "hardlink")
 ENTRY_POINTS = {"workflow", "config.yaml", "modifications.smk"}
@@ -45,23 +49,23 @@ def _clonefile_macos(src: Path, dst: Path) -> None:
     import ctypes
     import ctypes.util
 
-    lib = ctypes.CDLL(ctypes.util.find_library("System") or "libSystem.dylib", use_errno=True)
-    fn = lib.clonefile
-    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-    fn.restype = ctypes.c_int
-    if fn(os.fsencode(src), os.fsencode(dst), CLONE_NOFOLLOW) != 0:
-        e = ctypes.get_errno()
-        raise OSError(e, os.strerror(e), str(src))
+    libc = ctypes.CDLL(ctypes.util.find_library("System") or "libSystem.dylib", use_errno=True)
+    clonefile = libc.clonefile
+    clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+    clonefile.restype = ctypes.c_int
+    if clonefile(os.fsencode(src), os.fsencode(dst), CLONE_NOFOLLOW) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), str(src))
 
 
 def _ficlone_linux(src: Path, dst: Path) -> None:
     import fcntl
 
-    with open(src, "rb") as s, open(dst, "wb") as d:
+    with open(src, "rb") as source_file, open(dst, "wb") as destination_file:
         try:
-            fcntl.ioctl(d.fileno(), FICLONE, s.fileno())
+            fcntl.ioctl(destination_file.fileno(), FICLONE, source_file.fileno())
         except OSError:
-            d.close()
+            destination_file.close()
             os.unlink(dst)
             raise
 
@@ -88,9 +92,9 @@ def transfer(method: str, src: Path, dst: Path) -> None:
 
 
 def keep_times(src: Path, dst: Path, follow: bool = True) -> None:
-    st = os.stat(src, follow_symlinks=follow)
+    source_stat = os.stat(src, follow_symlinks=follow)
     try:
-        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=follow)
+        os.utime(dst, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns), follow_symlinks=follow)
     except NotImplementedError:  # platforms without lutimes
         if follow:
             raise
@@ -109,7 +113,7 @@ class Inventory:
     records: list[Path] = field(default_factory=list)  # absolute: run records and patches to inherit
 
 
-def _wanted(rel: Path) -> bool:
+def _include_in_inventory(rel: Path) -> bool:
     parts = rel.parts
     if len(parts) == 1 and parts[0] in ENTRY_POINTS:
         return False
@@ -121,37 +125,41 @@ def _wanted(rel: Path) -> bool:
 
 
 def inventory(parent_wd: Path) -> Inventory:
-    inv = Inventory()
+    results = Inventory()
     for dirpath, dirnames, filenames in os.walk(parent_wd):
         base = Path(dirpath)
-        keep = []
-        for d in sorted(dirnames):
-            rel = (base / d).relative_to(parent_wd)
-            if not _wanted(rel):
+        included_dirs = []
+        for directory_name in sorted(dirnames):
+            rel = (base / directory_name).relative_to(parent_wd)
+            if not _include_in_inventory(rel):
                 continue
-            if (base / d).is_symlink():
-                inv.links.append(rel)
+            if (base / directory_name).is_symlink():
+                results.links.append(rel)
             else:
-                inv.dirs.append(rel)
-                keep.append(d)
-        dirnames[:] = keep
-        for f in sorted(filenames):
-            p = base / f
-            rel = p.relative_to(parent_wd)
-            if not _wanted(rel):
+                results.dirs.append(rel)
+                included_dirs.append(directory_name)
+        dirnames[:] = included_dirs
+        for filename in sorted(filenames):
+            file_path = base / filename
+            rel = file_path.relative_to(parent_wd)
+            if not _include_in_inventory(rel):
                 continue
-            if p.is_symlink():
-                inv.links.append(rel)
-            elif p.is_file():
-                inv.files.append(rel)
-                inv.bytes += p.stat().st_size
+            if file_path.is_symlink():
+                results.links.append(rel)
+            elif file_path.is_file():
+                results.files.append(rel)
+                results.bytes += file_path.stat().st_size
                 if rel.parts[:2] == (".snakemake", "metadata"):
-                    inv.metadata_records += 1
-    rd = runs.runs_dir(parent_wd)
-    for d in (rd, rd / runs.INHERITED_DIR):
-        if d.is_dir():
-            inv.records += sorted(p for p in d.iterdir() if p.is_file() and p.suffix in (".yaml", ".patch"))
-    return inv
+                    results.metadata_records += 1
+    records_dir = runs.runs_dir(parent_wd)
+    for record_dir in (records_dir, records_dir / runs.INHERITED_DIR):
+        if record_dir.is_dir():
+            results.records += sorted(
+                file_path
+                for file_path in record_dir.iterdir()
+                if file_path.is_file() and file_path.suffix in (".yaml", ".patch")
+            )
+    return results
 
 
 def rebased_target(link_rel: Path, target: str, parent_wd: Path, child_wd: Path) -> str:
@@ -159,14 +167,14 @@ def rebased_target(link_rel: Path, target: str, parent_wd: Path, child_wd: Path)
     parent_abs = Path(os.path.abspath(parent_wd))
     parent_real = parent_wd.resolve()
     if os.path.isabs(target):
-        t = Path(os.path.normpath(target))
+        normalized_target = Path(os.path.normpath(target))
         for root in (parent_abs, parent_real):
-            if t == root or root in t.parents:
-                return str(Path(os.path.abspath(child_wd)) / t.relative_to(root))
+            if normalized_target == root or root in normalized_target.parents:
+                return str(Path(os.path.abspath(child_wd)) / normalized_target.relative_to(root))
         return target
-    t = Path(os.path.normpath(parent_abs / link_rel.parent / target))
-    if t == parent_abs or parent_abs in t.parents:
-        inside = t.relative_to(parent_abs)
+    normalized_target = Path(os.path.normpath(parent_abs / link_rel.parent / target))
+    if normalized_target == parent_abs or parent_abs in normalized_target.parents:
+        inside = normalized_target.relative_to(parent_abs)
         return os.path.relpath(Path(os.path.abspath(child_wd)) / inside,
                                Path(os.path.abspath(child_wd)) / link_rel.parent)
     return target
@@ -183,44 +191,48 @@ def human(n: float) -> str:
     return f"{n} B"
 
 
-def probe(project: Project, parent_wd: Path, dest_dir: Path, method: str, inv: Inventory) -> str | None:
-    """Try ``method`` on one file between the parent and ``dest_dir``. None if it works, else why."""
-    if method == "copy":
+def probe(parent_wd: Path, dest_dir: Path, method: str, inv: Inventory) -> str | None:
+    """Test between the actual filesystems. An empty inventory needs no source writes."""
+    if method == "copy" or not inv.files:
         return None
-    tmp_src = None
-    if inv.files:
-        src = parent_wd / inv.files[0]
-    else:  # nothing to transfer: probe with a scratch file next to the working directories
-        tmp_src = project.results_dir / f".snakemolt-probe-{secrets.token_hex(4)}"
-        tmp_src.write_text("probe\n")
-        src = tmp_src
     dst = dest_dir / f".snakemolt-probe-{secrets.token_hex(4)}"
     try:
-        transfer(method, src, dst)
+        transfer(method, parent_wd / inv.files[0], dst)
         return None
     except OSError as e:
         return e.strerror or str(e)
     finally:
-        for p in (dst, tmp_src):
-            if p is not None and (p.exists() or p.is_symlink()):
-                p.unlink()
+        dst.unlink(missing_ok=True)
 
 
-def _preconditions(project: Project, parent: str) -> Path:
-    wd = project.workdir(parent)
-    if not wd.is_dir():
-        raise SnakemoltError(
-            f"results/{parent} does not exist, so there are no results to reuse; "
-            "derive without --reuse-results."
-        )
-    pending = runs.incomplete_outputs(wd)
+def _source_label(project: Project, parent: str, source: Project) -> str:
+    return f"results/{parent}" if source == project else str(source.workdir(parent))
+
+
+def require_source(project: Project, parent: str, source_project: Project | None = None) -> Path:
+    source = source_project or project
+    source_workdir = source.workdir(parent)
+    label = _source_label(project, parent, source)
+    if not source_workdir.is_dir() or (source != project and not source.exact_exists(source_workdir)):
+        hint = ""
+        if source_project is None:
+            main_worktree = gitutil.main_worktree(project.root)
+            if main_worktree and Project(main_worktree).workdir(parent).is_dir():
+                hint = f" To reuse the main checkout's results, add --from {shlex.quote(str(main_worktree))}."
+        raise SnakemoltError(f"{label} does not exist, so there are no results to reuse." + hint)
+    if running_analyses(source, [parent]):
+        raise SnakemoltError(f"Snakemake holds a lock in {label}. If no run is active, "
+                             "run 'snakemake --unlock' in that directory, then retry.")
+    pending = runs.incomplete_outputs(source_workdir)
     if pending:
-        listing = "\n".join(f"  {x}" for x in pending[:10]) + ("\n  ..." if len(pending) > 10 else "")
-        raise SnakemoltError(
-            f"results/{parent} has incomplete outputs (a run failed or was killed):\n{listing}\n"
-            f"Finish or clean up the parent's run first (e.g. 'snakemake --rerun-incomplete' in results/{parent})."
+        listing = "\n".join(f"  {output_path}" for output_path in pending[:10]) + (
+            "\n  ..." if len(pending) > 10 else ""
         )
-    return wd
+        raise SnakemoltError(
+            f"{label} has incomplete outputs (a run failed or was killed):\n{listing}\n"
+            f"Finish or clean up the run first (e.g. 'snakemake --rerun-incomplete' in {label})."
+        )
+    return source_workdir
 
 
 def _record_format() -> int | None:
@@ -231,35 +243,35 @@ def _record_format() -> int | None:
     return RECORD_FORMAT_VERSION
 
 
-def _unchanged(path: Path, rec: dict) -> bool:
+def _unchanged(path: Path, metadata: dict) -> bool:
     """Whether ``path`` still has the mtime Snakemake stored as the record's ``endtime``.
 
     A later write that left the record alone (``--drop-metadata``, an edit by hand) changes
     the mtime: the record then describes content that is gone. Snakemake takes a directory's
     mtime from its ``.snakemake_timestamp``, and a symlink's from the link or its target.
     """
-    end = rec.get("endtime")
+    end = metadata.get("endtime")
     if not isinstance(end, (int, float)):
         return False
     try:
-        st = os.stat(path, follow_symlinks=False)
+        output_stat = os.stat(path, follow_symlinks=False)
     except OSError:
         return True  # gone (a temp() output): nothing of it is transferred
     if path.is_symlink():
-        candidates = [st.st_mtime]
+        candidates = [output_stat.st_mtime]
         try:
             candidates.append(os.stat(path).st_mtime)
         except OSError:
             pass
     elif path.is_dir():
-        ts = path / ".snakemake_timestamp"
+        timestamp_path = path / ".snakemake_timestamp"
         try:
-            candidates = [os.stat(ts).st_mtime]
+            candidates = [os.stat(timestamp_path).st_mtime]
         except OSError:
-            candidates = [st.st_mtime]
+            candidates = [output_stat.st_mtime]
     else:
-        candidates = [st.st_mtime]
-    return any(abs(m - end) < 1e-3 for m in candidates)
+        candidates = [output_stat.st_mtime]
+    return any(abs(modified_time - end) < 1e-3 for modified_time in candidates)
 
 
 # Why a file stays behind, in the order the notes are printed.
@@ -267,32 +279,32 @@ NO_METADATA, UNRECORDED, TOUCHED, SIBLING, DOWNSTREAM = (
     "no-metadata", "unrecorded", "touched", "sibling", "downstream")
 
 
-def _claims(wd: Path) -> dict[str, dict]:
+def _latest_output_claims(workdir: Path) -> dict[str, dict]:
     """The latest writer each run record claims, per output path."""
     try:
-        return {w["path"]: w for _p, _rec, w, _inherited in runs.latest_writers(wd)}
+        return {writer["path"]: writer for _p, _rec, writer, _inherited in runs.latest_writers(workdir)}
     except SnakemoltError as e:
         raise SnakemoltError(
-            f"Cannot reuse results/{wd.name}: damaged run record ({e}). "
+            f"Cannot reuse results/{workdir.name}: damaged run record ({e}). "
             "Fix or remove the bad record, or derive without --reuse-results."
         ) from None
 
 
-def _jobs(wd: Path) -> list[set[str]]:
+def _outputs_by_job(workdir: Path) -> list[set[str]]:
     """The outputs of each job, as the latest run records claim them.
 
     A writer names its Snakemake job; a writer of a record written before that is grouped with
     every output its rule wrote in the same run, which can only put more files together.
     """
     groups: dict[tuple, set[str]] = {}
-    for record, _rec, w, _inherited in runs.latest_writers(wd):
-        job = w.get("job")
-        key = (record, "job", job) if job is not None else (record, "rule", w.get("rule"))
-        groups.setdefault(key, set()).add(w["path"])
+    for record, _rec, writer, _inherited in runs.latest_writers(workdir):
+        job = writer.get("job")
+        key = (record, "job", job) if job is not None else (record, "rule", writer.get("rule"))
+        groups.setdefault(key, set()).add(writer["path"])
     return list(groups.values())
 
 
-def _verdict(wd: Path, path: str, rec: dict, claim: dict | None, current: int | None) -> str | None:
+def _verdict(workdir: Path, path: str, metadata: dict, claim: dict | None, current: int | None) -> str | None:
     """None if the output ``path`` can be reused, else why it stays behind.
 
     Snakemake's record is current if its format is current, the output is complete and its
@@ -302,22 +314,24 @@ def _verdict(wd: Path, path: str, rec: dict, claim: dict | None, current: int | 
     Snakemake record and the same size and mtime. An output that is gone (a ``temp()`` file)
     has nothing to compare; its record must still match.
     """
-    if rec.get("incomplete") or (current is not None and (rec.get("record_format_version") or 0) < current):
+    if metadata.get("incomplete") or (
+        current is not None and (metadata.get("record_format_version") or 0) < current
+    ):
         return NO_METADATA
-    if not _unchanged(wd / path, rec):
+    if not _unchanged(workdir / path, metadata):
         return NO_METADATA
-    digest = runs.metadata_digest(rec)
+    digest = runs.metadata_digest(metadata)
     matches = claim is not None and claim.get("metadata_sha256") == digest
     if matches and claim.get("state") == "unknown":
         return TOUCHED
     if not matches or claim.get("state") != "recorded":
         return UNRECORDED
-    if os.path.lexists(wd / path) and runs.output_stamp(wd / path) != claim.get("output_stamp"):
+    if os.path.lexists(workdir / path) and runs.output_stamp(workdir / path) != claim.get("output_stamp"):
         return UNRECORDED
     return None
 
 
-def _inside(rel: str) -> str | None:
+def _relative_workdir_path(rel: str) -> str | None:
     """``rel`` normalized if it names a path inside the working directory, else None."""
     if os.path.isabs(rel):
         return None
@@ -325,109 +339,198 @@ def _inside(rel: str) -> str | None:
     return None if norm == ".." or norm.startswith("../") else Path(norm).as_posix()
 
 
-def _downstream(wd: Path, entries: list[tuple[Path, str, dict]], ok: set[str], behind: set[str]) -> set[str]:
-    """Outputs in ``ok`` made, directly or through other outputs, from a path in ``behind``.
+def _dependent_outputs(
+    workdir: Path, entries: list[tuple[Path, str, dict]], eligible_outputs: set[str], excluded_paths: set[str]
+) -> set[str]:
+    """Return eligible outputs that depend directly or indirectly on excluded paths.
 
     Snakemake decides from an output's own record whether to rerun its job: a merged file
     whose inputs are rebuilt in the child looks current if it is there. So everything made
     from a file that stays behind stays behind too. An input that is gone and has no usable
     record (a temp() file whose record was removed) counts as staying behind.
     """
-    inputs = {path: [x for i in rec.get("input") or [] if isinstance(i, str) and (x := _inside(i))]
-              for _f, path, rec in entries}
-    bad = set(behind)
-    for path, ins in inputs.items():
-        bad.update(i for i in ins if i not in ok and not os.path.lexists(wd / i))
-    found: set[str] = set()
+    inputs = {
+        path: [
+            relative_input
+            for input_path in metadata.get("input") or []
+            if isinstance(input_path, str) and (relative_input := _relative_workdir_path(input_path))
+        ]
+        for _f, path, metadata in entries
+    }
+    blocked_paths = set(excluded_paths)
+    for path, input_paths in inputs.items():
+        blocked_paths.update(
+            input_path
+            for input_path in input_paths
+            if input_path not in eligible_outputs and not os.path.lexists(workdir / input_path)
+        )
+    dependent_outputs: set[str] = set()
     while True:
-        ancestors = {a.as_posix() for b in bad for a in Path(b).parents if a != Path(".")}
-        new = {path for path in ok - found
-               if any(i in bad or i in ancestors or any(d != Path(".") and d.as_posix() in bad for d in Path(i).parents)
-                      for i in inputs.get(path, []))}
-        if not new:
-            return found
-        found |= new
-        bad |= new
+        ancestors = {
+            ancestor.as_posix()
+            for blocked_path in blocked_paths
+            for ancestor in Path(blocked_path).parents
+            if ancestor != Path(".")
+        }
+        newly_blocked = {
+            path
+            for path in eligible_outputs - dependent_outputs
+            if any(
+                input_path in blocked_paths
+                or input_path in ancestors
+                or any(
+                    parent_dir != Path(".") and parent_dir.as_posix() in blocked_paths
+                    for parent_dir in Path(input_path).parents
+                )
+                for input_path in inputs.get(path, [])
+            )
+        }
+        if not newly_blocked:
+            return dependent_outputs
+        dependent_outputs |= newly_blocked
+        blocked_paths |= newly_blocked
 
 
-def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]]]:
+INPUT_CHANGED = "input-changed"
+INPUT_UNKNOWN = "input-unknown"
+
+
+def _input_problem(metadata: dict, destination: Path, digests: dict[Path, str]) -> str | None:
+    """Check external inputs against the producing job, even when the new file is older.
+
+    The destination workdir does not exist during staging. Resolve relative paths
+    from its final location. Internal products are handled by ``_dependent_outputs``.
+    """
+    checksums = metadata.get("input_checksums") or {}
+    for name in metadata.get("input") or []:
+        if not isinstance(name, str) or "://" in name:
+            return INPUT_UNKNOWN
+        inside = _relative_workdir_path(name)
+        if inside is not None:
+            parts = Path(inside).parts
+            if not parts or parts[0] in ENTRY_POINTS:
+                return INPUT_UNKNOWN
+            continue
+        expected = checksums.get(name) if isinstance(checksums, dict) else None
+        if not isinstance(expected, str) or not expected.startswith("sha256:"):
+            return INPUT_UNKNOWN
+        try:
+            path = (destination / name).resolve()
+            if path not in digests:
+                if not path.is_file():
+                    return INPUT_UNKNOWN
+                with path.open("rb") as input_file:
+                    digests[path] = "sha256:" + hashlib.file_digest(input_file, "sha256").hexdigest()
+        except (OSError, RuntimeError):
+            return INPUT_UNKNOWN
+        if digests[path] != expected:
+            return INPUT_CHANGED
+    return None
+
+
+def checkable(wd: Path, inv: Inventory, destination: Path | None = None) -> tuple[Inventory, dict[str, list[Path]]]:
     """Split ``inv`` into what reuse transfers and the files it leaves behind, by reason.
 
     Snakemake reruns a job for changed params, code or input only when the output has a
     current metadata record; for an output without one it only logs "missing metadata" and
     keeps the file. Reuse transfers an output only if its record is current and a run record
     vouches for it (see ``_verdict``), only if no other output of its job stays behind (see
-    ``_jobs``), and only if nothing it was made from stays behind (see ``_downstream``). With such an output go its metadata record, the files inside it if it is
-    a directory(), and the logs its record lists. Everything else stays behind: if it is an
+    ``_outputs_by_job``), and only if its inputs can be reused (see ``_dependent_outputs``).
+    Each output travels with its metadata record, any files inside a directory() output,
+    and the logs its record lists. Everything else stays behind: if it is an
     output, the child's run rebuilds it. Benchmarks have no records and stay behind. Only the
     directories that hold something transferred, and transferred directory() outputs, are created.
     """
     entries = list(runs.metadata_entries(wd))
-    if len(entries) != inv.metadata_records or any(p.parts[0] == ".snakemake" for p in inv.links):
+    if len(entries) != inv.metadata_records or any(link_path.parts[0] == ".snakemake" for link_path in inv.links):
         raise SnakemoltError(
             f"Cannot reuse results/{wd.name}: some of its Snakemake metadata records are unreadable "
             "or are links. Rebuild the parent's outputs, or derive without --reuse-results."
         )
     current = _record_format()
-    claims = _claims(wd)
-    verdicts = {path: _verdict(wd, path, rec, claims.get(path), current) for _f, path, rec in entries}
-    ok = {path for path, why in verdicts.items() if why is None}
+    claims = _latest_output_claims(wd)
+    verdicts = {path: _verdict(wd, path, metadata, claims.get(path), current) for _f, path, metadata in entries}
+    unsafe_links = set()
+    if destination is not None:
+        digests = {}
+        for _f, path, metadata in entries:
+            if verdicts[path] is None:
+                verdicts[path] = _input_problem(metadata, destination, digests)
+        # A link escaping the workdir could point back into a discarded checkout
+        # or silently change its referent. Drop its containing directory output too.
+        for rel in inv.links:
+            if not gitutil.in_tree(wd, wd / rel):
+                unsafe_links.add(rel.as_posix())
+                for part in (rel, *rel.parents):
+                    name = part.as_posix()
+                    if name in verdicts and verdicts[name] is None:
+                        verdicts[name] = INPUT_UNKNOWN
+    eligible_outputs = {path for path, reason_code in verdicts.items() if reason_code is None}
     recorded = set(verdicts)
 
     def under(name: str, paths: set[str]) -> bool:
-        return name in paths or any(d.as_posix() in paths for d in Path(name).parents)
+        return name in paths or any(parent_dir.as_posix() in paths for parent_dir in Path(name).parents)
 
     def logs_of(paths: set[str]) -> set[str]:
-        return {x for _f, path, rec in entries if path in paths
-                for x in (rec.get("log") or []) if isinstance(x, str)}
+        return {
+            log_path
+            for _f, path, metadata in entries
+            if path in paths
+            for log_path in (metadata.get("log") or [])
+            if isinstance(log_path, str) and log_path not in unsafe_links
+        }
 
-    behind = {path for path, why in verdicts.items() if why is not None}
+    excluded_paths = {path for path, reason_code in verdicts.items() if reason_code is not None}
     unrecorded = {rel.as_posix() for rel in inv.files + inv.links
                   if rel.parts[0] != ".snakemake" and not under(rel.as_posix(), recorded)}
     # Snakemake checks a job's params, code and input only if every output has a record: one
     # output without usable evidence leaves the job's other outputs looking current. Iterate to a
-    # fixpoint so logs of sibling- or downstream-dropped jobs also enter ``behind`` and pull any
+    # fixpoint so logs of sibling- or downstream-dropped jobs also enter ``excluded_paths`` and pull any
     # downstream consumer behind with them.
-    job_groups = _jobs(wd)
+    job_groups = _outputs_by_job(wd)
     while True:
         changed = False
         for outputs in job_groups:
-            if outputs - ok:
-                for path in outputs & ok:
+            if outputs - eligible_outputs:
+                for path in outputs & eligible_outputs:
                     verdicts[path] = SIBLING
-                    ok.discard(path)
-                    behind.add(path)
+                    eligible_outputs.discard(path)
+                    excluded_paths.add(path)
                     changed = True
-        behind |= unrecorded - logs_of(ok)
-        dropped = _downstream(wd, entries, ok, behind)
+        excluded_paths |= unrecorded - logs_of(eligible_outputs)
+        dropped = _dependent_outputs(wd, entries, eligible_outputs, excluded_paths)
         if dropped:
             for path in dropped:
                 verdicts[path] = DOWNSTREAM
-                ok.discard(path)
-                behind.add(path)
+                eligible_outputs.discard(path)
+                excluded_paths.add(path)
             changed = True
         if not changed:
             break
 
-    ok_records = {f.relative_to(wd) for f, path, _rec in entries if path in ok}
-    logs = logs_of(ok)
+    ok_records = {
+        metadata_file.relative_to(wd) for metadata_file, path, _rec in entries if path in eligible_outputs
+    }
+    logs = logs_of(eligible_outputs)
     log_reason = {}
-    for _f, path, rec in entries:
-        for x in rec.get("log") or []:
-            if isinstance(x, str) and verdicts[path] is not None:
-                log_reason.setdefault(x, verdicts[path])
+    for _f, path, metadata in entries:
+        for log_path in metadata.get("log") or []:
+            if isinstance(log_path, str) and verdicts[path] is not None:
+                log_reason.setdefault(log_path, verdicts[path])
 
     def keep(rel: Path) -> bool:
         if rel.parts[0] == ".snakemake":
             return rel in ok_records
         name = rel.as_posix()
-        return name in logs or under(name, ok)
+        return name in logs or under(name, eligible_outputs)
 
     def reason(rel: Path) -> str:
         name = rel.as_posix()
-        for p in (name, *(d.as_posix() for d in rel.parents)):
-            if verdicts.get(p) is not None:
-                return verdicts[p]
+        if name in unsafe_links:
+            return INPUT_UNKNOWN
+        for candidate_path in (name, *(parent_dir.as_posix() for parent_dir in rel.parents)):
+            if verdicts.get(candidate_path) is not None:
+                return verdicts[candidate_path]
         return log_reason.get(name, NO_METADATA)
 
     kept = Inventory(metadata_records=len(ok_records), records=list(inv.records))
@@ -442,8 +545,12 @@ def checkable(wd: Path, inv: Inventory) -> tuple[Inventory, dict[str, list[Path]
                 kept.bytes += (wd / rel).stat().st_size
         elif rel.parts[0] != ".snakemake":  # a record whose output stays behind is dropped
             left.setdefault(reason(rel), []).append(rel)
-    needed = {d for rel in kept.files + kept.links for d in rel.parents}
-    kept.dirs = [d for d in inv.dirs if d in needed or under(d.as_posix(), ok)]
+    needed = {parent_dir for rel in kept.files + kept.links for parent_dir in rel.parents}
+    kept.dirs = [
+        parent_dir
+        for parent_dir in inv.dirs
+        if parent_dir in needed or under(parent_dir.as_posix(), eligible_outputs)
+    ]
     return kept, left
 
 
@@ -458,6 +565,10 @@ def _left_notes(left: dict[str, list[Path]]) -> list[str]:
                      "child's run rebuilds them."),
         TOUCHED: ("of jobs last run with --touch stay behind",
                   "--touch updated their metadata without producing content, so the child's run rebuilds them."),
+        INPUT_CHANGED: ("with changed external input stay behind",
+                        "destination data differs from the recorded checksum."),
+        INPUT_UNKNOWN: ("with unverifiable external input or link stay behind",
+                        "a file is missing, outside the workdir via a link, or lacks a usable checksum."),
         SIBLING: ("of jobs with another output that stays behind also stay behind",
                   "Snakemake checks a job only when all its outputs have current metadata, so the "
                   "child's run rebuilds them."),
@@ -465,128 +576,153 @@ def _left_notes(left: dict[str, list[Path]]) -> list[str]:
                      "the child's run rebuilds them from the rebuilt files."),
     }
     notes = []
-    for why, (what, because) in texts.items():
-        files = left.get(why) or []
+    for reason_code, (what, because) in texts.items():
+        files = left.get(reason_code) or []
         if files:
-            shown = ", ".join(p.as_posix() for p in files[:3]) + (", ..." if len(files) > 3 else "")
+            shown = ", ".join(excluded_path.as_posix() for excluded_path in files[:3]) + (
+                ", ..." if len(files) > 3 else ""
+            )
             notes.append(f"{len(files)} file(s) {what} ({shown}): {because}")
     return notes
 
 
-def report(project: Project, parent: str, method: str = "reflink") -> str:
-    """What ``derive --reuse-results`` would transfer, and which methods work here."""
-    from .txn import running_analyses
-
-    wd = project.workdir(parent)
-    if not wd.is_dir():
-        return f"results/{parent} does not exist: there are no results to reuse."
+def _select_reusable_results(project: Project, parent: str, child: str, source: Project, *, verify_inputs=False):
+    source_workdir = source.workdir(parent)
+    destination = project.workdir(child) if source != project or verify_inputs else None
     try:
-        inv, left = checkable(wd, inventory(wd))
+        return checkable(source_workdir, inventory(source_workdir), destination)
     except SnakemoltError as e:
-        return f"Reusing the results of {parent!r} (results/{parent}):\n  Blocked: {e}"
-    lines = [
-        f"Reusing the results of {parent!r} (results/{parent}):",
-        f"  {len(inv.files)} files ({human(inv.bytes)}), {len(inv.links)} links, "
-        f"{inv.metadata_records} Snakemake metadata records, "
-        f"{sum(p.suffix == '.yaml' for p in inv.records)} run records to inherit.",
-    ]
-    scratch = project.results_dir / f".snakemolt-probe-{secrets.token_hex(4)}"
-    scratch.mkdir()
+        if source == project:
+            raise
+        raise SnakemoltError(f"Source {source_workdir}: {e}") from None
+
+
+def report(project: Project, parent: str, method: str = "reflink",
+           source_project: Project | None = None, child: str | None = None, *, verify_inputs=False) -> str:
+    """Preview eligibility using the same final paths as transfer_results."""
+    source = source_project or project
+    label = _source_label(project, parent, source)
+    lines = [f"Reusing the results of {parent!r} ({label}):"]
     try:
-        for m in METHODS:
-            why = probe(project, wd, scratch, m, inv)
-            mark = "(chosen)" if m == method else ""
-            if m == "copy":
-                free = shutil.disk_usage(project.results_dir).free
-                state = f"works; needs {human(inv.bytes)} (free: {human(free)})"
+        source_workdir = require_source(project, parent, source_project)
+        reusable, excluded_by_reason = _select_reusable_results(
+            project, parent, child or parent, source, verify_inputs=verify_inputs
+        )
+    except SnakemoltError as e:
+        return lines[0] + f"\n  Blocked: {e}"
+    lines.append(
+        f"  {len(reusable.files)} files ({human(reusable.bytes)}), {len(reusable.links)} links, "
+        f"{reusable.metadata_records} Snakemake metadata records, "
+        f"{sum(record_path.suffix == '.yaml' for record_path in reusable.records)} run records to inherit."
+    )
+    # A missing results/ would be created on the project filesystem.
+    dest = project.results_dir if project.results_dir.is_dir() else project.root
+    with tempfile.TemporaryDirectory(prefix=".snakemolt-probe-", dir=dest) as scratch:
+        for candidate_method in METHODS:
+            probe_error = probe(source_workdir, Path(scratch), candidate_method, reusable)
+            mark = "(chosen)" if candidate_method == method else ""
+            if candidate_method == "copy":
+                free_bytes = shutil.disk_usage(dest).free
+                state = f"works; needs {human(reusable.bytes)} (free: {human(free_bytes)})"
+            elif not reusable.files:
+                state = "no files to probe"
             else:
-                state = "works on this filesystem" if why is None else f"does not work here: {why}"
-            lines.append(f"  {m:8} {state} {mark}".rstrip())
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    pending = runs.incomplete_outputs(wd)
-    if pending:
-        lines.append(f"  Blocked: {len(pending)} incomplete output(s) in results/{parent}.")
-    if running_analyses(project, [parent]):
-        lines.append(f"  Blocked: Snakemake holds a lock in results/{parent}.")
-    for note in _left_notes(left):
-        lines.append("  " + note)
+                state = "works on this filesystem" if probe_error is None else f"does not work here: {probe_error}"
+            lines.append(f"  {candidate_method:8} {state} {mark}".rstrip())
+    if method == "hardlink":
+        lines.append("  Warning: in-place writes change files in both working directories.")
+    lines.extend("  " + note for note in _left_notes(excluded_by_reason))
     return "\n".join(lines)
 
 
 # --- the transfer -------------------------------------------------------------------------
 
 
-def make_reuse(method: str = "reflink"):
+def make_reuse(method: str = "reflink", source_project: Project | None = None):
     if method not in METHODS:
         raise SnakemoltError(f"Unknown reuse method {method!r}; use one of {', '.join(METHODS)}.")
 
     def reuse(project: Project, parent: str, child: str, stage: Path) -> dict:
-        return transfer_results(project, parent, child, stage, method)
+        return transfer_results(project, parent, child, stage, method, source_project)
 
     return reuse
 
 
-def transfer_results(project: Project, parent: str, child: str, stage: Path, method: str) -> dict:
+def transfer_results(project: Project, parent: str, child: str, stage: Path, method: str,
+                     source_project: Project | None = None) -> dict:
     from .txn import fault
 
-    parent_wd = _preconditions(project, parent)
+    source = source_project or project
+    label = _source_label(project, parent, source)
+    parent_wd = require_source(project, parent, source_project)
     child_wd = project.workdir(child)
-    inv, left = checkable(parent_wd, inventory(parent_wd))
-    why = probe(project, parent_wd, stage, method, inv)
-    if why is not None:
-        free = shutil.disk_usage(project.results_dir).free
+    reusable, excluded_by_reason = _select_reusable_results(project, parent, child, source)
+    probe_error = probe(parent_wd, stage, method, reusable)
+    if probe_error is not None:
+        free_bytes = shutil.disk_usage(stage).free
+        command = f"restore {parent}" if child == parent else f"derive {parent} {child}"
+        managed = project.workdir(child).parent != project.results_dir and child != parent
+        if managed:
+            command += " --worktree"
+        elif source != project:
+            command += f" --from {shlex.quote(str(source.root))}"
         raise SnakemoltError(
-            f"Cannot {'clone' if method == 'reflink' else 'hard-link'} files from results/{parent} "
-            f"into results/{child}: {why}.\n"
-            f"Nothing was created. A full copy needs {human(inv.bytes)} ({human(free)} free): "
-            f"'snakemolt derive {parent} {child} --copy'"
-            + ("" if method == "hardlink" else f", or share the files with '--hardlink'")
-            + f". 'snakemolt derive {parent} {child} --reuse-results --dry-run' shows what works here."
+            f"Cannot {'clone' if method == 'reflink' else 'hard-link'} files from {label} "
+            f"into results/{child}: {probe_error}.\n"
+            f"Nothing was created. A full copy needs {human(reusable.bytes)} ({human(free_bytes)} free): "
+            f"'snakemolt {command} --copy'"
+            + (
+                ""
+                if method == "hardlink" or managed
+                else ", or share the files with '--hardlink' (in-place writes affect both)"
+            )
+            + f". 'snakemolt {command} --reuse-results --dry-run' shows what works here."
         )
-    for rel in inv.dirs:
+    for rel in reusable.dirs:
         (stage / rel).mkdir(parents=True, exist_ok=True)
-    for i, rel in enumerate(inv.files):
+    for file_index, rel in enumerate(reusable.files):
         (stage / rel).parent.mkdir(parents=True, exist_ok=True)
         # Snakemake updates JSON in place, unlike ordinary rule outputs.
         file_method = "copy" if rel.parts[:2] == (".snakemake", "metadata") else method
         transfer(file_method, parent_wd / rel, stage / rel)
         if file_method != "hardlink":  # a hard link already shares the inode's times
             keep_times(parent_wd / rel, stage / rel)
-        if i == 0:
+        if file_index == 0:
             fault("reuse-after-first-file")
     rebased = 0
-    for rel in inv.links:
+    for rel in reusable.links:
         target = os.readlink(parent_wd / rel)
-        new = rebased_target(rel, target, parent_wd, child_wd)
-        rebased += new != target
+        rebased_link_target = rebased_target(rel, target, parent_wd, child_wd)
+        rebased += rebased_link_target != target
         (stage / rel).parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(new, stage / rel)
+        os.symlink(rebased_link_target, stage / rel)
         keep_times(parent_wd / rel, stage / rel, follow=False)
     inherited = runs.runs_dir(stage) / runs.INHERITED_DIR
-    if inv.records:
+    if reusable.records:
         inherited.mkdir(parents=True, exist_ok=True)
-        for src in inv.records:
+        for src in reusable.records:
             shutil.copy2(src, inherited / src.name)
-    for rel in sorted(inv.dirs, key=lambda r: len(r.parts), reverse=True):  # deepest first
+    for rel in sorted(reusable.dirs, key=lambda r: len(r.parts), reverse=True):  # deepest first
         keep_times(parent_wd / rel, stage / rel)
         shutil.copymode(parent_wd / rel, stage / rel)  # protected(directory()) stays read-only
     info = {
         "method": method,
-        "files": len(inv.files),
-        "bytes": inv.bytes,
-        "links": len(inv.links),
+        "files": len(reusable.files),
+        "bytes": reusable.bytes,
+        "links": len(reusable.links),
         "links_rebased": rebased,
-        "metadata_records": inv.metadata_records,
-        "inherited_records": sum(p.suffix == ".yaml" for p in inv.records),
-        "left_behind": sum(len(v) for v in left.values()),
+        "metadata_records": reusable.metadata_records,
+        "inherited_records": sum(record_path.suffix == ".yaml" for record_path in reusable.records),
+        "left_behind": sum(len(excluded_paths) for excluded_paths in excluded_by_reason.values()),
     }
-    left_notes = _left_notes(left)
+    left_notes = _left_notes(excluded_by_reason)
+    if source != project:
+        left_notes.insert(0, f"Source: {label}")
     if left_notes:
         info["note"] = "\n".join(left_notes)
     if method == "hardlink":
         info["warning"] = (
-            f"results/{child} shares its files with results/{parent} through hard links: Snakemake "
+            f"results/{child} shares its files with {label} through hard links: Snakemake "
             "replaces outputs it reruns, but a tool that writes into an existing file changes it in both."
         )
     return info

@@ -153,29 +153,46 @@ def check_lineage(project: Project, name: str, own) -> list[Problem]:
 
 
 def check_workdirs(project: Project, analyses: list[str]) -> list[Problem]:
-    out: list[Problem] = []
+    problems_found: list[Problem] = []
     results = project.results_dir
     if not results.is_dir():
-        return out
-    for d in sorted(results.iterdir()):
-        if d.name.startswith(".") or not d.is_dir():
+        return problems_found
+    for workdir in sorted(results.iterdir()):
+        if workdir.name.startswith(".") or not workdir.is_dir():
             continue
-        where = project.rel(d)
-        if d.name not in analyses:
-            if (d / "config.yaml").is_symlink() or (d / "workflow").is_symlink():
-                out.append(Problem(where, "is a working directory of no analysis (config/"
-                                          f"{d.name}.yaml does not exist).", "warning"))
+        where = project.rel(workdir)
+        if workdir.name not in analyses:
+            if (workdir / "config.yaml").is_symlink() or (workdir / "workflow").is_symlink():
+                from .variants import checkout_for
+                from .naming import NAME_RE, RESERVED_NAMES
+
+                if (NAME_RE.fullmatch(workdir.name) and workdir.name not in RESERVED_NAMES
+                        and checkout_for(project, workdir.name) != project):
+                    continue
+                problems_found.append(
+                    Problem(
+                        where,
+                        f"is a working directory of no analysis (config/{workdir.name}.yaml does not exist).",
+                        "warning",
+                    )
+                )
             continue
-        expect = {"workflow": "../../workflow", "config.yaml": f"../../config/{d.name}.yaml"}
+        expect = project.workdir_links(workdir.name)
+        expect.pop("modifications.smk", None)
         for link, target in expect.items():
-            p = d / link
-            if not p.is_symlink() or os.readlink(p) != target:
-                out.append(Problem(f"{where}/{link}", f"should be a link to {target}."))
-        mod = d / "modifications.smk"
-        if project.rules_file(d.name).is_file() and not mod.is_symlink():
-            out.append(Problem(f"{where}/modifications.smk",
-                               f"is missing (a link to ../../workflow/rules/{d.name}.smk).", "warning"))
-    return out
+            link_path = workdir / link
+            if not link_path.is_symlink() or os.readlink(link_path) != target:
+                problems_found.append(Problem(f"{where}/{link}", f"should be a link to {target}."))
+        modifications_link = workdir / "modifications.smk"
+        if project.rules_file(workdir.name).is_file() and not modifications_link.is_symlink():
+            problems_found.append(
+                Problem(
+                    f"{where}/modifications.smk",
+                    f"is missing (a link to ../../workflow/rules/{workdir.name}.smk).",
+                    "warning",
+                )
+            )
+    return problems_found
 
 
 def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]:

@@ -110,10 +110,8 @@ def _copy_tree(src: Path, dest: Path, values: dict) -> None:
 
 def link_workdir(project: Project, name: str, d: Path) -> None:
     """Entry points of a working directory (they are links, never copies of the definition)."""
-    (d / "workflow").symlink_to("../../workflow")
-    (d / "config.yaml").symlink_to(f"../../config/{name}.yaml")
-    if project.rules_file(name).exists():
-        (d / "modifications.smk").symlink_to(f"../../workflow/rules/{name}.smk")
+    for entry, target in project.workdir_links(name).items():
+        (d / entry).symlink_to(target)
 
 
 def ensure_unused(project: Project, name: str) -> None:
@@ -152,45 +150,111 @@ def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
 # --- restore -----------------------------------------------------------------------------
 
 
-def restore(project: Project, names: list[str] | None = None) -> Outcome:
+def _worktree_notes(project: Project) -> list[str]:
+    """Best-effort setup after commit. Never replace a local cache or link user data."""
+    notes = []
+    try:
+        main_worktree = gitutil.main_worktree(project.root)
+        if main_worktree is None:
+            return notes
+        if (main_worktree / "data").is_dir() and not os.path.lexists(project.root / "data"):
+            notes.append(
+                f"Inputs in {main_worktree / 'data'} are not linked automatically. "
+                "Make them available at the configured paths if needed."
+            )
+        local = project.state_dir / "envs"
+        if not os.path.lexists(local):
+            shared = Project(main_worktree).state_dir / "envs"
+            shared.mkdir(parents=True, exist_ok=True)
+            local.symlink_to(os.path.relpath(shared, local.parent), target_is_directory=True)
+            notes.append(f"Linked .snakemolt/envs to {shared}.")
+    except (OSError, SnakemoltError, RuntimeError) as e:
+        notes.append(f"Warning: could not share .snakemolt/envs with the main checkout: {e}")
+    return notes
+
+
+def _restore_results(project: Project, wanted: list[str], method: str,
+                     source: Project, dry_run: bool) -> Outcome:
+    from . import reuse
+
+    def validate():
+        for name in wanted:
+            if os.path.lexists(project.workdir(name)):
+                raise SnakemoltError(f"results/{name} already exists. Restore with reuse needs a fresh directory.")
+            reuse.require_source(project, name, source)
+
+    if dry_run:
+        validate()
+        return Outcome("\n".join(reuse.report(project, analysis_name, method, source) for analysis_name in wanted))
+    notes = []
+    transfer = reuse.make_reuse(method, source)
+    with Transaction(project, "restore " + " ".join(wanted)) as transaction:
+        validate()  # after crash recovery, before staging any analysis
+        for name in wanted:
+            stage = transaction.stage_workdir(name)
+            info = transfer(project, name, name, stage)
+            link_workdir(project, name, stage)
+            notes.append(f"Created results/{name}/ by {method} ({info['files']} files, "
+                         f"{reuse.human(info['bytes'])}, {info['metadata_records']} metadata records).")
+            if info.get("note"):
+                notes.append(info["note"])
+            if info.get("warning"):
+                notes.append("Warning: " + info["warning"])
+    return Outcome("Restored " + ", ".join(wanted) + ".", notes=notes + _worktree_notes(project))
+
+
+def restore(project: Project, names: list[str] | None = None, *, method: str | None = None,
+            source_project: Project | None = None, dry_run: bool = False) -> Outcome:
     """Create missing working directories of tracked analyses, e.g. in a fresh clone.
 
     ``results/`` is not tracked, so a clone has the analyses' files but none of their working
-    directories. Each gets its entry-point links and no outputs; existing directories only get
-    the links they lack.
+    directories. Plain restore only repairs links. Reuse requires absent targets
+    and stages all selected analyses together.
     """
-    for n in names or []:
-        check_name(n)
-        if not project.exists(n):
-            raise SnakemoltError(f"Analysis {n!r} does not exist (no {project.rel(project.analysis_file(n))}).")
+    for analysis_name in names or []:
+        check_name(analysis_name)
+        if not project.exists(analysis_name):
+            raise SnakemoltError(
+                f"Analysis {analysis_name!r} does not exist (no {project.rel(project.analysis_file(analysis_name))})."
+            )
     wanted = list(dict.fromkeys(names or project.analyses()))
     if not wanted:
         return Outcome("No analyses yet: create one with 'snakemolt new <name>'.")
+    if method or source_project or dry_run:
+        if not method or not source_project or source_project.root.samefile(project.root):
+            raise SnakemoltError("Restoring results needs a reuse mode and --from DIR in a different checkout.")
+        return _restore_results(project, wanted, method, source_project, dry_run)
     created, relinked = [], []
-    with Transaction(project, "restore " + " ".join(wanted)) as tx:  # recovers a crashed operation first
-        for n in wanted:
-            if not project.workdir(n).exists() and not project.workdir(n).is_symlink():
-                link_workdir(project, n, tx.stage_workdir(n))
-                created.append(n)
-    for n in wanted:
-        d = project.workdir(n)
-        if n in created or not d.is_dir():
+    with Transaction(project, "restore " + " ".join(wanted)) as transaction:  # recovers a crashed operation first
+        for analysis_name in wanted:
+            if not project.workdir(analysis_name).exists() and not project.workdir(analysis_name).is_symlink():
+                link_workdir(project, analysis_name, transaction.stage_workdir(analysis_name))
+                created.append(analysis_name)
+    for analysis_name in wanted:
+        workdir = project.workdir(analysis_name)
+        if analysis_name in created or not workdir.is_dir():
             continue
-        links = {"workflow": "../../workflow", "config.yaml": f"../../config/{n}.yaml"}
-        if project.rules_file(n).exists():
-            links["modifications.smk"] = f"../../workflow/rules/{n}.smk"
-        missing = [k for k in links if not (d / k).exists() and not (d / k).is_symlink()]
-        for k in missing:
-            (d / k).symlink_to(links[k])
+        links = project.workdir_links(analysis_name)
+        missing = [
+            link_name
+            for link_name in links
+            if not (workdir / link_name).exists() and not (workdir / link_name).is_symlink()
+        ]
+        for link_name in missing:
+            (workdir / link_name).symlink_to(links[link_name])
         if missing:
-            relinked.append(f"results/{n}/ ({', '.join(missing)})")
+            relinked.append(f"results/{analysis_name}/ ({', '.join(missing)})")
     parts = []
     if created:
-        parts.append("Created " + ", ".join(f"results/{n}/" for n in created)
-                     + ": no outputs yet, the first run builds them.")
+        parts.append(
+            "Created "
+            + ", ".join(f"results/{analysis_name}/" for analysis_name in created)
+            + ": no outputs yet, the first run builds them."
+        )
     if relinked:
         parts.append("Added missing links in " + "; ".join(relinked) + ".")
-    return Outcome(" ".join(parts) or "Every analysis already has its working directory.")
+    return Outcome(" ".join(parts) or "Every analysis already has its working directory.",
+                   notes=_worktree_notes(project))
 
 
 # --- new / derive ------------------------------------------------------------------------
@@ -198,34 +262,36 @@ def restore(project: Project, names: list[str] | None = None) -> Outcome:
 
 def new(project: Project, name: str) -> Outcome:
     check_name(name)
-    with Transaction(project, f"new {name}") as tx:  # recovers a crashed operation first
+    with Transaction(project, f"new {name}") as transaction:  # recovers a crashed operation first
         ensure_unused(project, name)
-        tx.require_repo()
-        cfg = project.analysis_file(name)
-        tx.write(cfg, f"# Analysis {name}: only the settings that differ from config/defaults.yaml.\n")
-        stage = tx.stage_workdir(name)
+        transaction.require_repo()
+        config_path = project.analysis_file(name)
+        transaction.write(
+            config_path, f"# Analysis {name}: only the settings that differ from config/defaults.yaml.\n"
+        )
+        stage = transaction.stage_workdir(name)
         link_workdir(project, name, stage)
     return Outcome(
-        f"Created analysis {name!r}: {project.rel(cfg)} and results/{name}/.",
-        changed=[cfg],
+        f"Created analysis {name!r}: {project.rel(config_path)} and results/{name}/.",
+        changed=[config_path],
         commit_message=f"New analysis {name}",
+        notes=_worktree_notes(project),
     )
 
 
 def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
     """Create a live child of ``parent``. Without ``reuse`` it starts with no outputs."""
     check_name(child)
-    with Transaction(project, f"derive {parent} {child}") as tx:  # recovers a crashed operation first
+    with Transaction(project, f"derive {parent} {child}") as transaction:  # recovers a crashed operation first
         read_analysis(project, parent)  # exists?
         ensure_unused(project, child)
-        pres = resolve(project, parent)
-        tx.require_clean(files_read_by(project, pres))
-        cfg = project.analysis_file(child)
-        lin = project.lineage_file(child)
+        resolved_parent = resolve(project, parent)
+        transaction.require_clean(files_read_by(project, resolved_parent))
+        config_path = project.analysis_file(child)
+        lineage_path = project.lineage_file(child)
         reuse_info = None
-        stage = tx.stage_workdir(child)
+        stage = transaction.stage_workdir(child)
         if reuse is not None:
-            tx.require_not_running([parent])
             reuse_info = reuse(project, parent, child, stage)
         link_workdir(project, child, stage)
         data = lineage.empty(child)
@@ -234,21 +300,26 @@ def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
             notes.append(reuse_info.pop("note"))
         if reuse_info and reuse_info.get("warning"):
             notes.append("Warning: " + reuse_info.pop("warning"))
-        data["derived"] = lineage.derived(project, pres, reuse=reuse_info)
-        tx.write(cfg, yamlio.dumps({"parent": parent}) + f"# Settings of {child} that differ from {parent}:\n")
-        tx.write(lin, lineage.dumps(data))
+        data["derived"] = lineage.derived(project, resolved_parent, reuse=reuse_info)
+        transaction.write(
+            config_path,
+            yamlio.dumps({"parent": parent}) + f"# Settings of {child} that differ from {parent}:\n",
+        )
+        transaction.write(lineage_path, lineage.dumps(data))
     if reuse_info:
         from .reuse import human
 
-        how = (f", reusing {parent}'s results by {reuse_info['method']} ({reuse_info['files']} files, "
-               f"{human(reuse_info['bytes'])}, {reuse_info['metadata_records']} metadata records)")
+        reuse_description = (
+            f", reusing {parent}'s results by {reuse_info['method']} ({reuse_info['files']} files, "
+            f"{human(reuse_info['bytes'])}, {reuse_info['metadata_records']} metadata records)"
+        )
     else:
-        how = ", with no outputs"
+        reuse_description = ", with no outputs"
     return Outcome(
-        f"Derived {child!r} from {parent!r}{how}.",
-        changed=[cfg, lin],
+        f"Derived {child!r} from {parent!r}{reuse_description}.",
+        changed=[config_path, lineage_path],
         commit_message=f"Derive {child} from {parent}",
-        notes=notes,
+        notes=notes + _worktree_notes(project),
     )
 
 
@@ -344,7 +415,7 @@ def ensure_link(project: Project, name: str) -> str | None:
             f"Warning: results/{name}/modifications.smk already exists and is not a symlink; "
             f"kept it as is (expected a symlink to ../../workflow/rules/{name}.smk)."
         )
-    link.symlink_to(f"../../workflow/rules/{name}.smk")
+    link.symlink_to(project.workdir_links(name)["modifications.smk"])
     return None
 
 

@@ -62,6 +62,29 @@ def project_prefix(root: Path) -> str | None:
     return cur.relative_to(top).as_posix()
 
 
+def main_worktree(root: Path) -> Path | None:
+    """Find the corresponding project in Git's primary checkout, regardless of branch."""
+    from .project import SETTINGS_FILE
+
+    if not is_repo(root):
+        return None
+    git_dir = git(root, "rev-parse", "--absolute-git-dir").removesuffix("\n")
+    common = git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
+    if Path(git_dir).resolve() == (root / common).resolve():
+        return None
+    # Git always lists the main checkout first. Skipping a bare first record
+    # would incorrectly elect an arbitrary linked worktree as the cache owner.
+    first = git(root, "worktree", "list", "--porcelain", "-z", check=False).partition("\0\0")[0]
+    fields = first.split("\0")
+    if "bare" in fields or not fields[0].startswith("worktree "):
+        return None
+    main = Path(fields[0].removeprefix("worktree "))
+    candidate = main / (project_prefix(root) or "")
+    if not in_tree(main, candidate) or not (candidate / SETTINGS_FILE).is_file():
+        return None
+    return candidate
+
+
 def _safe_resolve(path: Path) -> Path | None:
     """Resolve ``path``, returning None on ``OSError`` or Python 3.12's ``RuntimeError`` for symlink loops."""
     try:
