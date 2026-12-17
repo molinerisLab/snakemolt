@@ -19,52 +19,52 @@ def _flow(value) -> str:
     return text.strip()
 
 
-def _label(origin: str | None, name: str) -> str:
+def _origin_label(origin: str | None, name: str) -> str:
     if origin is None:
         return ""
     if origin == "defaults":
         return "defaults"
     if origin == "cli":
         return "command line (divergent)"
-    kind, _, who = origin.partition(":")
+    kind, _, source_analysis = origin.partition(":")
     if kind == "frozen":
-        return "frozen snapshot" if who == name else f"frozen snapshot of {who}"
-    return "this analysis" if who == name else f"inherited from {who}"
+        return "frozen snapshot" if source_analysis == name else f"frozen snapshot of {source_analysis}"
+    return "this analysis" if source_analysis == name else f"inherited from {source_analysis}"
 
 
 def show_config(project: Project, name: str, origins: bool = True, cli: dict | None = None) -> str:
-    r = resolve(project, name, cli=cli)
+    resolved = resolve(project, name, cli=cli)
     lines = []
-    if r.frozen:
-        head = f"frozen (from {r.frozen_from})" if r.frozen_from else "frozen root"
-    elif r.parent:
-        head = f"live, parent {r.parent}"
+    if resolved.frozen:
+        lineage_summary = f"frozen (from {resolved.frozen_from})" if resolved.frozen_from else "frozen root"
+    elif resolved.parent:
+        lineage_summary = f"live, parent {resolved.parent}"
     else:
-        head = "live root over config/defaults.yaml"
-    lines.append(f"# {name}: {head}; chain: {' > '.join(r.chain)}")
+        lineage_summary = "live root over config/defaults.yaml"
+    lines.append(f"# {name}: {lineage_summary}; chain: {' > '.join(resolved.chain)}")
 
-    def emit(d: dict, indent: int, path: tuple) -> None:
+    def append_config_lines(config: dict, indent: int, path: tuple) -> None:
         pad = " " * indent
-        for k, v in d.items():
-            p = path + (k,)
-            key = _flow(k) if not isinstance(k, str) else k
-            if isinstance(v, dict) and v:
+        for config_key, value in config.items():
+            key_path = path + (config_key,)
+            key = _flow(config_key) if not isinstance(config_key, str) else config_key
+            if isinstance(value, dict) and value:
                 lines.append(f"{pad}{key}:")
-                emit(v, indent + 2, p)
+                append_config_lines(value, indent + 2, key_path)
             else:
-                note = _label(r.origins.get(p), name) if origins else ""
-                lines.append(f"{pad}{key}: {_flow(v)}" + (f"  # {note}" if note else ""))
+                note = _origin_label(resolved.origins.get(key_path), name) if origins else ""
+                lines.append(f"{pad}{key}: {_flow(value)}" + (f"  # {note}" if note else ""))
 
-    emit(r.config, 0, ())
+    append_config_lines(resolved.config, 0, ())
     return "\n".join(lines) + "\n"
 
 
 def last_run(project: Project, name: str) -> dict | None:
-    recs = runs.list_records(project.workdir(name))
-    if not recs:
+    record_paths = runs.list_records(project.workdir(name))
+    if not record_paths:
         return None
     try:
-        return runs.load_record(recs[-1])
+        return runs.load_record(record_paths[-1])
     except Exception:
         return None
 
@@ -74,58 +74,64 @@ def tree(project: Project) -> str:
     if not names:
         return "No analyses yet: create one with 'snakemolt new <name>'.\n"
     info = {}
-    for n in names:
+    for analysis_name in names:
         try:
-            f = read_analysis(project, n)
+            analysis_file = read_analysis(project, analysis_name)
         except SnakemoltError as e:
-            info[n] = {"error": str(e)}
+            info[analysis_name] = {"error": str(e)}
             continue
-        info[n] = {"parent": f.parent, "frozen": f.frozen, "frozen_from": f.frozen_from}
+        info[analysis_name] = {
+            "parent": analysis_file.parent,
+            "frozen": analysis_file.frozen,
+            "frozen_from": analysis_file.frozen_from,
+        }
     children: dict[str | None, list[str]] = {}
-    for n, i in info.items():
-        up = i.get("parent") if not i.get("frozen") else i.get("frozen_from")
-        if up not in info:
-            up = None
-        children.setdefault(up, []).append(n)
+    for analysis_name, details in info.items():
+        parent_name = details.get("parent") if not details.get("frozen") else details.get("frozen_from")
+        if parent_name not in info:
+            parent_name = None
+        children.setdefault(parent_name, []).append(analysis_name)
 
-    def tags(n: str, cycle: bool = False) -> str:
-        i = info[n]
-        t = ["lineage cycle (a reused name?)"] if cycle else []
-        if "error" in i:
-            return f"  [error: {i['error']}]"
-        if i["frozen"]:
-            t.append("frozen")
-            if i["frozen_from"] and i["frozen_from"] not in info:
-                t.append(f"from {i['frozen_from']}, deleted")
-        elif i["parent"] and i["parent"] not in info:
-            t.append(f"parent {i['parent']} missing")
-        rec = last_run(project, n)
-        if rec is None:
-            t.append("never run" if project.workdir(n).is_dir() else "no working directory")
+    def analysis_labels(analysis_name: str, cycle: bool = False) -> str:
+        details = info[analysis_name]
+        labels = ["lineage cycle (a reused name?)"] if cycle else []
+        if "error" in details:
+            return f"  [error: {details['error']}]"
+        if details["frozen"]:
+            labels.append("frozen")
+            if details["frozen_from"] and details["frozen_from"] not in info:
+                labels.append(f"from {details['frozen_from']}, deleted")
+        elif details["parent"] and details["parent"] not in info:
+            labels.append(f"parent {details['parent']} missing")
+        run_record = last_run(project, analysis_name)
+        if run_record is None:
+            labels.append("never run" if project.workdir(analysis_name).is_dir() else "no working directory")
         else:
-            t.append(f"last run {rec.get('outcome')}")
-            if rec.get("divergent"):
-                t.append("divergent")
-        return f"  [{', '.join(t)}]" if t else ""
+            labels.append(f"last run {run_record.get('outcome')}")
+            if run_record.get("divergent"):
+                labels.append("divergent")
+        return f"  [{', '.join(labels)}]" if labels else ""
 
     lines: list[str] = []
     seen: set[str] = set()
 
-    def walk(n: str, prefix: str, last: bool, top: bool, cycle: bool = False) -> None:
-        seen.add(n)
+    def append_branch(analysis_name: str, prefix: str, last: bool, top: bool, cycle: bool = False) -> None:
+        seen.add(analysis_name)
         branch = "" if top else ("└── " if last else "├── ")
-        lines.append(f"{prefix}{branch}{n}{tags(n, cycle)}")
-        kids = sorted(k for k in children.get(n, []) if k not in seen)
-        ext = "" if top else ("    " if last else "│   ")
-        for i, k in enumerate(kids):
-            walk(k, prefix + ext, i == len(kids) - 1, False)
+        lines.append(f"{prefix}{branch}{analysis_name}{analysis_labels(analysis_name, cycle)}")
+        child_names = sorted(child_name for child_name in children.get(analysis_name, []) if child_name not in seen)
+        branch_padding = "" if top else ("    " if last else "│   ")
+        for child_index, child_name in enumerate(child_names):
+            append_branch(child_name, prefix + branch_padding, child_index == len(child_names) - 1, False)
 
     for root in sorted(children.get(None, [])):
-        walk(root, "", True, True)
+        append_branch(root, "", True, True)
     # Analyses no root reaches form a cycle, e.g. a frozen analysis whose frozen_from names a
     # deleted analysis whose name was reused by its own child. Start from a frozen one: its
     # frozen_from is history, the weakest link.
-    for n in sorted(info, key=lambda n: (not info[n].get("frozen"), n)):
-        if n not in seen:
-            walk(n, "", True, True, cycle=True)
+    for analysis_name in sorted(
+        info, key=lambda analysis_name: (not info[analysis_name].get("frozen"), analysis_name)
+    ):
+        if analysis_name not in seen:
+            append_branch(analysis_name, "", True, True, cycle=True)
     return "\n".join(lines) + "\n"

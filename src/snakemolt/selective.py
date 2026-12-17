@@ -65,8 +65,8 @@ _FSTRING_START = getattr(tokenize, "FSTRING_START", None)
 _FSTRING_END = getattr(tokenize, "FSTRING_END", None)
 
 
-def _show(v) -> str:
-    return "(unset)" if v is MISSING else json.dumps(v, default=str)
+def _show(value) -> str:
+    return "(unset)" if value is MISSING else json.dumps(value, default=str)
 
 
 # --- request ------------------------------------------------------------------------------
@@ -112,11 +112,11 @@ def build_request(
     for raw in configs:
         path = parse_pointer(raw)
         norm = pointer(path)
-        for ex in cfg_paths:
-            if path == ex:
+        for existing_path in cfg_paths:
+            if path == existing_path:
                 raise SnakemoltError(f"Duplicate config selector {norm!r}.")
-            if path[:len(ex)] == ex or ex[:len(path)] == path:
-                raise SnakemoltError(f"Overlapping config selectors {pointer(ex)!r} and {norm!r}.")
+            if path[:len(existing_path)] == existing_path or existing_path[:len(path)] == path:
+                raise SnakemoltError(f"Overlapping config selectors {pointer(existing_path)!r} and {norm!r}.")
         cfg_paths.append(path)
         sels.append(Selector("config", raw, norm, path))
 
@@ -160,72 +160,74 @@ class VirtualFS:
         self.mtimes: dict[Path, int] = {}
 
     def exists(self, path: Path) -> bool:
-        p = Path(path)
-        if p in self.overlay:
-            return self.overlay[p] is not None
-        return p.is_file()
+        file_path = Path(path)
+        if file_path in self.overlay:
+            return self.overlay[file_path] is not None
+        return file_path.is_file()
 
     def read_text(self, path: Path) -> str:
-        p = Path(path)
-        if p in self.overlay:
-            val = self.overlay[p]
-            if val is None:
-                raise SnakemoltError(f"File removed in virtual plan: {self.project.rel(p)}")
-            return val.decode("utf-8") if isinstance(val, bytes) else val
-        return p.read_text()
+        file_path = Path(path)
+        if file_path in self.overlay:
+            content = self.overlay[file_path]
+            if content is None:
+                raise SnakemoltError(f"File removed in virtual plan: {self.project.rel(file_path)}")
+            return content.decode("utf-8") if isinstance(content, bytes) else content
+        return file_path.read_text()
 
     def read_bytes(self, path: Path) -> bytes:
-        p = Path(path)
-        if p in self.overlay:
-            val = self.overlay[p]
-            if val is None:
-                raise SnakemoltError(f"File removed in virtual plan: {self.project.rel(p)}")
-            return val if isinstance(val, bytes) else val.encode("utf-8")
-        return p.read_bytes()
+        file_path = Path(path)
+        if file_path in self.overlay:
+            content = self.overlay[file_path]
+            if content is None:
+                raise SnakemoltError(f"File removed in virtual plan: {self.project.rel(file_path)}")
+            return content if isinstance(content, bytes) else content.encode("utf-8")
+        return file_path.read_bytes()
 
     def write_text(self, path: Path, text: str) -> None:
         self.overlay[Path(path)] = text
 
     def write_bytes(self, path: Path, data: bytes, *, mode: int | None = None,
                     mtime_ns: int | None = None) -> None:
-        p = Path(path)
-        self.overlay[p] = data
+        file_path = Path(path)
+        self.overlay[file_path] = data
         if mode is not None:
-            self.modes[p] = mode
+            self.modes[file_path] = mode
         if mtime_ns is not None:
-            self.mtimes[p] = mtime_ns
+            self.mtimes[file_path] = mtime_ns
 
     def delete(self, path: Path) -> None:
         self.overlay[Path(path)] = None
 
     def loader(self):
         def _load(proj: Project, name: str) -> AnalysisFile:
-            f = proj.analysis_file(name)
-            if f in self.overlay:
-                val = self.overlay[f]
-                if val is None:
+            config_path = proj.analysis_file(name)
+            if config_path in self.overlay:
+                content = self.overlay[config_path]
+                if content is None:
                     raise SnakemoltError(f"Analysis {name!r} does not exist.")
-                txt = val.decode("utf-8") if isinstance(val, bytes) else val
-                return parse_analysis(name, yamlio.loads(txt, source=proj.rel(f)), proj.rel(f))
+                config_text = content.decode("utf-8") if isinstance(content, bytes) else content
+                return parse_analysis(
+                    name, yamlio.loads(config_text, source=proj.rel(config_path)), proj.rel(config_path)
+                )
             return read_analysis(proj, name)
 
         return _load
 
     def rule_texts(self) -> dict[Path, str | None]:
         out: dict[Path, str | None] = {}
-        for p, val in self.overlay.items():
-            if p.suffix == ".smk":
-                if val is None:
-                    out[p] = None
+        for file_path, content in self.overlay.items():
+            if file_path.suffix == ".smk":
+                if content is None:
+                    out[file_path] = None
                 else:
-                    out[p] = val.decode("utf-8") if isinstance(val, bytes) else val
+                    out[file_path] = content.decode("utf-8") if isinstance(content, bytes) else content
         return out
 
     def writes(self) -> dict[Path, str | bytes]:
-        return {p: v for p, v in self.overlay.items() if v is not None}
+        return {file_path: v for file_path, v in self.overlay.items() if v is not None}
 
     def deletes(self) -> list[Path]:
-        return sorted(p for p, v in self.overlay.items() if v is None)
+        return sorted(file_path for file_path, v in self.overlay.items() if v is None)
 
 
 # --- rule parsing / extraction / merging --------------------------------------------------
@@ -263,9 +265,11 @@ def extract_declaration(text: str, decl_line: int) -> DeclSpan:
         raise SnakemoltError(f"Cannot safely tokenize statement at line {decl_line}.")
     # Stop before any frozen block delimiter if encountered inside lines.
     stop = min(end_excl, len(lines))
-    for i in range(decl_line, stop):
-        if lines[i].startswith(overrides.FROZEN_BLOCK_START) or lines[i].startswith(overrides.FROZEN_BLOCK_END):
-            stop = i
+    for line_index in range(decl_line, stop):
+        if lines[line_index].startswith(overrides.FROZEN_BLOCK_START) or lines[line_index].startswith(
+            overrides.FROZEN_BLOCK_END
+        ):
+            stop = line_index
             break
     min_stop = max(decl_line, keep_through) if keep_through is not None else decl_line
     while stop > min_stop and (not lines[stop - 1].strip() or lines[stop - 1].lstrip().startswith("#")):
@@ -290,13 +294,18 @@ def extract_declaration(text: str, decl_line: int) -> DeclSpan:
 def _remove_spans(text: str, spans: list[DeclSpan], analysis: str) -> str:
     """Remove non-overlapping ``DeclSpan`` ranges, keeping surviving lines byte-for-byte."""
     lines = text.splitlines(keepends=True)
-    for sp in sorted(spans, key=lambda s: s.start_line, reverse=True):
-        a = sp.start_line - 1
-        b = sp.end_line - 1
-        del lines[a:b]
+    for span in sorted(spans, key=lambda s: s.start_line, reverse=True):
+        start_index = span.start_line - 1
+        end_index = span.end_line - 1
+        del lines[start_index:end_index]
         # Collapse extra blank lines immediately around the deleted span (leave at most one).
-        while a < len(lines) and a > 0 and not lines[a].strip() and not lines[a - 1].strip():
-            del lines[a]
+        while (
+            start_index < len(lines)
+            and start_index > 0
+            and not lines[start_index].strip()
+            and not lines[start_index - 1].strip()
+        ):
+            del lines[start_index]
     # Trim trailing blank lines, leaving at most one trailing newline.
     while lines and not lines[-1].strip():
         lines.pop()
@@ -320,64 +329,64 @@ def _parse_with_directives(block: str) -> tuple[str, int, list[tuple[str, list[s
     body_indent: int | None = None
     directives: list[tuple[str, list[str], str]] = []
     seen: set[str] = set()
-    i = 1
-    while i < len(lines):
-        raw = lines[i]
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            i += 1
+    line_index = 1
+    while line_index < len(lines):
+        raw = lines[line_index]
+        stripped_line = raw.strip()
+        if not stripped_line or stripped_line.startswith("#"):
+            line_index += 1
             continue
-        ind = len(raw) - len(raw.lstrip())
-        if ind == 0:
+        indent = len(raw) - len(raw.lstrip())
+        if indent == 0:
             return None
         if body_indent is None:
-            body_indent = ind
-        elif ind != body_indent:
+            body_indent = indent
+        elif indent != body_indent:
             return None
-        m = _DIRECTIVE_LINE_RE.match(raw)
-        if not m:
+        directive_match = _DIRECTIVE_LINE_RE.match(raw)
+        if not directive_match:
             return None
-        dname = m.group("name")
-        rest = m.group("rest")
+        dname = directive_match.group("name")
+        rest = directive_match.group("rest")
         if dname in _CONTROL_KEYWORDS or dname in seen:
             return None
         seen.add(dname)
         chunk = [raw]
-        j = i + 1
+        next_index = line_index + 1
         in_triple: str | None = None
-        for q in ('"""', "'''"):
-            if raw.count(q) % 2 == 1:
-                in_triple = q
-        while j < len(lines):
-            nxt = lines[j]
+        for quote_marker in ('"""', "'''"):
+            if raw.count(quote_marker) % 2 == 1:
+                in_triple = quote_marker
+        while next_index < len(lines):
+            next_line = lines[next_index]
             if in_triple:
-                chunk.append(nxt)
-                if in_triple in nxt:
+                chunk.append(next_line)
+                if in_triple in next_line:
                     in_triple = None
-                j += 1
+                next_index += 1
                 continue
-            ns = nxt.strip()
-            if not ns:
-                chunk.append(nxt)
-                j += 1
+            stripped_next_line = next_line.strip()
+            if not stripped_next_line:
+                chunk.append(next_line)
+                next_index += 1
                 continue
-            if ns.startswith("#"):
-                if len(nxt) - len(nxt.lstrip()) > body_indent:
-                    chunk.append(nxt)
-                    j += 1
+            if stripped_next_line.startswith("#"):
+                if len(next_line) - len(next_line.lstrip()) > body_indent:
+                    chunk.append(next_line)
+                    next_index += 1
                     continue
                 break
-            if len(nxt) - len(nxt.lstrip()) <= body_indent:
+            if len(next_line) - len(next_line.lstrip()) <= body_indent:
                 break
-            for q in ('"""', "'''"):
-                if nxt.count(q) % 2 == 1:
-                    in_triple = q
-            chunk.append(nxt)
-            j += 1
+            for quote_marker in ('"""', "'''"):
+                if next_line.count(quote_marker) % 2 == 1:
+                    in_triple = quote_marker
+            chunk.append(next_line)
+            next_index += 1
         while len(chunk) > 1 and not chunk[-1].strip():
             chunk.pop()
         directives.append((dname, chunk, rest))
-        i = j
+        line_index = next_index
     if body_indent is None or not directives:
         return None
     return header, body_indent, directives
@@ -386,8 +395,8 @@ def _parse_with_directives(block: str) -> tuple[str, int, list[tuple[str, list[s
 def _directive_has_comments(dlines: list[str]) -> bool:
     src = "\n".join(dlines) + "\n"
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type == tokenize.COMMENT:
+        for token in tokenize.generate_tokens(io.StringIO(src).readline):
+            if token.type == tokenize.COMMENT:
                 return True
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return True
@@ -411,13 +420,13 @@ def _parse_params_keywords(dlines: list[str], rest: str) -> dict[str, str] | Non
     if not isinstance(call, ast.Call) or call.args:
         return None
     out: dict[str, str] = {}
-    for kw in call.keywords:
-        if kw.arg is None:
+    for keyword in call.keywords:
+        if keyword.arg is None:
             return None  # **kwargs not merged
-        seg = ast.get_source_segment(wrapper, kw.value)
-        if seg is None:
+        source_segment = ast.get_source_segment(wrapper, keyword.value)
+        if source_segment is None:
             return None
-        out[kw.arg] = seg.strip()
+        out[keyword.arg] = source_segment.strip()
     return out
 
 
@@ -428,12 +437,12 @@ def merge_with_blocks(base_block: str, over_block: str) -> str | None:
     ``message``, ``retries``, ``group``, ``cache``, ``handover``), and pure-keyword ``params:``.
     Returns ``None`` whenever a merge would be ambiguous or drop comments/control flow.
     """
-    bp = _parse_with_directives(base_block)
-    op = _parse_with_directives(over_block)
-    if bp is None or op is None:
+    base_directives = _parse_with_directives(base_block)
+    override_directives = _parse_with_directives(over_block)
+    if base_directives is None or override_directives is None:
         return None
-    base_header, base_indent, base_dirs = bp
-    _over_header, over_indent, over_dirs = op
+    base_header, base_indent, base_dirs = base_directives
+    _over_header, over_indent, over_dirs = override_directives
     # The parser skips comment lines between directives; merging would silently drop them.
     # Only the override stub's own hints may go: they carry nothing of the user's.
     for block, indent in ((base_block, base_indent), (over_block, over_indent)):
@@ -447,13 +456,13 @@ def merge_with_blocks(base_block: str, over_block: str) -> str | None:
             return list(dlines)
         out = []
         pad = " " * to_ind
-        for l in dlines:
-            if not l.strip():
+        for line in dlines:
+            if not line.strip():
                 out.append("")
-            elif len(l) - len(l.lstrip()) >= from_ind:
-                out.append(pad + l[from_ind:])
+            elif len(line) - len(line.lstrip()) >= from_ind:
+                out.append(pad + line[from_ind:])
             else:
-                out.append(l)
+                out.append(line)
         return out
 
     merged: dict[str, tuple[list[str], str]] = {name: (list(ls), rest) for name, ls, rest in base_dirs}
@@ -464,11 +473,11 @@ def merge_with_blocks(base_block: str, over_block: str) -> str | None:
             order.append(dname)
         elif dname == "params":
             b_lines, b_rest = merged[dname]
-            bk = _parse_params_keywords(b_lines, b_rest)
-            ok = _parse_params_keywords(ov_lines, ov_rest)
-            if bk is None or ok is None:
+            base_params = _parse_params_keywords(b_lines, b_rest)
+            override_params = _parse_params_keywords(ov_lines, ov_rest)
+            if base_params is None or override_params is None:
                 return None
-            combined = {**bk, **ok}
+            combined = {**base_params, **override_params}
             pad = " " * base_indent
             inner = " " * (base_indent + 4)
             rendered = [f"{pad}params:"] + [f"{inner}{k}={v}," for k, v in combined.items()]
@@ -502,79 +511,91 @@ def _top_level_symbols(text: str) -> tuple[dict[str, int], list[int]]:
         first = stmt[0]
         if first.type != tokenize.NAME:
             return
-        kw = first.string
-        if kw == "include" and len(stmt) >= 2 and stmt[1].string == ":":
+        keyword = first.string
+        if keyword == "include" and len(stmt) >= 2 and stmt[1].string == ":":
             includes.append(first.start[0])
             return
-        if kw in ("def", "class") and len(stmt) >= 2 and stmt[1].type == tokenize.NAME:
+        if keyword in ("def", "class") and len(stmt) >= 2 and stmt[1].type == tokenize.NAME:
             symbols.setdefault(stmt[1].string, stmt[1].start[0])
             return
-        if kw == "async" and len(stmt) >= 3 and stmt[1].string == "def" and stmt[2].type == tokenize.NAME:
+        if keyword == "async" and len(stmt) >= 3 and stmt[1].string == "def" and stmt[2].type == tokenize.NAME:
             symbols.setdefault(stmt[2].string, stmt[2].start[0])
             return
-        if kw == "import":
-            i = 1
-            while i < len(stmt):
-                if stmt[i].type == tokenize.NAME:
-                    name = stmt[i].string
-                    ln = stmt[i].start[0]
+        if keyword == "import":
+            token_index = 1
+            while token_index < len(stmt):
+                if stmt[token_index].type == tokenize.NAME:
+                    name = stmt[token_index].string
+                    line_number = stmt[token_index].start[0]
                     # Skip dotted tail
-                    while i + 2 < len(stmt) and stmt[i + 1].string == ".":
-                        i += 2
-                    if i + 2 < len(stmt) and stmt[i + 1].string == "as" and stmt[i + 2].type == tokenize.NAME:
-                        name = stmt[i + 2].string
-                        i += 2
-                    symbols.setdefault(name, ln)
-                i += 1
+                    while token_index + 2 < len(stmt) and stmt[token_index + 1].string == ".":
+                        token_index += 2
+                    if (
+                        token_index + 2 < len(stmt)
+                        and stmt[token_index + 1].string == "as"
+                        and stmt[token_index + 2].type == tokenize.NAME
+                    ):
+                        name = stmt[token_index + 2].string
+                        token_index += 2
+                    symbols.setdefault(name, line_number)
+                token_index += 1
             return
-        if kw == "from":
+        if keyword == "from":
             try:
-                imp_idx = next(i for i, t in enumerate(stmt) if t.type == tokenize.NAME and t.string == "import")
+                imp_idx = next(
+                    token_index
+                    for token_index, statement_token in enumerate(stmt)
+                    if statement_token.type == tokenize.NAME and statement_token.string == "import"
+                )
             except StopIteration:
                 return
-            i = imp_idx + 1
-            while i < len(stmt):
-                if stmt[i].type == tokenize.NAME:
-                    name = stmt[i].string
-                    ln = stmt[i].start[0]
-                    if i + 2 < len(stmt) and stmt[i + 1].string == "as" and stmt[i + 2].type == tokenize.NAME:
-                        name = stmt[i + 2].string
-                        i += 2
-                    symbols.setdefault(name, ln)
-                i += 1
+            token_index = imp_idx + 1
+            while token_index < len(stmt):
+                if stmt[token_index].type == tokenize.NAME:
+                    name = stmt[token_index].string
+                    line_number = stmt[token_index].start[0]
+                    if (
+                        token_index + 2 < len(stmt)
+                        and stmt[token_index + 1].string == "as"
+                        and stmt[token_index + 2].type == tokenize.NAME
+                    ):
+                        name = stmt[token_index + 2].string
+                        token_index += 2
+                    symbols.setdefault(name, line_number)
+                token_index += 1
             return
-        if kw not in _SNAKEMAKE_KEYWORDS and kw not in _CONTROL_KEYWORDS:
+        if keyword not in _SNAKEMAKE_KEYWORDS and keyword not in _CONTROL_KEYWORDS:
             # Look for simple top-level assignment `x = ...` or `x: T = ...`
-            for j, t in enumerate(stmt[1:], 1):
-                if t.string == "=" and (j == 1 or stmt[1].string == ":"):
-                    symbols.setdefault(kw, first.start[0])
+            for position, statement_token in enumerate(stmt[1:], 1):
+                if statement_token.string == "=" and (position == 1 or stmt[1].string == ":"):
+                    symbols.setdefault(keyword, first.start[0])
                     break
 
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type == tokenize.INDENT:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.INDENT:
                 if level == 0:
                     flush()
                     stmt = []
                 level += 1
                 continue
-            if tok.type == tokenize.DEDENT:
+            if token.type == tokenize.DEDENT:
                 level = max(0, level - 1)
                 continue
-            if tok.type == tokenize.NEWLINE:
+            if token.type == tokenize.NEWLINE:
                 if level == 0 and depth == 0:
                     flush()
                     stmt = []
                 continue
-            if tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER):
+            if token.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER):
                 continue
-            if tok.type == tokenize.OP:
-                if tok.string in "([{":
+            if token.type == tokenize.OP:
+                if token.string in "([{":
                     depth += 1
-                elif tok.string in ")]}":
+                elif token.string in ")]}":
                     depth = max(0, depth - 1)
             if level == 0:
-                stmt.append(tok)
+                stmt.append(token)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     flush()
@@ -590,33 +611,33 @@ def _find_rule_refs(text: str, names: set[str], *, line_offset: int = 0) -> list
     statement: list[str] = []
     opens_block = in_block = False
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type == tokenize.NEWLINE:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.NEWLINE:
                 opens_block = statement in (["ruleorder", ":"], ["localrules", ":"])
                 statement.clear()
                 continue
-            if tok.type == tokenize.INDENT:
+            if token.type == tokenize.INDENT:
                 in_block, opens_block = opens_block, False
                 continue
-            if tok.type == tokenize.DEDENT:
+            if token.type == tokenize.DEDENT:
                 in_block = False
                 continue
-            if tok.type == tokenize.COMMENT:
-                m = _SUPERSEDES_RE.match(tok.string)
-                if m and m.group(1) in names:
-                    hits.append((m.group(1), tok.start[0] + line_offset))
+            if token.type == tokenize.COMMENT:
+                match = _SUPERSEDES_RE.match(token.string)
+                if match and match.group(1) in names:
+                    hits.append((match.group(1), token.start[0] + line_offset))
                 continue
-            if tok.type in (tokenize.NL, tokenize.ENCODING, tokenize.ENDMARKER):
+            if token.type in (tokenize.NL, tokenize.ENCODING, tokenize.ENDMARKER):
                 continue
             opens_block = False
-            if tok.type == tokenize.NAME and tok.string in names:
+            if token.type == tokenize.NAME and token.string in names:
                 if (in_block
                         or statement in (["rule"], ["checkpoint"], ["use", "rule"])
                         or (statement[:2] == ["use", "rule"] and statement[-1] == "as")
                         or statement[-2:] in (["rules", "."], ["checkpoints", "."])
                         or statement[:2] in (["ruleorder", ":"], ["localrules", ":"])):
-                    hits.append((tok.string, tok.start[0] + line_offset))
-            statement.append(tok.string)
+                    hits.append((token.string, token.start[0] + line_offset))
+            statement.append(token.string)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     return hits
@@ -627,10 +648,17 @@ def _scan_block_dependencies(body_text: str, base_line: int) -> dict:
     source = body_text if body_text.endswith("\n") else body_text + "\n"
     tokens: list[tokenize.TokenInfo] = []
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type not in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER,
-                                tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE):
-                tokens.append(tok)
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type not in (
+                tokenize.NL,
+                tokenize.COMMENT,
+                tokenize.ENCODING,
+                tokenize.ENDMARKER,
+                tokenize.INDENT,
+                tokenize.DEDENT,
+                tokenize.NEWLINE,
+            ):
+                tokens.append(token)
     except (tokenize.TokenError, IndentationError, SyntaxError) as e:
         return {"error": f"cannot tokenize rule body near line {base_line}: {e}"}
 
@@ -641,69 +669,89 @@ def _scan_block_dependencies(body_text: str, base_line: int) -> dict:
     private_strings: list[tuple[str, int]] = []
 
     # Skip first line (the `rule foo:` or `use rule a as b with:` header).
-    n = len(tokens)
+    token_count = len(tokens)
     lambda_params: set[str] = set()
-    i = 0
-    while i < n:
-        tok = tokens[i]
-        ln = tok.start[0] + base_line - 1
-        if tok.type == tokenize.STRING:
-            private_strings.append((tok.string, ln))
-            i += 1
+    token_index = 0
+    while token_index < token_count:
+        token = tokens[token_index]
+        line_number = token.start[0] + base_line - 1
+        if token.type == tokenize.STRING:
+            private_strings.append((token.string, line_number))
+            token_index += 1
             continue
-        if tok.start[0] == 1:
-            i += 1
+        if token.start[0] == 1:
+            token_index += 1
             continue
-        if tok.type == tokenize.NAME:
-            prev = tokens[i - 1] if i > 0 else None
-            nxt = tokens[i + 1] if i + 1 < n else None
-            if tok.string == "lambda":
-                j = i + 1
-                while j < n and tokens[j].string != ":":
-                    if tokens[j].type == tokenize.NAME and tokens[j].string != "lambda":
-                        lambda_params.add(tokens[j].string)
-                    j += 1
-                i += 1
+        if token.type == tokenize.NAME:
+            prev = tokens[token_index - 1] if token_index > 0 else None
+            next_token = tokens[token_index + 1] if token_index + 1 < token_count else None
+            if token.string == "lambda":
+                cursor = token_index + 1
+                while cursor < token_count and tokens[cursor].string != ":":
+                    if tokens[cursor].type == tokenize.NAME and tokens[cursor].string != "lambda":
+                        lambda_params.add(tokens[cursor].string)
+                    cursor += 1
+                token_index += 1
                 continue
-            if tok.string in _DYNAMIC_NAMES and nxt and nxt.string == "(":
-                dynamic.append((tok.string, ln))
-            if tok.string in ("getattr", "setattr", "hasattr") and i + 2 < n and nxt.string == "(" and tokens[i + 2].string in ("rules", "checkpoints"):
-                dynamic.append((f"{tok.string}({tokens[i + 2].string}, ...)", ln))
-            if tok.string in ("rules", "checkpoints"):
-                if nxt and nxt.string == "." and i + 2 < n and tokens[i + 2].type == tokenize.NAME:
-                    rule_refs.append((tokens[i + 2].string, ln))
-                elif nxt and nxt.string == "[":
-                    dynamic.append((f"{tok.string}[...]", ln))
-            if tok.string == "config" and (prev is None or prev.string != "."):
+            if token.string in _DYNAMIC_NAMES and next_token and next_token.string == "(":
+                dynamic.append((token.string, line_number))
+            if (
+                token.string in ("getattr", "setattr", "hasattr")
+                and token_index + 2 < token_count
+                and next_token.string == "("
+                and tokens[token_index + 2].string in ("rules", "checkpoints")
+            ):
+                dynamic.append((f"{token.string}({tokens[token_index + 2].string}, ...)", line_number))
+            if token.string in ("rules", "checkpoints"):
+                if (
+                    next_token
+                    and next_token.string == "."
+                    and token_index + 2 < token_count
+                    and tokens[token_index + 2].type == tokenize.NAME
+                ):
+                    rule_refs.append((tokens[token_index + 2].string, line_number))
+                elif next_token and next_token.string == "[":
+                    dynamic.append((f"{token.string}[...]", line_number))
+            if token.string == "config" and (prev is None or prev.string != "."):
                 path: list[str] = []
-                j = i + 1
-                while j + 2 < n and tokens[j].string == "[" and tokens[j + 1].type == tokenize.STRING and tokens[j + 2].string == "]":
+                cursor = token_index + 1
+                while (
+                    cursor + 2 < token_count
+                    and tokens[cursor].string == "["
+                    and tokens[cursor + 1].type == tokenize.STRING
+                    and tokens[cursor + 2].string == "]"
+                ):
                     try:
-                        key = ast.literal_eval(tokens[j + 1].string)
+                        key = ast.literal_eval(tokens[cursor + 1].string)
                     except (ValueError, SyntaxError):
                         break
                     if isinstance(key, str):
                         path.append(key)
-                    j += 3
+                    cursor += 3
                 if path:
-                    config_paths.append((tuple(path), ln))
-                elif (j + 3 < n and tokens[j].string == "." and tokens[j + 1].string == "get"
-                      and tokens[j + 2].string == "(" and tokens[j + 3].type == tokenize.STRING):
+                    config_paths.append((tuple(path), line_number))
+                elif (
+                    cursor + 3 < token_count
+                    and tokens[cursor].string == "."
+                    and tokens[cursor + 1].string == "get"
+                    and tokens[cursor + 2].string == "("
+                    and tokens[cursor + 3].type == tokenize.STRING
+                ):
                     # Only treat 1-arg config.get("k") without default as required.
-                    if j + 4 < n and tokens[j + 4].string == ")":
+                    if cursor + 4 < token_count and tokens[cursor + 4].string == ")":
                         try:
-                            key = ast.literal_eval(tokens[j + 3].string)
+                            key = ast.literal_eval(tokens[cursor + 3].string)
                         except (ValueError, SyntaxError):
                             key = None
                         if isinstance(key, str):
-                            config_paths.append(((key,), ln))
+                            config_paths.append(((key,), line_number))
             is_attr = prev is not None and prev.string == "."
-            is_kwarg = nxt is not None and nxt.string == "="
-            is_directive = nxt is not None and nxt.string == ":"
+            is_kwarg = next_token is not None and next_token.string == "="
+            is_directive = next_token is not None and next_token.string == ":"
             if (not is_attr and not is_kwarg and not is_directive
-                    and tok.string not in _SNAKEMAKE_KEYWORDS and tok.string not in lambda_params):
-                used_names.append((tok.string, ln))
-        i += 1
+                    and token.string not in _SNAKEMAKE_KEYWORDS and token.string not in lambda_params):
+                used_names.append((token.string, line_number))
+        token_index += 1
     return {
         "error": None,
         "dynamic": dynamic,
@@ -722,23 +770,23 @@ def _empty_map_paths(data, path=()) -> set[tuple[str, ...]]:
     if isinstance(data, dict):
         if not data and path:
             out.add(path)
-        for k, v in data.items():
-            out |= _empty_map_paths(v, path + (k,))
+        for key, value in data.items():
+            out |= _empty_map_paths(value, path + (key,))
     return out
 
 
 def _delete_and_prune(data: dict, path: tuple[str, ...], pre_existing_empty: set[tuple[str, ...]]) -> None:
-    cur: dict = data
+    current_mapping: dict = data
     stack: list[tuple[dict, str, tuple[str, ...]]] = []
-    for i, k in enumerate(path[:-1]):
-        stack.append((cur, k, path[: i + 1]))
-        cur = cur[k]
-    del cur[path[-1]]
-    for parent, k, anc_path in reversed(stack):
+    for i, key in enumerate(path[:-1]):
+        stack.append((current_mapping, key, path[: i + 1]))
+        current_mapping = current_mapping[key]
+    del current_mapping[path[-1]]
+    for parent, key, anc_path in reversed(stack):
         if anc_path[0] in RESERVED_KEYS:
             break
-        if isinstance(parent.get(k), dict) and not parent[k] and anc_path not in pre_existing_empty:
-            del parent[k]
+        if isinstance(parent.get(key), dict) and not parent[key] and anc_path not in pre_existing_empty:
+            del parent[key]
         else:
             break
 
@@ -749,16 +797,16 @@ def _config_lookup_detail(data: dict, path: tuple[str, ...]) -> tuple[str, objec
     Returns ``("found", val, None)``, ``("list_index", None, parent_ptr)``,
     ``("scalar_parent", None, parent_ptr)``, or ``("missing", None, None)``.
     """
-    cur: object = data
-    for i, seg in enumerate(path):
-        if isinstance(cur, list):
+    current_value: object = data
+    for i, segment in enumerate(path):
+        if isinstance(current_value, list):
             return "list_index", None, pointer(path[:i])
-        if not isinstance(cur, dict):
+        if not isinstance(current_value, dict):
             return "scalar_parent", None, pointer(path[:i])
-        if seg not in cur:
+        if segment not in current_value:
             return "missing", None, None
-        cur = cur[seg]
-    return "found", cur, None
+        current_value = current_value[segment]
+    return "found", current_value, None
 
 
 # --- plan dataclasses ---------------------------------------------------------------------
@@ -834,15 +882,15 @@ class SelectivePlan:
 
     @property
     def is_blocked(self) -> bool:
-        return bool(self.blocked) or any(u.status == "blocked" for u in self.units)
+        return bool(self.blocked) or any(unit.status == "blocked" for unit in self.units)
 
     @property
     def moves(self) -> list[UnitPlan]:
-        return [u for u in self.units if u.status == "move"]
+        return [unit for unit in self.units if unit.status == "move"]
 
     @property
     def redundants(self) -> list[UnitPlan]:
-        return [u for u in self.units if u.status == "redundant"]
+        return [unit for unit in self.units if unit.status == "redundant"]
 
 
 # --- baseline resolution ------------------------------------------------------------------
@@ -862,51 +910,63 @@ class _BaselineResolver:
         self._legacy_cache: dict[bool, tuple[dict | None, str | None]] = {}
 
     def _from_paired_transfer(self, kind: SelectorKind, key: str) -> tuple[dict | None, str | None]:
-        t_events = {
-            ev.get("transfer_id"): ev
-            for ev in (self.target_lin.get("events") or [])
-            if isinstance(ev, dict) and ev.get("type") == "selective_promoted_into" and ev.get("transfer_id")
+        target_events = {
+            event.get("transfer_id"): event
+            for event in (self.target_lin.get("events") or [])
+            if isinstance(event, dict)
+            and event.get("type") == "selective_promoted_into"
+            and event.get("transfer_id")
         }
-        for ev in reversed(self.source_lin.get("events") or []):
-            if not isinstance(ev, dict) or ev.get("type") != "selective_promote":
+        for event in reversed(self.source_lin.get("events") or []):
+            if not isinstance(event, dict) or event.get("type") != "selective_promote":
                 continue
-            if ev.get("into") != self.target:
+            if event.get("into") != self.target:
                 continue
-            tid = ev.get("transfer_id")
-            tev = t_events.get(tid)
-            if not tid or tev is None:
+            transfer_id = event.get("transfer_id")
+            target_event = target_events.get(transfer_id)
+            if not transfer_id or target_event is None:
                 continue
-            if tev.get("from") != self.source or tev.get("target") != self.target:
+            if target_event.get("from") != self.source or target_event.get("target") != self.target:
                 continue
-            if ev.get("chain") != self.edge_chain or tev.get("chain") != self.edge_chain:
+            if event.get("chain") != self.edge_chain or target_event.get("chain") != self.edge_chain:
                 continue
-            s_item = next(
-                (it for it in (ev.get("items") or [])
-                 if isinstance(it, dict) and it.get("kind") == kind and it.get("selector") == key),
+            source_item = next(
+                (
+                    item
+                    for item in (event.get("items") or [])
+                    if isinstance(item, dict) and item.get("kind") == kind and item.get("selector") == key
+                ),
                 None,
             )
-            t_item = next(
-                (it for it in (tev.get("items") or [])
-                 if isinstance(it, dict) and it.get("kind") == kind and it.get("selector") == key),
+            target_item = next(
+                (
+                    item
+                    for item in (target_event.get("items") or [])
+                    if isinstance(item, dict) and item.get("kind") == kind and item.get("selector") == key
+                ),
                 None,
             )
-            if s_item is None or t_item is None:
+            if source_item is None or target_item is None:
                 continue
-            sa, ta = s_item.get("after_target"), t_item.get("after_target")
-            if isinstance(sa, dict) and isinstance(ta, dict) and yamlio.values_equal(sa, ta):
-                return sa, f"transfer:{tid}"
+            source_snapshot, target_snapshot = source_item.get("after_target"), target_item.get("after_target")
+            if (
+                isinstance(source_snapshot, dict)
+                and isinstance(target_snapshot, dict)
+                and yamlio.values_equal(source_snapshot, target_snapshot)
+            ):
+                return source_snapshot, f"transfer:{transfer_id}"
         return None, None
 
     def _from_evidence(self) -> tuple[dict | None, dict | None]:
         if self.base_obj.get("evidence_version") != lineage.EVIDENCE_VERSION:
             return None, None
-        ev = self.base_obj.get("evidence")
-        if not isinstance(ev, dict):
+        evidence = self.base_obj.get("evidence")
+        if not isinstance(evidence, dict):
             return None, None
-        anc = (ev.get("ancestors") or {}).get(self.target)
-        shared = ev.get("shared_rules")
-        if isinstance(anc, dict) and isinstance(shared, dict):
-            return anc, shared
+        ancestor = (evidence.get("ancestors") or {}).get(self.target)
+        shared = evidence.get("shared_rules")
+        if isinstance(ancestor, dict) and isinstance(shared, dict):
+            return ancestor, shared
         return None, None
 
     def _from_legacy(self, need_code: bool) -> tuple[dict | None, str | None]:
@@ -949,22 +1009,22 @@ class _BaselineResolver:
     def config_baseline(self, path: tuple[str, ...]) -> tuple[dict | None, str | None, str | None]:
         """Return ``(state, source_label, error)`` where state is ``{present, value, origin}``."""
         norm = pointer(path)
-        tr, src = self._from_paired_transfer("config", norm)
-        if tr is not None:
-            return tr, src, None
+        transfer_snapshot, src = self._from_paired_transfer("config", norm)
+        if transfer_snapshot is not None:
+            return transfer_snapshot, src, None
         ev_state = None
-        anc, _shared = self._from_evidence()
-        if anc is not None:
-            cfg = lineage.ancestor_config_from_evidence(self.base_obj, anc)
+        ancestor, _shared = self._from_evidence()
+        if ancestor is not None:
+            cfg = lineage.ancestor_config_from_evidence(self.base_obj, ancestor)
             if cfg is not None:
                 val = get_path(cfg, path, MISSING)
-                origins = anc.get("origins") or {}
+                origins = ancestor.get("origins") or {}
                 ev_state = {"present": val is not MISSING, "value": None if val is MISSING else copy.deepcopy(val),
                             "origin": origins.get(norm) if val is not MISSING else None}
         git_state = None
-        rec, err = self._from_legacy(need_code=False)
-        if rec is not None:
-            rcfg = rec["ancestor"]["config"]
+        record, err = self._from_legacy(need_code=False)
+        if record is not None:
+            rcfg = record["ancestor"]["config"]
             rval = get_path(rcfg, path, MISSING)
             if self.target == self.derived.get("parent") and isinstance(self.base_obj.get("config"), dict):
                 bval = get_path(self.base_obj["config"], path, MISSING)
@@ -973,8 +1033,13 @@ class _BaselineResolver:
                         f"reconstructed value at commit {self._commit12()} "
                         "disagrees with recorded baseline.config"
                     )
-            git_state = {"present": rval is not MISSING, "value": None if rval is MISSING else copy.deepcopy(rval),
-                         "origin": (rec["ancestor"].get("origins") or {}).get(norm) if rval is not MISSING else None}
+            git_state = {
+                "present": rval is not MISSING,
+                "value": None if rval is MISSING else copy.deepcopy(rval),
+                "origin": (record["ancestor"].get("origins") or {}).get(norm)
+                if rval is not MISSING
+                else None,
+            }
         state, label, mismatch = self._settle(
             f"config {norm}", git_state, ev_state,
             lambda a, b: a["present"] == b["present"] and yamlio.values_equal(a["value"], b["value"])
@@ -993,31 +1058,37 @@ class _BaselineResolver:
         return None, None, f"missing verified baseline for {self.target!r} ({err})"
 
     def rule_baseline(self, root: str, rule_kind: str, target_rule_name: str) -> tuple[dict | None, str | None, str | None]:
-        tr, src = self._from_paired_transfer("rule", root)
-        if tr is not None:
-            return tr, src, None
+        transfer_snapshot, src = self._from_paired_transfer("rule", root)
+        if transfer_snapshot is not None:
+            return transfer_snapshot, src, None
         ev_state = None
-        anc, shared = self._from_evidence()
-        if anc is not None and shared is not None:
+        ancestor, shared = self._from_evidence()
+        if ancestor is not None and shared is not None:
             if rule_kind == "override":
-                ev_state = {"kind": "override",
-                            "versions": copy.deepcopy((anc.get("rule_versions") or {}).get(root, [])),
-                            "shared": copy.deepcopy(shared.get(root))}
+                ev_state = {
+                    "kind": "override",
+                    "versions": copy.deepcopy((ancestor.get("rule_versions") or {}).get(root, [])),
+                    "shared": copy.deepcopy(shared.get(root)),
+                }
             else:
                 ev_state = {"kind": "added",
-                            "added": copy.deepcopy((anc.get("added_rules") or {}).get(target_rule_name))}
+                            "added": copy.deepcopy((ancestor.get("added_rules") or {}).get(target_rule_name))}
         git_state = None
-        rec, err = self._from_legacy(need_code=True)
-        if rec is not None:
-            r_anc = rec["ancestor"]
-            r_shared = rec["shared_rules"]
+        record, err = self._from_legacy(need_code=True)
+        if record is not None:
+            r_anc = record["ancestor"]
+            r_shared = record["shared_rules"]
             if rule_kind == "override":
-                if root not in r_shared and rec.get("submodule_dirs"):
+                if root not in r_shared and record.get("submodule_dirs"):
                     if ev_state is not None:
                         return ev_state, "derived", None  # the commit cannot show submodule rules
-                    return None, None, (
-                        f"shared rule {root!r} cannot be verified from legacy commit "
-                        f"(submodules present: {', '.join(rec['submodule_dirs'])})"
+                    return (
+                        None,
+                        None,
+                        (
+                            f"shared rule {root!r} cannot be verified from legacy commit "
+                            f"(submodules present: {', '.join(record['submodule_dirs'])})"
+                        ),
                     )
                 git_state = {"kind": "override",
                              "versions": copy.deepcopy((r_anc.get("rule_versions") or {}).get(root, [])),
@@ -1039,28 +1110,28 @@ class _BaselineResolver:
         return None, None, f"missing verified rule baseline for {self.target!r} ({err})"
 
     @staticmethod
-    def _script_state(anc: dict, shared: dict, root: str) -> dict | None:
-        if root in (anc.get("scripts") or {}):
-            return copy.deepcopy(anc["scripts"][root])
+    def _script_state(ancestor: dict, shared: dict, root: str) -> dict | None:
+        if root in (ancestor.get("scripts") or {}):
+            return copy.deepcopy(ancestor["scripts"][root])
         sr = shared.get(root)
         if isinstance(sr, dict) and isinstance(sr.get("script"), dict):
             return {"owner": "shared", **copy.deepcopy(sr["script"])}
         return None
 
     def script_baseline(self, root: str) -> tuple[dict | None, str | None, str | None]:
-        tr, src = self._from_paired_transfer("script", root)
-        if tr is not None:
-            return tr, src, None
+        transfer_snapshot, src = self._from_paired_transfer("script", root)
+        if transfer_snapshot is not None:
+            return transfer_snapshot, src, None
         ev_state = None
         ev_present = False
-        anc, shared = self._from_evidence()
-        if anc is not None and shared is not None:
+        ancestor, shared = self._from_evidence()
+        if ancestor is not None and shared is not None:
             ev_present = True
-            ev_state = self._script_state(anc, shared, root)
+            ev_state = self._script_state(ancestor, shared, root)
         git_state = None
-        rec, err = self._from_legacy(need_code=True)
-        if rec is not None:
-            git_state = self._script_state(rec["ancestor"], rec["shared_rules"], root)
+        record, err = self._from_legacy(need_code=True)
+        if record is not None:
+            git_state = self._script_state(record["ancestor"], record["shared_rules"], root)
             if git_state is None and ev_state is None:
                 return None, None, (
                     f"cannot verify historical script identity for {root!r} from commit {self._commit12()}"
@@ -1116,7 +1187,7 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
             f"Target analysis {target!r} is frozen; selective promotion requires a live ancestor."
         )
     src_chain = chain(project, source)
-    names = [f.name for f in src_chain]
+    names = [analysis_file.name for analysis_file in src_chain]
     if target not in names:
         # Explain frozen boundary or descendant if applicable.
         if src_chain[0].frozen:
@@ -1129,12 +1200,12 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
                     )
                 seen.add(cur)
                 try:
-                    cf = read_analysis(project, cur)
-                    cur = cf.frozen_from if cf.frozen else cf.parent
+                    chain_file = read_analysis(project, cur)
+                    cur = chain_file.frozen_from if chain_file.frozen else chain_file.parent
                 except SnakemoltError:
                     break
         try:
-            t_chain = [f.name for f in chain(project, target)]
+            t_chain = [analysis_file.name for analysis_file in chain(project, target)]
             if source in t_chain:
                 raise SnakemoltError(
                     f"Target {target!r} is a descendant of {source!r}, not an ancestor."
@@ -1148,33 +1219,33 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
         )
     t_idx = names.index(target)
     edge_chain = src_chain[t_idx:]
-    if any(f.frozen for f in edge_chain):
-        frozen_names = [f.name for f in edge_chain if f.frozen]
+    if any(analysis_file.frozen for analysis_file in edge_chain):
+        frozen_names = [analysis_file.name for analysis_file in edge_chain if analysis_file.frozen]
         raise SnakemoltError(
             f"Cannot traverse frozen analysis ({', '.join(frozen_names)}) between {source!r} and {target!r}."
         )
     # Verify every traversed live edge against recorded parentage.
     source_lin: dict | None = None
-    for f in edge_chain[1:]:
-        lf = project.lineage_file(f.name)
-        if not project.exact_exists(lf):
+    for analysis_file in edge_chain[1:]:
+        lineage_path = project.lineage_file(analysis_file.name)
+        if not project.exact_exists(lineage_path):
             raise SnakemoltError(
-                f"Cannot verify live edge {f.parent} -> {f.name}: missing {project.rel(lf)} "
+                f"Cannot verify live edge {analysis_file.parent} -> {analysis_file.name}: missing {project.rel(lineage_path)} "
                 "(only analyses created with 'snakemolt derive' have recorded parentage)."
             )
-        lin = lineage.load(project, f.name)
-        if not isinstance(lin, dict) or lin.get("analysis") != f.name:
+        source_lineage = lineage.load(project, analysis_file.name)
+        if not isinstance(source_lineage, dict) or source_lineage.get("analysis") != analysis_file.name:
             raise SnakemoltError(
-                f"Lineage file {project.rel(lf)} does not match analysis {f.name!r}."
+                f"Lineage file {project.rel(lineage_path)} does not match analysis {analysis_file.name!r}."
             )
-        der = lin.get("derived") or {}
-        if der.get("parent") != f.parent:
+        derivation = source_lineage.get("derived") or {}
+        if derivation.get("parent") != analysis_file.parent:
             raise SnakemoltError(
-                f"Cannot verify live edge {f.parent} -> {f.name}: {project.rel(project.analysis_file(f.name))} "
-                f"sets parent {f.parent!r}, but {project.rel(lf)} records derived parent {der.get('parent')!r}."
+                f"Cannot verify live edge {analysis_file.parent} -> {analysis_file.name}: {project.rel(project.analysis_file(analysis_file.name))} "
+                f"sets parent {analysis_file.parent!r}, but {project.rel(lineage_path)} records derived parent {derivation.get('parent')!r}."
             )
-        if f.name == source:
-            source_lin = lin
+        if analysis_file.name == source:
+            source_lin = source_lineage
     target_lin = lineage.load(project, target) or {}
     return own, target, edge_chain, source_lin or {}, target_lin
 
@@ -1183,9 +1254,9 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
 
 
 def _record_hash(hashes: dict[Path, str | None], path: Path) -> None:
-    p = Path(path)
-    if p not in hashes:
-        hashes[p] = file_digest(p)
+    destination_path = Path(path)
+    if destination_path not in hashes:
+        hashes[destination_path] = file_digest(destination_path)
 
 
 def _check_exact_dest(project: Project, path: Path) -> str | None:
@@ -1232,47 +1303,58 @@ def _compute_unified_diff(project: Project, path: Path, new_val: str | bytes | N
 
 def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePlan:
     """Build a complete, read-only selective promotion plan in memory."""
-    own, target, edge_chain, source_lin, target_lin = _validate_target_and_chain(
-        project, req.source, req.target,
+    source_analysis, target, edge_chain, source_lin, target_lin = _validate_target_and_chain(
+        project,
+        req.source,
+        req.target,
     )
     source = req.source
-    edge_names = [f.name for f in edge_chain]
+    edge_names = [analysis_file.name for analysis_file in edge_chain]
     intermediates = edge_names[1:-1]  # strictly between target and source
     plan = SelectivePlan(
         request=req,
         source=source,
         target=target,
-        source_parent=own.parent,
+        source_parent=source_analysis.parent,
         edge_chain=edge_names,
     )
-    vfs = VirtualFS(project)
+    proposed_files = VirtualFS(project)
     hashes = plan.input_hashes
 
-    cres = resolve(project, source)
-    tres = resolve(project, target)
-    cplan = overrides.plan(project, cres)
-    tplan = overrides.plan(project, tres)
-    if cplan.problems:
-        plan.blocked += [f"{source}'s rule overrides: {x}" for x in cplan.problems]
-    if tplan.problems:
-        plan.blocked += [f"{target}'s rule overrides: {x}" for x in tplan.problems]
+    resolved_source = resolve(project, source)
+    resolved_target = resolve(project, target)
+    source_plan = overrides.plan(project, resolved_source)
+    target_plan = overrides.plan(project, resolved_target)
+    if source_plan.problems:
+        plan.blocked += [f"{source}'s rule overrides: {problem}" for problem in source_plan.problems]
+    if target_plan.problems:
+        plan.blocked += [f"{target}'s rule overrides: {problem}" for problem in target_plan.problems]
 
-    for p in (*files_read_by(project, cres), *files_read_by(project, tres),
-              *(project.lineage_file(n) for n in edge_names),
-              *schema.schema_files(project)):
-        _record_hash(hashes, p)
+    for input_path in (
+        *files_read_by(project, resolved_source),
+        *files_read_by(project, resolved_target),
+        *(project.lineage_file(analysis_name) for analysis_name in edge_names),
+        *schema.schema_files(project),
+    ):
+        _record_hash(hashes, input_path)
 
     try:
-        c_own_scripts = scripts.load_manifest(project, source)
-        t_own_scripts = scripts.load_manifest(project, target)
-        c_eff_scripts = scripts.resolve_bindings(project, cres)
-        t_eff_scripts = scripts.resolve_bindings(project, tres)
+        source_manifest = scripts.load_manifest(project, source)
+        target_manifest = scripts.load_manifest(project, target)
+        source_bindings = scripts.resolve_bindings(project, resolved_source)
+        target_bindings = scripts.resolve_bindings(project, resolved_target)
     except SnakemoltError as e:
         plan.blocked.append(str(e))
-        c_own_scripts, t_own_scripts, c_eff_scripts, t_eff_scripts = {}, {}, {}, {}
+        source_manifest, target_manifest, source_bindings, target_bindings = {}, {}, {}, {}
 
-    plan.blocked += [f"{source}'s private scripts: {x}" for x in scripts.check_supersedes_compat(cplan, c_eff_scripts, cres)]
-    plan.blocked += [f"{target}'s private scripts: {x}" for x in scripts.check_supersedes_compat(tplan, t_eff_scripts, tres)]
+    plan.blocked += [
+        f"{source}'s private scripts: {problem}"
+        for problem in scripts.check_supersedes_compat(source_plan, source_bindings, resolved_source)
+    ]
+    plan.blocked += [
+        f"{target}'s private scripts: {problem}"
+        for problem in scripts.check_supersedes_compat(target_plan, target_bindings, resolved_target)
+    ]
 
     shared_catalog, shared_ambiguous = scripts.shared_rules_catalog(project)
     shared_evidence_now = scripts.shared_rules_evidence(project)
@@ -1283,55 +1365,65 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
 
     baselines = _BaselineResolver(project, source, target, edge_names, source_lin, target_lin)
 
-    scfg_path = project.analysis_file(source)
-    tcfg_path = project.analysis_file(target)
-    sraw = yamlio.load(scfg_path)
-    traw = yamlio.load(tcfg_path)
-    pre_existing_empty = _empty_map_paths(sraw)
+    source_config_path = project.analysis_file(source)
+    target_config_path = project.analysis_file(target)
+    source_config = yamlio.load(source_config_path)
+    target_config = yamlio.load(target_config_path)
+    pre_existing_empty = _empty_map_paths(source_config)
 
-    srules_path = project.rules_file(source)
-    trules_path = project.rules_file(target)
-    srules_text = srules_path.read_text() if srules_path.is_file() else ""
-    trules_text = trules_path.read_text() if trules_path.is_file() else ""
-    s_copied = overrides.copied_ranges(srules_text) if srules_text else []
+    source_rules_path = project.rules_file(source)
+    target_rules_path = project.rules_file(target)
+    source_rules_text = source_rules_path.read_text() if source_rules_path.is_file() else ""
+    target_rules_text = target_rules_path.read_text() if target_rules_path.is_file() else ""
+    copied_ranges = overrides.copied_ranges(source_rules_text) if source_rules_text else []
 
     from .lifecycle import known_rules
 
     all_known_shared = known_rules(project) | set(shared_catalog)
-    target_defined = {v.name for vs in tplan.versions.values() for v in vs} | {r for r, _, _ in tplan.new_rules}
+    target_defined = {version.name for versions in target_plan.versions.values() for version in versions} | {
+        rule_name for rule_name, _, _ in target_plan.new_rules
+    }
 
     # --- 1. Resolve each selector & run baseline 3-way check ------------------------------
     seen_canon_rules: dict[str, str] = {}
     seen_canon_scripts: dict[str, str] = {}
 
-    for sel in req.selectors:
-        if sel.kind == "config":
-            assert sel.path is not None
-            path = sel.path
-            norm = sel.key
-            kind_res, val, detail_ptr = _config_lookup_detail(own.data, path)
+    for selector in req.selectors:
+        if selector.kind == "config":
+            assert selector.path is not None
+            path = selector.path
+            norm = selector.key
+            kind_res, val, detail_ptr = _config_lookup_detail(source_analysis.data, path)
             if kind_res == "list_index":
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked",
-                    f"Config pointer {norm!r} indexes into a list at {detail_ptr!r}; select the whole list instead.",
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"Config pointer {norm!r} indexes into a list at {detail_ptr!r}; select the whole list instead.",
+                    )
+                )
                 continue
             if kind_res == "scalar_parent":
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked",
-                    f"Config pointer {norm!r} cannot descend through non-mapping value at {detail_ptr!r} in {source}.",
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"Config pointer {norm!r} cannot descend through non-mapping value at {detail_ptr!r} in {source}.",
+                    )
+                )
                 continue
             if kind_res == "missing":
-                eff_kind, _ev, eff_ptr = _config_lookup_detail(cres.config, path)
+                eff_kind, _ev, eff_ptr = _config_lookup_detail(resolved_source.config, path)
                 if eff_kind == "list_index":
                     msg = f"Config pointer {norm!r} indexes into a list at {eff_ptr!r}; select the whole list instead."
                 elif eff_kind == "found":
-                    origin = cres.origins.get(path, "an ancestor or defaults")
+                    origin = resolved_source.origins.get(path, "an ancestor or defaults")
                     msg = f"Config pointer {norm!r} is inherited ({origin}), not explicitly owned by {source}."
                 else:
                     msg = f"Config pointer {norm!r} is not set in {source}."
-                plan.units.append(UnitPlan(sel, norm, "blocked", msg))
+                plan.units.append(UnitPlan(selector, norm, "blocked", msg))
                 continue
             if isinstance(val, dict):
                 leaves = sorted(pointer(path + lp) for lp, _ in _leaves(val))
@@ -1342,878 +1434,1203 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     )
                 else:
                     msg = f"Config pointer {norm!r} addresses an empty mapping with no eligible leaf pointers."
-                plan.units.append(UnitPlan(sel, norm, "blocked", msg))
+                plan.units.append(UnitPlan(selector, norm, "blocked", msg))
                 continue
 
             # Shape-change checks on target delta and effective target config.
             shape_err = None
-            for i in range(len(path) - 1):
-                pref = path[: i + 1]
-                rv = get_path(traw, pref, MISSING)
-                ev = get_path(tres.config, pref, MISSING)
-                if (rv is not MISSING and not isinstance(rv, dict)) or (ev is not MISSING and not isinstance(ev, dict)):
-                    shape_err = (
-                        f"Promoting {norm!r} would replace non-mapping value at {pointer(pref)!r} in {target}."
-                    )
+            for segment_index in range(len(path) - 1):
+                prefix = path[: segment_index + 1]
+                raw_value = get_path(target_config, prefix, MISSING)
+                effective_value = get_path(resolved_target.config, prefix, MISSING)
+                if (raw_value is not MISSING and not isinstance(raw_value, dict)) or (
+                    effective_value is not MISSING and not isinstance(effective_value, dict)
+                ):
+                    shape_err = f"Promoting {norm!r} would replace non-mapping value at {pointer(prefix)!r} in {target}."
                     break
             if shape_err is None:
-                cur_raw = get_path(traw, path, MISSING)
-                cur_eff = get_path(tres.config, path, MISSING)
+                cur_raw = get_path(target_config, path, MISSING)
+                cur_eff = get_path(resolved_target.config, path, MISSING)
                 if isinstance(cur_raw, dict) or isinstance(cur_eff, dict):
                     shape_err = (
                         f"Promoting {norm!r} would replace mapping at {norm!r} in {target} with a non-mapping value."
                     )
             if shape_err is not None:
-                plan.units.append(UnitPlan(sel, norm, "blocked", shape_err, config_path=path))
+                plan.units.append(UnitPlan(selector, norm, "blocked", shape_err, config_path=path))
                 continue
 
-            now_val = get_path(tres.config, path, MISSING)
-            now_origin = tres.origins.get(path) if now_val is not MISSING else None
+            now_val = get_path(resolved_target.config, path, MISSING)
+            now_origin = resolved_target.origins.get(path) if now_val is not MISSING else None
             now_state = {
                 "present": now_val is not MISSING,
                 "value": None if now_val is MISSING else copy.deepcopy(now_val),
                 "origin": now_origin,
             }
             if now_val is not MISSING and yamlio.values_equal(val, now_val):
-                plan.units.append(UnitPlan(
-                    sel, norm, "redundant",
-                    f"{target} already has {norm} = {_show(val)}; leaving {source}'s local pin untouched.",
-                    config_path=path, source_value=val, target_before=now_val, target_before_origin=now_origin,
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "redundant",
+                        f"{target} already has {norm} = {_show(val)}; leaving {source}'s local pin untouched.",
+                        config_path=path,
+                        source_value=val,
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                    )
+                )
                 continue
 
             bstate, bsrc, berr = baselines.config_baseline(path)
             if bstate is None:
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked", f"{norm}: {berr}", config_path=path,
-                    source_value=val, target_before=now_val, target_before_origin=now_origin,
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"{norm}: {berr}",
+                        config_path=path,
+                        source_value=val,
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                    )
+                )
                 continue
             b_val = bstate["value"] if bstate.get("present") else MISSING
             b_origin = bstate.get("origin")
             val_same = yamlio.values_equal(now_val, b_val)
             origin_same = (b_origin is None) or (now_origin == b_origin)
             if val_same and origin_same:
-                plan.units.append(UnitPlan(
-                    sel, norm, "move",
-                    baseline_source=bsrc,
-                    config_path=path,
-                    source_value=copy.deepcopy(val),
-                    target_before=now_val,
-                    target_before_origin=now_origin,
-                    base_value=b_val,
-                    base_origin=b_origin,
-                    before_target_state=now_state,
-                    after_target_state={"present": True, "value": copy.deepcopy(val), "origin": f"analysis:{target}"},
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "move",
+                        baseline_source=bsrc,
+                        config_path=path,
+                        source_value=copy.deepcopy(val),
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                        base_value=b_val,
+                        base_origin=b_origin,
+                        before_target_state=now_state,
+                        after_target_state={
+                            "present": True,
+                            "value": copy.deepcopy(val),
+                            "origin": f"analysis:{target}",
+                        },
+                    )
+                )
             elif val_same and not origin_same:
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked",
-                    f"Conflict at {norm}: ownership in {target} changed from {b_origin!r} to {now_origin!r} "
-                    f"since baseline ({bsrc}) even though value stayed {_show(now_val)}.",
-                    baseline_source=bsrc, config_path=path,
-                    source_value=val, target_before=now_val, target_before_origin=now_origin,
-                    base_value=b_val, base_origin=b_origin,
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"Conflict at {norm}: ownership in {target} changed from {b_origin!r} to {now_origin!r} "
+                        f"since baseline ({bsrc}) even though value stayed {_show(now_val)}.",
+                        baseline_source=bsrc,
+                        config_path=path,
+                        source_value=val,
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                        base_value=b_val,
+                        base_origin=b_origin,
+                    )
+                )
             elif yamlio.values_equal(val, b_val):
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked",
-                    f"Stale reversal at {norm}: {source} has baseline value {_show(val)}, while {target} "
-                    f"changed it to {_show(now_val)} (since {bsrc}).",
-                    baseline_source=bsrc, config_path=path,
-                    source_value=val, target_before=now_val, target_before_origin=now_origin,
-                    base_value=b_val, base_origin=b_origin,
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"Stale reversal at {norm}: {source} has baseline value {_show(val)}, while {target} "
+                        f"changed it to {_show(now_val)} (since {bsrc}).",
+                        baseline_source=bsrc,
+                        config_path=path,
+                        source_value=val,
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                        base_value=b_val,
+                        base_origin=b_origin,
+                    )
+                )
             else:
-                plan.units.append(UnitPlan(
-                    sel, norm, "blocked",
-                    f"Conflict at {norm}: baseline {_show(b_val)} ({bsrc}), {target} now {_show(now_val)}, "
-                    f"{source} proposes {_show(val)}.",
-                    baseline_source=bsrc, config_path=path,
-                    source_value=val, target_before=now_val, target_before_origin=now_origin,
-                    base_value=b_val, base_origin=b_origin,
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        norm,
+                        "blocked",
+                        f"Conflict at {norm}: baseline {_show(b_val)} ({bsrc}), {target} now {_show(now_val)}, "
+                        f"{source} proposes {_show(val)}.",
+                        baseline_source=bsrc,
+                        config_path=path,
+                        source_value=val,
+                        target_before=now_val,
+                        target_before_origin=now_origin,
+                        base_value=b_val,
+                        base_origin=b_origin,
+                    )
+                )
 
-        elif sel.kind == "rule":
-            raw = sel.raw
+        elif selector.kind == "rule":
+            raw = selector.raw
             # Match owned override versions first.
             matched_root = None
             matched_versions: list[overrides.Version] = []
-            for root, vs in cplan.versions.items():
-                if raw == root or any(v.name == raw for v in vs):
+            for root, versions in source_plan.versions.items():
+                if raw == root or any(version.name == raw for version in versions):
                     matched_root = root
-                    matched_versions = list(vs)
+                    matched_versions = list(versions)
                     break
-            matched_added = [entry for entry in cplan.new_rules if entry[0] == raw]
+            matched_added = [entry for entry in source_plan.new_rules if entry[0] == raw]
 
             if matched_root is not None:
                 if matched_root in seen_canon_rules:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Duplicate rule selector {raw!r}: already selected as {seen_canon_rules[matched_root]!r}.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Duplicate rule selector {raw!r}: already selected as {seen_canon_rules[matched_root]!r}.",
+                        )
+                    )
                     continue
                 seen_canon_rules[matched_root] = raw
-                own_vs = [v for v in matched_versions if v.analysis == source]
-                if not own_vs:
-                    owners = sorted({v.analysis for v in matched_versions})
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {raw!r} is inherited from {', '.join(owners)}, not owned by {source}.",
-                    ))
+                source_versions = [version for version in matched_versions if version.analysis == source]
+                if not source_versions:
+                    owners = sorted({version.analysis for version in matched_versions})
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {raw!r} is inherited from {', '.join(owners)}, not owned by {source}.",
+                        )
+                    )
                     continue
-                if len(own_vs) > 1:
-                    locs = ", ".join(f"{project.rel(v.file)}:{v.line}" for v in own_vs)
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Ambiguous ownership of rule {matched_root!r} in {source}: multiple overrides ({locs}).",
-                    ))
+                if len(source_versions) > 1:
+                    locs = ", ".join(f"{project.rel(version.file)}:{version.line}" for version in source_versions)
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Ambiguous ownership of rule {matched_root!r} in {source}: multiple overrides ({locs}).",
+                        )
+                    )
                     continue
-                sv = own_vs[0]
-                if sv.copied:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {sv.name!r} ({project.rel(sv.file)}:{sv.line}) is inside a copied frozen block, not owned by {source}.",
-                    ))
+                source_version = source_versions[0]
+                if source_version.copied:
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {source_version.name!r} ({project.rel(source_version.file)}:{source_version.line}) is inside a copied frozen block, not owned by {source}.",
+                        )
+                    )
                     continue
-                if sv.file != srules_path or not srules_text:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {sv.name!r} is not defined in {project.rel(srules_path)}.",
-                    ))
+                if source_version.file != source_rules_path or not source_rules_text:
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {source_version.name!r} is not defined in {project.rel(source_rules_path)}.",
+                        )
+                    )
                     continue
-                if not sv.name.endswith(f"_{source}"):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {sv.name!r} ({project.rel(sv.file)}:{sv.line}) does not end with '_{source}'.",
-                    ))
+                if not source_version.name.endswith(f"_{source}"):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {source_version.name!r} ({project.rel(source_version.file)}:{source_version.line}) does not end with '_{source}'.",
+                        )
+                    )
                     continue
-                new_name = sv.name[: -len(source)] + target
-                s_lines = srules_text.splitlines()
-                if len(s_lines[sv.line - 1]) - len(s_lines[sv.line - 1].lstrip()) != 0:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {sv.name!r} ({project.rel(sv.file)}:{sv.line}) is indented/conditional and cannot be safely extracted.",
-                    ))
+                new_name = source_version.name[: -len(source)] + target
+                s_lines = source_rules_text.splitlines()
+                if len(s_lines[source_version.line - 1]) - len(s_lines[source_version.line - 1].lstrip()) != 0:
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {source_version.name!r} ({project.rel(source_version.file)}:{source_version.line}) is indented/conditional and cannot be safely extracted.",
+                        )
+                    )
                     continue
                 try:
-                    span = extract_declaration(srules_text, sv.line)
+                    span = extract_declaration(source_rules_text, source_version.line)
                 except SnakemoltError as e:
-                    plan.units.append(UnitPlan(sel, matched_root, "blocked", f"{project.rel(sv.file)}:{sv.line}: {e}"))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"{project.rel(source_version.file)}:{source_version.line}: {e}",
+                        )
+                    )
                     continue
-                if any(not (span.end_line - 1 < a or span.start_line > b) for a, b in s_copied):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Rule {sv.name!r} ({project.rel(sv.file)}:{sv.line}) overlaps a copied frozen block.",
-                    ))
+                if any(
+                    not (span.end_line - 1 < start_line or span.start_line > end_line)
+                    for start_line, end_line in copied_ranges
+                ):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Rule {source_version.name!r} ({project.rel(source_version.file)}:{source_version.line}) overlaps a copied frozen block.",
+                        )
+                    )
                     continue
 
                 # Check target-side ownership and visibility.
-                t_own_vs = [v for v in tplan.versions.get(matched_root, []) if v.analysis == target and not v.copied]
-                t_copied_vs = [v for v in tplan.versions.get(matched_root, []) if v.analysis == target and v.copied]
-                t_visible = tplan.newest(matched_root)
+                target_versions = [
+                    version
+                    for version in target_plan.versions.get(matched_root, [])
+                    if version.analysis == target and not version.copied
+                ]
+                copied_versions = [
+                    version
+                    for version in target_plan.versions.get(matched_root, [])
+                    if version.analysis == target and version.copied
+                ]
+                t_visible = target_plan.newest(matched_root)
                 merged_body: str | None = None
                 target_span: DeclSpan | None = None
                 merged_into_target = False
-                if new_name in all_known_shared or any(r == new_name for r, _, _ in tplan.new_rules):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Renaming {sv.name!r} to {new_name!r} collides with an existing rule {new_name!r}.",
-                    ))
+                if new_name in all_known_shared or any(
+                    rule_name == new_name for rule_name, _, _ in target_plan.new_rules
+                ):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Renaming {source_version.name!r} to {new_name!r} collides with an existing rule {new_name!r}.",
+                        )
+                    )
                     continue
-                if len(t_own_vs) > 1:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Target {target!r} has multiple owned overrides of {matched_root!r}; cannot merge automatically.",
-                    ))
+                if len(target_versions) > 1:
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Target {target!r} has multiple owned overrides of {matched_root!r}; cannot merge automatically.",
+                        )
+                    )
                     continue
-                if t_own_vs:
-                    tv = t_own_vs[0]
-                    if sv.extends != tv.name:
-                        plan.units.append(UnitPlan(
-                            sel, matched_root, "blocked",
-                            f"{sv.name!r} extends {sv.extends!r}, not {target}'s owned {tv.name!r} "
-                            f"({project.rel(tv.file)}:{tv.line}); reconcile and merge by hand.",
-                        ))
+                if target_versions:
+                    target_version = target_versions[0]
+                    if source_version.extends != target_version.name:
+                        plan.units.append(
+                            UnitPlan(
+                                selector,
+                                matched_root,
+                                "blocked",
+                                f"{source_version.name!r} extends {source_version.extends!r}, not {target}'s owned {target_version.name!r} "
+                                f"({project.rel(target_version.file)}:{target_version.line}); reconcile and merge by hand.",
+                            )
+                        )
                         continue
                     try:
-                        target_span = extract_declaration(trules_text, tv.line)
+                        target_span = extract_declaration(target_rules_text, target_version.line)
                     except SnakemoltError as e:
-                        plan.units.append(UnitPlan(sel, matched_root, "blocked", f"{project.rel(tv.file)}:{tv.line}: {e}"))
+                        plan.units.append(
+                            UnitPlan(
+                                selector,
+                                matched_root,
+                                "blocked",
+                                f"{project.rel(target_version.file)}:{target_version.line}: {e}",
+                            )
+                        )
                         continue
                     merged_body = merge_with_blocks(target_span.body_text, span.body_text)
                     if merged_body is None:
-                        plan.units.append(UnitPlan(
-                            sel, matched_root, "blocked",
-                            f"Cannot safely merge stacked 'with:' block {sv.name!r} ({project.rel(sv.file)}:{sv.line}) "
-                            f"into {tv.name!r} ({project.rel(tv.file)}:{tv.line}). Copy the desired directive into "
-                            f"{tv.name!r} manually, remove {sv.name!r}, commit, and retry.",
-                        ))
+                        plan.units.append(
+                            UnitPlan(
+                                selector,
+                                matched_root,
+                                "blocked",
+                                f"Cannot safely merge stacked 'with:' block {source_version.name!r} ({project.rel(source_version.file)}:{source_version.line}) "
+                                f"into {target_version.name!r} ({project.rel(target_version.file)}:{target_version.line}). Copy the desired directive into "
+                                f"{target_version.name!r} manually, remove {source_version.name!r}, commit, and retry.",
+                            )
+                        )
                         continue
                     # Check if redundant (merged equals target's existing normalized directives).
                     if _parse_with_directives(merged_body) is not None and (
                         overrides.fingerprint(merged_body) == overrides.fingerprint(target_span.body_text)
                         or _normalize_with_for_eq(merged_body) == _normalize_with_for_eq(target_span.body_text)
                     ):
-                        plan.units.append(UnitPlan(
-                            sel, matched_root, "redundant",
-                            f"{target}'s {tv.name!r} already has the same directives as {sv.name!r}; keeping local pin in {source}.",
-                            rule_kind="override", old_name=sv.name, new_name=new_name,
-                        ))
+                        plan.units.append(
+                            UnitPlan(
+                                selector,
+                                matched_root,
+                                "redundant",
+                                f"{target}'s {target_version.name!r} already has the same directives as {source_version.name!r}; keeping local pin in {source}.",
+                                rule_kind="override",
+                                old_name=source_version.name,
+                                new_name=new_name,
+                            )
+                        )
                         continue
                     merged_into_target = True
                 else:
-                    if new_name in target_defined or any(v.name == new_name for v in t_copied_vs):
-                        plan.units.append(UnitPlan(
-                            sel, matched_root, "blocked",
-                            f"Renaming {sv.name!r} to {new_name!r} collides with an existing rule {new_name!r} in {target}'s chain.",
-                        ))
+                    if new_name in target_defined or any(version.name == new_name for version in copied_versions):
+                        plan.units.append(
+                            UnitPlan(
+                                selector,
+                                matched_root,
+                                "blocked",
+                                f"Renaming {source_version.name!r} to {new_name!r} collides with an existing rule {new_name!r} in {target}'s chain.",
+                            )
+                        )
                         continue
-                    if sv.extends != t_visible:
-                        if not (sv.extends in ([v.name for v in tplan.versions.get(matched_root, [])] + [matched_root])
-                                and sv.supersedes == t_visible):
+                    if source_version.extends != t_visible:
+                        if not (
+                            source_version.extends
+                            in (
+                                [version.name for version in target_plan.versions.get(matched_root, [])]
+                                + [matched_root]
+                            )
+                            and source_version.supersedes == t_visible
+                        ):
                             ext_owner = next(
-                                (v.analysis for v in matched_versions if v.name == sv.extends), None,
+                                (
+                                    version.analysis
+                                    for version in matched_versions
+                                    if version.name == source_version.extends
+                                ),
+                                None,
                             )
                             if ext_owner in intermediates:
                                 msg = (
-                                    f"{sv.name!r} extends {ext_owner}-only version {sv.extends!r}, which is not "
+                                    f"{source_version.name!r} extends {ext_owner}-only version {source_version.extends!r}, which is not "
                                     f"visible at {target!r} (visible: {t_visible!r}). Promote {ext_owner}'s version "
-                                    f"first or rebase {sv.name!r} manually."
+                                    f"first or rebase {source_version.name!r} manually."
                                 )
                             else:
                                 msg = (
-                                    f"{sv.name!r} extends {sv.extends!r}, which does not match the version visible "
+                                    f"{source_version.name!r} extends {source_version.extends!r}, which does not match the version visible "
                                     f"at {target!r} ({t_visible!r})."
                                 )
-                            plan.units.append(UnitPlan(sel, matched_root, "blocked", msg))
+                            plan.units.append(UnitPlan(selector, matched_root, "blocked", msg))
                             continue
 
                 # Check target rule baseline.
-                tvblocks = overrides.version_blocks(tplan)
+                tvblocks = overrides.version_blocks(target_plan)
                 now_versions = [
-                    [v.name, v.analysis, overrides.fingerprint(txt)]
-                    for v, (_vn, txt) in zip(tplan.versions.get(matched_root, []), tvblocks.get(matched_root, []))
+                    [version.name, version.analysis, overrides.fingerprint(txt)]
+                    for version, (_vn, txt) in zip(
+                        target_plan.versions.get(matched_root, []), tvblocks.get(matched_root, [])
+                    )
                 ]
                 now_shared = shared_evidence_now.get(matched_root)
                 now_state = {"kind": "override", "versions": now_versions, "shared": now_shared}
                 bstate, bsrc, berr = baselines.rule_baseline(matched_root, "override", new_name)
                 if bstate is None:
-                    plan.units.append(UnitPlan(sel, matched_root, "blocked", f"rule {matched_root}: {berr}"))
+                    plan.units.append(UnitPlan(selector, matched_root, "blocked", f"rule {matched_root}: {berr}"))
                     continue
                 if matched_root in shared_ambiguous:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Shared rule {matched_root!r} is defined ambiguously in multiple workflow files.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Shared rule {matched_root!r} is defined ambiguously in multiple workflow files.",
+                        )
+                    )
                     continue
                 if bstate.get("shared") is None and now_shared is not None:
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Conflict on rule {matched_root!r}: no baseline identity recorded for shared rule {matched_root!r}.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Conflict on rule {matched_root!r}: no baseline identity recorded for shared rule {matched_root!r}.",
+                        )
+                    )
                     continue
                 if not yamlio.values_equal(bstate.get("versions"), now_versions):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Conflict on rule {matched_root!r}: {target}'s override chain changed since baseline ({bsrc}) "
-                        f"from {bstate.get('versions')} to {now_versions}.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Conflict on rule {matched_root!r}: {target}'s override chain changed since baseline ({bsrc}) "
+                            f"from {bstate.get('versions')} to {now_versions}.",
+                        )
+                    )
                     continue
                 if not yamlio.values_equal(
                     (bstate.get("shared") or {}).get("fingerprint"),
                     (now_shared or {}).get("fingerprint"),
                 ):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Conflict on rule {matched_root!r}: shared rule {matched_root!r} changed since baseline ({bsrc}).",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Conflict on rule {matched_root!r}: shared rule {matched_root!r} changed since baseline ({bsrc}).",
+                        )
+                    )
                     continue
                 if (bstate.get("shared") or {}).get("file") != (now_shared or {}).get("file"):
-                    plan.units.append(UnitPlan(
-                        sel, matched_root, "blocked",
-                        f"Conflict on rule {matched_root!r}: shared rule file moved from "
-                        f"{(bstate.get('shared') or {}).get('file')!r} to {(now_shared or {}).get('file')!r} since baseline ({bsrc}).",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            matched_root,
+                            "blocked",
+                            f"Conflict on rule {matched_root!r}: shared rule file moved from "
+                            f"{(bstate.get('shared') or {}).get('file')!r} to {(now_shared or {}).get('file')!r} since baseline ({bsrc}).",
+                        )
+                    )
                     continue
 
                 if matched_root in shared_catalog:
                     plan.clean_extra.append(project.root / shared_catalog[matched_root].rel)
-                plan.renames[sv.name] = new_name
-                plan.units.append(UnitPlan(
-                    sel, matched_root, "move",
-                    baseline_source=bsrc,
-                    rule_kind="override",
-                    old_name=sv.name,
-                    new_name=new_name,
-                    merged_into_target=merged_into_target,
-                    span=span,
-                    target_span=target_span,
-                    merged_body=merged_body,
-                    before_target_state=now_state,
-                ))
+                plan.renames[source_version.name] = new_name
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        matched_root,
+                        "move",
+                        baseline_source=bsrc,
+                        rule_kind="override",
+                        old_name=source_version.name,
+                        new_name=new_name,
+                        merged_into_target=merged_into_target,
+                        span=span,
+                        target_span=target_span,
+                        merged_body=merged_body,
+                        before_target_state=now_state,
+                    )
+                )
 
             elif matched_added:
                 if raw in seen_canon_rules:
-                    plan.units.append(UnitPlan(sel, raw, "blocked", f"Duplicate rule selector {raw!r}."))
+                    plan.units.append(UnitPlan(selector, raw, "blocked", f"Duplicate rule selector {raw!r}."))
                     continue
                 seen_canon_rules[raw] = raw
                 if len(matched_added) > 1:
-                    plan.units.append(UnitPlan(sel, raw, "blocked", f"Ambiguous added rule {raw!r}."))
+                    plan.units.append(UnitPlan(selector, raw, "blocked", f"Ambiguous added rule {raw!r}."))
                     continue
                 rname, ranalysis, rfile = matched_added[0]
                 if ranalysis != source:
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked", f"Rule {rname!r} is inherited from {ranalysis}, not owned by {source}.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Rule {rname!r} is inherited from {ranalysis}, not owned by {source}.",
+                        )
+                    )
                     continue
-                rline = cplan.lines[rname]
-                if any(a <= rline <= b for a, b in s_copied):
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is inside a copied frozen block, not owned by {source}.",
-                    ))
+                rline = source_plan.lines[rname]
+                if any(start_line <= rline <= end_line for start_line, end_line in copied_ranges):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is inside a copied frozen block, not owned by {source}.",
+                        )
+                    )
                     continue
                 if not rname.endswith(f"_{source}"):
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Rule {rname!r} ({project.rel(rfile)}:{rline}) does not end with '_{source}'.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) does not end with '_{source}'.",
+                        )
+                    )
                     continue
-                s_lines = srules_text.splitlines()
+                s_lines = source_rules_text.splitlines()
                 if len(s_lines[rline - 1]) - len(s_lines[rline - 1].lstrip()) != 0:
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is indented/conditional and cannot be safely extracted.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is indented/conditional and cannot be safely extracted.",
+                        )
+                    )
                     continue
                 try:
-                    span = extract_declaration(srules_text, rline)
+                    span = extract_declaration(source_rules_text, rline)
                 except SnakemoltError as e:
-                    plan.units.append(UnitPlan(sel, raw, "blocked", f"{project.rel(rfile)}:{rline}: {e}"))
+                    plan.units.append(UnitPlan(selector, raw, "blocked", f"{project.rel(rfile)}:{rline}: {e}"))
                     continue
-                if any(not (span.end_line - 1 < a or span.start_line > b) for a, b in s_copied):
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Rule {rname!r} ({project.rel(rfile)}:{rline}) overlaps a copied frozen block.",
-                    ))
+                if any(
+                    not (span.end_line - 1 < start_line or span.start_line > end_line)
+                    for start_line, end_line in copied_ranges
+                ):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) overlaps a copied frozen block.",
+                        )
+                    )
                     continue
-                if rname in c_own_scripts:
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Added rule {rname!r} has a private script binding in {source}; renaming it on promotion "
-                        "is not supported automatically.",
-                    ))
+                if rname in source_manifest:
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Added rule {rname!r} has a private script binding in {source}; renaming it on promotion "
+                            "is not supported automatically.",
+                        )
+                    )
                     continue
                 new_name = rname[: -len(source)] + target
                 # Check if target already owns an identical added rule.
-                t_added = next((e for e in tplan.new_rules if e[0] == new_name), None)
+                t_added = next((e for e in target_plan.new_rules if e[0] == new_name), None)
                 if t_added is not None:
-                    if t_added[1] == target and trules_text:
-                        t_blk = overrides.block_text(trules_text, tplan.lines[new_name])
+                    if t_added[1] == target and target_rules_text:
+                        t_blk = overrides.block_text(target_rules_text, target_plan.lines[new_name])
                         if _rename(span.body_text, {rname: new_name}) == t_blk:
-                            plan.units.append(UnitPlan(
-                                sel, raw, "redundant",
-                                f"{target} already defines identical rule {new_name!r}; keeping local pin in {source}.",
-                                rule_kind="added", old_name=rname, new_name=new_name,
-                            ))
+                            plan.units.append(
+                                UnitPlan(
+                                    selector,
+                                    raw,
+                                    "redundant",
+                                    f"{target} already defines identical rule {new_name!r}; keeping local pin in {source}.",
+                                    rule_kind="added",
+                                    old_name=rname,
+                                    new_name=new_name,
+                                )
+                            )
                             continue
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r} (owned by {t_added[1]}).",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r} (owned by {t_added[1]}).",
+                        )
+                    )
                     continue
                 if new_name in all_known_shared or new_name in target_defined:
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r}.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r}.",
+                        )
+                    )
                     continue
                 bstate, bsrc, berr = baselines.rule_baseline(raw, "added", new_name)
                 if bstate is None:
-                    plan.units.append(UnitPlan(sel, raw, "blocked", f"rule {raw}: {berr}"))
+                    plan.units.append(UnitPlan(selector, raw, "blocked", f"rule {raw}: {berr}"))
                     continue
                 if bstate.get("added") is not None:
-                    plan.units.append(UnitPlan(
-                        sel, raw, "blocked",
-                        f"Conflict on rule {raw!r}: {target} had {new_name!r} at baseline ({bsrc}) and removed it.",
-                    ))
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            raw,
+                            "blocked",
+                            f"Conflict on rule {raw!r}: {target} had {new_name!r} at baseline ({bsrc}) and removed it.",
+                        )
+                    )
                     continue
                 plan.renames[rname] = new_name
-                plan.units.append(UnitPlan(
-                    sel, raw, "move",
-                    baseline_source=bsrc,
-                    rule_kind="added",
-                    old_name=rname,
-                    new_name=new_name,
-                    span=span,
-                    before_target_state={"kind": "added", "added": None},
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        raw,
+                        "move",
+                        baseline_source=bsrc,
+                        rule_kind="added",
+                        old_name=rname,
+                        new_name=new_name,
+                        span=span,
+                        before_target_state={"kind": "added", "added": None},
+                    )
+                )
             else:
-                plan.units.append(UnitPlan(
-                    sel, raw, "blocked",
-                    f"Unknown rule {raw!r}: not owned by {source}.",
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        raw,
+                        "blocked",
+                        f"Unknown rule {raw!r}: not owned by {source}.",
+                    )
+                )
 
-        elif sel.kind == "script":
-            root = cplan.root_of(sel.raw)
+        elif selector.kind == "script":
+            root = source_plan.root_of(selector.raw)
             if root in seen_canon_scripts:
-                plan.units.append(UnitPlan(
-                    sel, root, "blocked",
-                    f"Duplicate script selector {sel.raw!r}: already selected as {seen_canon_scripts[root]!r}.",
-                ))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        root,
+                        "blocked",
+                        f"Duplicate script selector {selector.raw!r}: already selected as {seen_canon_scripts[root]!r}.",
+                    )
+                )
                 continue
-            seen_canon_scripts[root] = sel.raw
-            if root not in c_own_scripts:
-                if root in c_eff_scripts:
+            seen_canon_scripts[root] = selector.raw
+            if root not in source_manifest:
+                if root in source_bindings:
                     msg = (
-                        f"Private script for {root!r} is inherited from {c_eff_scripts[root].owner}, "
+                        f"Private script for {root!r} is inherited from {source_bindings[root].owner}, "
                         f"not owned by {source}."
                     )
                 else:
                     msg = f"{source} has no private script binding for {root!r}."
-                plan.units.append(UnitPlan(sel, root, "blocked", msg))
+                plan.units.append(UnitPlan(selector, root, "blocked", msg))
                 continue
-            cb = c_own_scripts[root]
+            source_binding = source_manifest[root]
             try:
-                c_data = scripts.read_binding_bytes(project, cb)
-                c_sha = scripts.sha256_bytes(c_data)
+                source_bytes = scripts.read_binding_bytes(project, source_binding)
+                source_digest = scripts.sha256_bytes(source_bytes)
             except SnakemoltError as e:
-                plan.units.append(UnitPlan(sel, root, "blocked", str(e)))
+                plan.units.append(UnitPlan(selector, root, "blocked", str(e)))
                 continue
-            if root in t_eff_scripts:
-                tb = t_eff_scripts[root]
-                t_now = {"owner": tb.owner, "path": project.rel(tb.abs_path), "sha256": tb.sha256}
+            if root in target_bindings:
+                target_binding = target_bindings[root]
+                target_state = {
+                    "owner": target_binding.owner,
+                    "path": project.rel(target_binding.abs_path),
+                    "sha256": target_binding.sha256,
+                }
             else:
                 try:
-                    sp = scripts.resolve_shared_script(project, root, override_plan=tplan)
+                    sp = scripts.resolve_shared_script(project, root, override_plan=target_plan)
                     _record_hash(hashes, sp)
-                    t_now = {"owner": "shared", "path": project.rel(sp), "sha256": scripts.sha256_bytes(sp.read_bytes())}
+                    target_state = {
+                        "owner": "shared",
+                        "path": project.rel(sp),
+                        "sha256": scripts.sha256_bytes(sp.read_bytes()),
+                    }
                     plan.clean_extra.append(sp)
                 except SnakemoltError as e:
-                    plan.units.append(UnitPlan(sel, root, "blocked", f"script {root}: {e}"))
+                    plan.units.append(UnitPlan(selector, root, "blocked", f"script {root}: {e}"))
                     continue
-            if t_now["sha256"] == c_sha:
-                plan.units.append(UnitPlan(
-                    sel, root, "redundant",
-                    f"{target}'s effective script for {root!r} already matches {source}'s bytes ({c_sha[:12]}); "
-                    f"keeping local pin in {source}.",
-                    old_script_path=project.rel(cb.abs_path), old_sha256=c_sha, new_sha256=c_sha,
-                    target_before_script=t_now,
-                ))
+            if target_state["sha256"] == source_digest:
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        root,
+                        "redundant",
+                        f"{target}'s effective script for {root!r} already matches {source}'s bytes ({source_digest[:12]}); "
+                        f"keeping local pin in {source}.",
+                        old_script_path=project.rel(source_binding.abs_path),
+                        old_sha256=source_digest,
+                        new_sha256=source_digest,
+                        target_before_script=target_state,
+                    )
+                )
                 continue
             bstate, bsrc, berr = baselines.script_baseline(root)
             if bstate is None:
-                plan.units.append(UnitPlan(sel, root, "blocked", f"script {root}: {berr}"))
+                plan.units.append(UnitPlan(selector, root, "blocked", f"script {root}: {berr}"))
                 continue
-            same_owner = bstate.get("owner") == t_now["owner"]
-            same_sha = bstate.get("sha256") == t_now["sha256"]
+            same_owner = bstate.get("owner") == target_state["owner"]
+            same_sha = bstate.get("sha256") == target_state["sha256"]
             if not (same_owner and same_sha):
-                if c_sha == bstate.get("sha256"):
+                if source_digest == bstate.get("sha256"):
                     msg = (
                         f"Stale reversal on script {root!r}: {source} matches baseline "
                         f"({str(bstate.get('sha256'))[:12]}), while {target} is now "
-                        f"{t_now['owner']} ({t_now['sha256'][:12]})."
+                        f"{target_state['owner']} ({target_state['sha256'][:12]})."
                     )
                 else:
                     msg = (
                         f"Conflict on script {root!r}: baseline {bstate.get('owner')} "
                         f"({str(bstate.get('sha256'))[:12]}, {bsrc}), {target} now "
-                        f"{t_now['owner']} ({t_now['sha256'][:12]}), {source} proposes {c_sha[:12]}."
+                        f"{target_state['owner']} ({target_state['sha256'][:12]}), {source} proposes {source_digest[:12]}."
                     )
-                plan.units.append(UnitPlan(sel, root, "blocked", msg, old_sha256=c_sha, target_before_script=t_now))
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        root,
+                        "blocked",
+                        msg,
+                        old_sha256=source_digest,
+                        target_before_script=target_state,
+                    )
+                )
                 continue
             # Check for intervening binding that would mask the promoted script.
             masker = None
-            for mid in intermediates:
+            for intermediate in intermediates:
                 try:
-                    mm = scripts.load_manifest(project, mid)
+                    mm = scripts.load_manifest(project, intermediate)
                 except SnakemoltError as e:
-                    plan.units.append(UnitPlan(sel, root, "blocked", str(e)))
-                    masker = mid
+                    plan.units.append(UnitPlan(selector, root, "blocked", str(e)))
+                    masker = intermediate
                     break
                 if root in mm:
-                    plan.units.append(UnitPlan(
-                        sel, root, "blocked",
-                        f"Promoting script {root!r} to {target!r} would be masked by intervening private script "
-                        f"binding in {mid!r} ({project.rel(mm[root].abs_path)}). Promote to {mid!r} first or reconcile manually.",
-                    ))
-                    masker = mid
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            root,
+                            "blocked",
+                            f"Promoting script {root!r} to {target!r} would be masked by intervening private script "
+                            f"binding in {intermediate!r} ({project.rel(mm[root].abs_path)}). Promote to {intermediate!r} first or reconcile manually.",
+                        )
+                    )
+                    masker = intermediate
                     break
             if masker is not None:
                 continue
-            fname = Path(cb.rel_path).name
+            fname = Path(source_binding.rel_path).name
             dst_rel_in_dir = f"{root}/{fname}"
             dst_abs = project.scripts_dir(target) / dst_rel_in_dir
             try:
                 scripts._check_no_symlinks_under(project.analysis_scripts_dir, dst_abs, project.rel(dst_abs))
             except SnakemoltError as e:
-                plan.units.append(UnitPlan(sel, root, "blocked", str(e)))
+                plan.units.append(UnitPlan(selector, root, "blocked", str(e)))
                 continue
             if os.path.lexists(dst_abs):
-                ce = _check_exact_dest(project, dst_abs)
-                if ce:
-                    plan.units.append(UnitPlan(sel, root, "blocked", ce))
+                destination_error = _check_exact_dest(project, dst_abs)
+                if destination_error:
+                    plan.units.append(UnitPlan(selector, root, "blocked", destination_error))
                     continue
-                if not (root in t_own_scripts and t_own_scripts[root].abs_path == dst_abs):
-                    plan.units.append(UnitPlan(
-                        sel, root, "blocked",
-                        f"Destination {project.rel(dst_abs)} already exists and is not {target}'s binding for {root!r}.",
-                    ))
+                if not (root in target_manifest and target_manifest[root].abs_path == dst_abs):
+                    plan.units.append(
+                        UnitPlan(
+                            selector,
+                            root,
+                            "blocked",
+                            f"Destination {project.rel(dst_abs)} already exists and is not {target}'s binding for {root!r}.",
+                        )
+                    )
                     continue
             # Check no other binding in source manifest shares the same script file path.
-            if any(other_r != root and other_b.abs_path == cb.abs_path for other_r, other_b in c_own_scripts.items()):
-                plan.units.append(UnitPlan(
-                    sel, root, "blocked",
-                    f"Source script {project.rel(cb.abs_path)} is referenced by multiple bindings in {source}'s manifest; refusing to delete.",
-                ))
+            if any(
+                other_r != root and other_b.abs_path == source_binding.abs_path
+                for other_r, other_b in source_manifest.items()
+            ):
+                plan.units.append(
+                    UnitPlan(
+                        selector,
+                        root,
+                        "blocked",
+                        f"Source script {project.rel(source_binding.abs_path)} is referenced by multiple bindings in {source}'s manifest; refusing to delete.",
+                    )
+                )
                 continue
             plan.shared_touched_note = True
-            plan.units.append(UnitPlan(
-                sel, root, "move",
-                baseline_source=bsrc,
-                old_script_path=project.rel(cb.abs_path),
-                new_script_path=project.rel(dst_abs),
-                old_sha256=c_sha,
-                new_sha256=c_sha,
-                target_before_script=t_now,
-                before_target_state=t_now,
-                after_target_state={"owner": target, "path": project.rel(dst_abs), "sha256": c_sha},
-            ))
+            plan.units.append(
+                UnitPlan(
+                    selector,
+                    root,
+                    "move",
+                    baseline_source=bsrc,
+                    old_script_path=project.rel(source_binding.abs_path),
+                    new_script_path=project.rel(dst_abs),
+                    old_sha256=source_digest,
+                    new_sha256=source_digest,
+                    target_before_script=target_state,
+                    before_target_state=target_state,
+                    after_target_state={
+                        "owner": target,
+                        "path": project.rel(dst_abs),
+                        "sha256": source_digest,
+                    },
+                )
+            )
 
-    if not tres.frozen and tres.parent is None:
+    if not resolved_target.frozen and resolved_target.parent is None:
         plan.shared_touched_note = True
 
     # --- 2. Apply config moves to VirtualFS (first, so rule config-dep check sees them) ---
-    cfg_moves = [u for u in plan.moves if u.selector.kind == "config"]
+    cfg_moves = [unit for unit in plan.moves if unit.selector.kind == "config"]
     if cfg_moves:
-        new_traw = copy.deepcopy(traw)
-        new_sraw = copy.deepcopy(sraw)
-        for u in cfg_moves:
-            assert u.config_path is not None
-            _set_path(new_traw, u.config_path, u.source_value)
-            _delete_and_prune(new_sraw, u.config_path, pre_existing_empty)
-            plan.source_removals.append(f"config {u.canonical_key} from {project.rel(scfg_path)}")
-        t_rendered = yamlio.render_preserving(tcfg_path.read_text(), new_traw)
-        s_rendered = yamlio.render_preserving(scfg_path.read_text(), new_sraw)
+        new_traw = copy.deepcopy(target_config)
+        new_sraw = copy.deepcopy(source_config)
+        for unit in cfg_moves:
+            assert unit.config_path is not None
+            _set_path(new_traw, unit.config_path, unit.source_value)
+            _delete_and_prune(new_sraw, unit.config_path, pre_existing_empty)
+            plan.source_removals.append(f"config {unit.canonical_key} from {project.rel(source_config_path)}")
+        t_rendered = yamlio.render_preserving(target_config_path.read_text(), new_traw)
+        s_rendered = yamlio.render_preserving(source_config_path.read_text(), new_sraw)
         if not yamlio.values_equal(yamlio.loads(t_rendered), new_traw):
-            plan.blocked.append(f"Internal check failed: rendered {project.rel(tcfg_path)} does not round-trip cleanly.")
+            plan.blocked.append(
+                f"Internal check failed: rendered {project.rel(target_config_path)} does not round-trip cleanly."
+            )
         if not yamlio.values_equal(yamlio.loads(s_rendered), new_sraw):
-            plan.blocked.append(f"Internal check failed: rendered {project.rel(scfg_path)} does not round-trip cleanly.")
-        vfs.write_text(tcfg_path, t_rendered)
-        vfs.write_text(scfg_path, s_rendered)
+            plan.blocked.append(
+                f"Internal check failed: rendered {project.rel(source_config_path)} does not round-trip cleanly."
+            )
+        proposed_files.write_text(target_config_path, t_rendered)
+        proposed_files.write_text(source_config_path, s_rendered)
 
-    after_tres_cfg = resolve(project, target, loader=vfs.loader())
+    after_tres_cfg = resolve(project, target, loader=proposed_files.loader())
 
     # --- 2b. Config keys a promoted script reads must exist at the target -----------------
-    for u in [u for u in plan.moves if u.selector.kind == "script"]:
-        cb = c_own_scripts[u.canonical_key]
+    for unit in [unit for unit in plan.moves if unit.selector.kind == "script"]:
+        source_binding = source_manifest[unit.canonical_key]
         try:
-            needed = scripts.script_config_paths(scripts.read_binding_bytes(project, cb), cb.abs_path.suffix)
+            needed = scripts.script_config_paths(
+                scripts.read_binding_bytes(project, source_binding), source_binding.abs_path.suffix
+            )
         except SnakemoltError as e:
-            u.status, u.reason = "blocked", str(e)
+            unit.status, unit.reason = "blocked", str(e)
             continue
-        absent = [(cp, ln) for cp, ln in needed if get_path(after_tres_cfg.config, cp, MISSING) is MISSING]
+        absent = [
+            (config_path, line_number)
+            for config_path, line_number in needed
+            if get_path(after_tres_cfg.config, config_path, MISSING) is MISSING
+        ]
         if absent:
-            u.status = "blocked"
-            u.reason = (
-                f"Script {project.rel(cb.abs_path)} reads config key(s) absent from {target!r}: "
-                + ", ".join(f"{pointer(cp)} (line {ln})" for cp, ln in dict.fromkeys(absent))
+            unit.status = "blocked"
+            unit.reason = (
+                f"Script {project.rel(source_binding.abs_path)} reads config key(s) absent from {target!r}: "
+                + ", ".join(
+                    f"{pointer(config_path)} (line {line_number})"
+                    for config_path, line_number in dict.fromkeys(absent)
+                )
                 + ". Select those keys with --config as well."
             )
 
     # --- 3. Rule dependency checks & apply rule moves to VirtualFS ------------------------
-    rule_moves = [u for u in plan.moves if u.selector.kind == "rule"]
+    rule_moves = [unit for unit in plan.moves if unit.selector.kind == "rule"]
     if rule_moves:
-        src_syms, src_includes = _top_level_symbols(srules_text)
-        mid_syms: dict[str, tuple[str, int]] = {}
-        mid_includes: list[tuple[str, int]] = []
-        for mid in intermediates:
-            mf = project.rules_file(mid)
-            if mf.is_file():
-                ms, mi = _top_level_symbols(mf.read_text())
-                for sym, ln in ms.items():
-                    mid_syms.setdefault(sym, (project.rel(mf), ln))
-                for ln in mi:
-                    mid_includes.append((project.rel(mf), ln))
-        if src_includes:
+        src_syms, source_includes = _top_level_symbols(source_rules_text)
+        intermediate_symbols: dict[str, tuple[str, int]] = {}
+        intermediate_includes: list[tuple[str, int]] = []
+        for intermediate in intermediates:
+            rules_path = project.rules_file(intermediate)
+            if rules_path.is_file():
+                ms, mi = _top_level_symbols(rules_path.read_text())
+                for sym, line_number in ms.items():
+                    intermediate_symbols.setdefault(sym, (project.rel(rules_path), line_number))
+                for line_number in mi:
+                    intermediate_includes.append((project.rel(rules_path), line_number))
+        if source_includes:
             plan.blocked.append(
-                f"{project.rel(srules_path)} contains top-level 'include:' at line(s) "
-                f"{', '.join(str(x) for x in src_includes)}; cannot verify self-contained rule extraction."
+                f"{project.rel(source_rules_path)} contains top-level 'include:' at line(s) "
+                f"{', '.join(str(line_number) for line_number in source_includes)}; cannot verify self-contained rule extraction."
             )
-        if mid_includes:
+        if intermediate_includes:
             plan.blocked.append(
                 "Intermediate rule file(s) contain top-level 'include:' ("
-                + ", ".join(f"{r}:{l}" for r, l in mid_includes)
+                + ", ".join(f"{rule_name}:{l}" for rule_name, l in intermediate_includes)
                 + "); cannot verify self-contained rule extraction."
             )
-        selected_old_names = {u.old_name for u in rule_moves if u.old_name}
-        target_avail_rules = set(all_known_shared) | target_defined | set(tplan.versions) | set(shared_catalog)
-        for u in rule_moves:
-            assert u.span is not None and u.old_name and u.new_name
-            dep = _scan_block_dependencies(u.span.body_text, u.span.decl_line)
-            if dep["error"]:
-                u.status = "blocked"
-                u.reason = dep["error"]
+        selected_old_names = {unit.old_name for unit in rule_moves if unit.old_name}
+        target_avail_rules = (
+            set(all_known_shared) | target_defined | set(target_plan.versions) | set(shared_catalog)
+        )
+        for unit in rule_moves:
+            assert unit.span is not None and unit.old_name and unit.new_name
+            dependencies = _scan_block_dependencies(unit.span.body_text, unit.span.decl_line)
+            if dependencies["error"]:
+                unit.status = "blocked"
+                unit.reason = dependencies["error"]
                 continue
-            if dep["dynamic"]:
-                u.status = "blocked"
-                u.reason = (
-                    f"Rule {u.old_name!r} uses unsupported dynamic construct(s): "
-                    + ", ".join(f"{what} (line {ln})" for what, ln in dep["dynamic"])
+            if dependencies["dynamic"]:
+                unit.status = "blocked"
+                unit.reason = f"Rule {unit.old_name!r} uses unsupported dynamic construct(s): " + ", ".join(
+                    f"{what} (line {line_number})" for what, line_number in dependencies["dynamic"]
                 )
                 continue
             bad_refs = [
-                (ref, ln) for ref, ln in dep["rule_refs"]
+                (ref, line_number)
+                for ref, line_number in dependencies["rule_refs"]
                 if ref not in target_avail_rules and ref not in selected_old_names
             ]
             if bad_refs:
-                u.status = "blocked"
-                u.reason = (
-                    f"Rule {u.old_name!r} references rule(s) not available at {target!r}: "
-                    + ", ".join(f"{ref!r} (line {ln})" for ref, ln in bad_refs)
+                unit.status = "blocked"
+                unit.reason = (
+                    f"Rule {unit.old_name!r} references rule(s) not available at {target!r}: "
+                    + ", ".join(f"{ref!r} (line {line_number})" for ref, line_number in bad_refs)
                     + ". Select them together or promote their dependencies first."
                 )
                 continue
             bad_syms = []
-            for nm, ln in dep["used_names"]:
-                if nm in src_syms:
-                    bad_syms.append(f"{nm!r} ({project.rel(srules_path)}:{src_syms[nm]})")
-                elif nm in mid_syms:
-                    mr, ml = mid_syms[nm]
-                    bad_syms.append(f"{nm!r} ({mr}:{ml})")
+            for symbol_name, line_number in dependencies["used_names"]:
+                if symbol_name in src_syms:
+                    bad_syms.append(f"{symbol_name!r} ({project.rel(source_rules_path)}:{src_syms[symbol_name]})")
+                elif symbol_name in intermediate_symbols:
+                    mr, ml = intermediate_symbols[symbol_name]
+                    bad_syms.append(f"{symbol_name!r} ({mr}:{ml})")
             if bad_syms:
-                u.status = "blocked"
-                u.reason = (
-                    f"Rule {u.old_name!r} depends on local symbol(s)/helper(s) not included automatically: "
+                unit.status = "blocked"
+                unit.reason = (
+                    f"Rule {unit.old_name!r} depends on local symbol(s)/helper(s) not included automatically: "
                     + ", ".join(dict.fromkeys(bad_syms))
                 )
                 continue
             bad_cfg = [
-                (cp, ln) for cp, ln in dep["config_paths"]
-                if get_path(after_tres_cfg.config, cp, MISSING) is MISSING
+                (config_path, line_number)
+                for config_path, line_number in dependencies["config_paths"]
+                if get_path(after_tres_cfg.config, config_path, MISSING) is MISSING
             ]
             if bad_cfg:
-                u.status = "blocked"
-                u.reason = (
-                    f"Rule {u.old_name!r} references config key(s) absent from {target!r}: "
-                    + ", ".join(f"{pointer(cp)} (line {ln})" for cp, ln in bad_cfg)
+                unit.status = "blocked"
+                unit.reason = (
+                    f"Rule {unit.old_name!r} references config key(s) absent from {target!r}: "
+                    + ", ".join(
+                        f"{pointer(config_path)} (line {line_number})" for config_path, line_number in bad_cfg
+                    )
                     + ". Select those keys with --config as well."
                 )
                 continue
             priv_marker = f"analysis_scripts/{source}"
-            bad_priv = [ln for s, ln in dep["strings"] if priv_marker in s]
+            bad_priv = [line_number for s, line_number in dependencies["strings"] if priv_marker in s]
             if bad_priv:
-                u.status = "blocked"
-                u.reason = (
-                    f"Rule {u.old_name!r} references private script path under {priv_marker!r} "
-                    f"(line {', '.join(str(x) for x in bad_priv)})."
+                unit.status = "blocked"
+                unit.reason = (
+                    f"Rule {unit.old_name!r} references private script path under {priv_marker!r} "
+                    f"(line {', '.join(str(line_number) for line_number in bad_priv)})."
                 )
                 continue
 
         # Check remaining source file and all other analyses for dangling references to retired names.
-        active_rule_moves = [u for u in rule_moves if u.status == "move"]
+        active_rule_moves = [unit for unit in rule_moves if unit.status == "move"]
         if active_rule_moves:
-            spans_to_drop = [u.span for u in active_rule_moves if u.span is not None]
-            new_srules = _remove_spans(srules_text, spans_to_drop, source)
-            retired = {u.old_name for u in active_rule_moves if u.old_name}
-            for ref_name, ln in _find_rule_refs(new_srules, retired):
+            spans_to_drop = [unit.span for unit in active_rule_moves if unit.span is not None]
+            new_srules = _remove_spans(source_rules_text, spans_to_drop, source)
+            retired = {unit.old_name for unit in active_rule_moves if unit.old_name}
+            for ref_name, line_number in _find_rule_refs(new_srules, retired):
                 plan.blocked.append(
-                    f"Retired rule name {ref_name!r} is still referenced in {project.rel(srules_path)}:{ln}."
+                    f"Retired rule name {ref_name!r} is still referenced in {project.rel(source_rules_path)}:{line_number}."
                 )
             for other in project.analyses():
                 if other == source:
                     continue
-                orf = project.rules_file(other)
-                if orf.is_file():
-                    _record_hash(hashes, orf)
-                    plan.clean_extra.append(orf)
-                    for ref_name, ln in _find_rule_refs(orf.read_text(), retired):
+                other_rules_path = project.rules_file(other)
+                if other_rules_path.is_file():
+                    _record_hash(hashes, other_rules_path)
+                    plan.clean_extra.append(other_rules_path)
+                    for ref_name, line_number in _find_rule_refs(other_rules_path.read_text(), retired):
                         plan.blocked.append(
-                            f"Retired rule name {ref_name!r} is referenced in {project.rel(orf)}:{ln}."
+                            f"Retired rule name {ref_name!r} is referenced in {project.rel(other_rules_path)}:{line_number}."
                         )
 
             # Build target's new rules file (replacing merged spans first, then appending new ones).
-            cur_trules = trules_text
-            merge_units = [u for u in active_rule_moves if u.merged_into_target and u.target_span and u.merged_body]
+            cur_trules = target_rules_text
+            merge_units = [
+                unit
+                for unit in active_rule_moves
+                if unit.merged_into_target and unit.target_span and unit.merged_body
+            ]
             if merge_units:
                 tlines = cur_trules.splitlines(keepends=True)
-                for u in sorted(merge_units, key=lambda x: x.target_span.decl_line, reverse=True):
-                    assert u.target_span is not None and u.merged_body is not None
-                    renamed_merged = _rename(u.merged_body, plan.renames, rename_supersedes=True)
-                    a = u.target_span.decl_line - 1
-                    b = u.target_span.end_line - 1
-                    tlines[a:b] = renamed_merged.splitlines(keepends=True)
+                for unit in sorted(merge_units, key=lambda x: x.target_span.decl_line, reverse=True):
+                    assert unit.target_span is not None and unit.merged_body is not None
+                    renamed_merged = _rename(unit.merged_body, plan.renames, rename_supersedes=True)
+                    start_index = unit.target_span.decl_line - 1
+                    end_index = unit.target_span.end_line - 1
+                    tlines[start_index:end_index] = renamed_merged.splitlines(keepends=True)
                 cur_trules = "".join(tlines)
-            append_units = [u for u in active_rule_moves if not u.merged_into_target]
+            append_units = [unit for unit in active_rule_moves if not unit.merged_into_target]
             if append_units:
                 if not cur_trules:
                     cur_trules = f"#: @module: Rule overrides of analysis {target}.\n"
                 if not cur_trules.endswith("\n"):
                     cur_trules += "\n"
                 parts = [cur_trules]
-                for u in append_units:
-                    assert u.span is not None
-                    renamed = _rename(u.span.text, plan.renames, rename_supersedes=True).strip("\n")
+                for unit in append_units:
+                    assert unit.span is not None
+                    renamed = _rename(unit.span.text, plan.renames, rename_supersedes=True).strip("\n")
                     parts.append(f"\n# Promoted from {source} on {lineage.today()[:10]}:\n{renamed}\n")
                 cur_trules = "".join(parts)
 
-            ce = _check_exact_dest(project, trules_path)
-            if ce:
-                plan.blocked.append(ce)
-            _record_hash(hashes, trules_path)
-            _record_hash(hashes, srules_path)
-            vfs.write_text(trules_path, cur_trules)
-            vfs.write_text(srules_path, new_srules)
-            for u in active_rule_moves:
-                plan.source_removals.append(f"rule {u.old_name} from {project.rel(srules_path)}")
+            destination_error = _check_exact_dest(project, target_rules_path)
+            if destination_error:
+                plan.blocked.append(destination_error)
+            _record_hash(hashes, target_rules_path)
+            _record_hash(hashes, source_rules_path)
+            proposed_files.write_text(target_rules_path, cur_trules)
+            proposed_files.write_text(source_rules_path, new_srules)
+            for unit in active_rule_moves:
+                plan.source_removals.append(f"rule {unit.old_name} from {project.rel(source_rules_path)}")
 
     # --- 4. Apply script moves to VirtualFS -----------------------------------------------
-    script_moves = [u for u in plan.moves if u.selector.kind == "script"]
+    script_moves = [unit for unit in plan.moves if unit.selector.kind == "script"]
     if script_moves:
-        new_t_entries = {r: scripts.binding_to_entry(b) for r, b in t_own_scripts.items()}
-        new_s_entries = {r: scripts.binding_to_entry(b) for r, b in c_own_scripts.items()}
-        for u in script_moves:
-            root = u.canonical_key
-            cb = c_own_scripts[root]
-            data = scripts.read_binding_bytes(project, cb)
-            src_stat = scripts.file_stat(cb.abs_path)
-            fname = Path(cb.rel_path).name
+        target_entries = {
+            rule_name: scripts.binding_to_entry(binding) for rule_name, binding in target_manifest.items()
+        }
+        source_entries = {
+            rule_name: scripts.binding_to_entry(binding) for rule_name, binding in source_manifest.items()
+        }
+        for unit in script_moves:
+            root = unit.canonical_key
+            source_binding = source_manifest[root]
+            data = scripts.read_binding_bytes(project, source_binding)
+            src_stat = scripts.file_stat(source_binding.abs_path)
+            fname = Path(source_binding.rel_path).name
             dst_rel_in_dir = f"{root}/{fname}"
             dst_abs = project.scripts_dir(target) / dst_rel_in_dir
             _record_hash(hashes, dst_abs)
-            _record_hash(hashes, cb.abs_path)
-            if root in t_own_scripts and t_own_scripts[root].abs_path != dst_abs:
-                old_t_abs = t_own_scripts[root].abs_path
+            _record_hash(hashes, source_binding.abs_path)
+            if root in target_manifest and target_manifest[root].abs_path != dst_abs:
+                old_t_abs = target_manifest[root].abs_path
                 _record_hash(hashes, old_t_abs)
-                vfs.delete(old_t_abs)
-            vfs.write_bytes(dst_abs, data, **src_stat)
-            new_t_entries[root] = {
+                proposed_files.delete(old_t_abs)
+            proposed_files.write_bytes(dst_abs, data, **src_stat)
+            target_entries[root] = {
                 "path": dst_rel_in_dir,
                 "source_owner": source,
-                "source_path": project.rel(cb.abs_path),
-                "base_sha256": u.new_sha256,
-                **({"base_rule": cb.base_rule} if cb.base_rule else {}),
+                "source_path": project.rel(source_binding.abs_path),
+                "base_sha256": unit.new_sha256,
+                **({"base_rule": source_binding.base_rule} if source_binding.base_rule else {}),
             }
-            del new_s_entries[root]
-            vfs.delete(cb.abs_path)
-            plan.source_removals.append(f"script {project.rel(cb.abs_path)}")
-        t_mf = project.scripts_manifest(target)
-        s_mf = project.scripts_manifest(source)
-        _record_hash(hashes, t_mf)
-        _record_hash(hashes, s_mf)
-        vfs.write_text(t_mf, scripts.dump_manifest(target, new_t_entries))
-        if new_s_entries:
-            vfs.write_text(s_mf, scripts.dump_manifest(source, new_s_entries))
+            del source_entries[root]
+            proposed_files.delete(source_binding.abs_path)
+            plan.source_removals.append(f"script {project.rel(source_binding.abs_path)}")
+        target_manifest_path = project.scripts_manifest(target)
+        source_manifest_path = project.scripts_manifest(source)
+        _record_hash(hashes, target_manifest_path)
+        _record_hash(hashes, source_manifest_path)
+        proposed_files.write_text(target_manifest_path, scripts.dump_manifest(target, target_entries))
+        if source_entries:
+            proposed_files.write_text(source_manifest_path, scripts.dump_manifest(source, source_entries))
         else:
-            vfs.delete(s_mf)
+            proposed_files.delete(source_manifest_path)
 
     # --- 5. Enforce strict allowed write set ----------------------------------------------
     allowed_writes: set[Path] = {
-        scfg_path, tcfg_path, srules_path, trules_path,
-        project.scripts_manifest(source), project.scripts_manifest(target),
+        source_config_path,
+        target_config_path,
+        source_rules_path,
+        target_rules_path,
+        project.scripts_manifest(source),
+        project.scripts_manifest(target),
     }
-    for u in plan.moves:
-        if u.selector.kind == "script" and u.new_script_path and u.old_script_path:
-            allowed_writes.add(project.root / u.new_script_path)
-            allowed_writes.add(project.root / u.old_script_path)
-            if u.canonical_key in t_own_scripts:
-                allowed_writes.add(t_own_scripts[u.canonical_key].abs_path)
-    for p in list(vfs.overlay):
-        if p not in allowed_writes:
-            plan.blocked.append(f"Internal guard: attempted to modify disallowed path {project.rel(p)}.")
+    for unit in plan.moves:
+        if unit.selector.kind == "script" and unit.new_script_path and unit.old_script_path:
+            allowed_writes.add(project.root / unit.new_script_path)
+            allowed_writes.add(project.root / unit.old_script_path)
+            if unit.canonical_key in target_manifest:
+                allowed_writes.add(target_manifest[unit.canonical_key].abs_path)
+    for proposed_path in list(proposed_files.overlay):
+        if proposed_path not in allowed_writes:
+            plan.blocked.append(
+                f"Internal guard: attempted to modify disallowed path {project.rel(proposed_path)}."
+            )
 
     # --- 6. Verify after-state of source, target, intermediates, and all analyses ---------
-    loader = vfs.loader()
-    rtexts = vfs.rule_texts()
-    soverlay = vfs.overlay
+    loader = proposed_files.loader()
+    rule_texts = proposed_files.rule_texts()
+    script_overlay = proposed_files.overlay
 
-    after_cres = resolve(project, source, loader=loader)
-    after_tres = resolve(project, target, loader=loader)
-    after_cplan = overrides.plan(project, after_cres, texts=rtexts)
-    after_tplan = overrides.plan(project, after_tres, texts=rtexts)
+    source_after = resolve(project, source, loader=loader)
+    target_after = resolve(project, target, loader=loader)
+    source_plan_after = overrides.plan(project, source_after, texts=rule_texts)
+    target_plan_after = overrides.plan(project, target_after, texts=rule_texts)
     try:
-        after_cb = scripts.resolve_bindings(project, after_cres, overlay=soverlay)
-        after_tb = scripts.resolve_bindings(project, after_tres, overlay=soverlay)
+        source_bindings_after = scripts.resolve_bindings(project, source_after, overlay=script_overlay)
+        target_bindings_after = scripts.resolve_bindings(project, target_after, overlay=script_overlay)
     except SnakemoltError as e:
         plan.blocked.append(f"Private scripts invalid after promotion: {e}")
-        after_cb, after_tb = {}, {}
+        source_bindings_after, target_bindings_after = {}, {}
 
     # Intermediate config masking check.
-    for u in [u for u in plan.moves if u.selector.kind == "config"]:
-        assert u.config_path is not None
-        got = get_path(after_cres.config, u.config_path, MISSING)
-        got_origin = after_cres.origins.get(u.config_path)
-        if not yamlio.values_equal(got, u.source_value) or got_origin != f"analysis:{target}":
+    for unit in [unit for unit in plan.moves if unit.selector.kind == "config"]:
+        assert unit.config_path is not None
+        got = get_path(source_after.config, unit.config_path, MISSING)
+        got_origin = source_after.origins.get(unit.config_path)
+        if not yamlio.values_equal(got, unit.source_value) or got_origin != f"analysis:{target}":
             masker = None
-            for mid in intermediates:
-                m_own = loader(project, mid)
-                if get_path(m_own.data, u.config_path, MISSING) is not MISSING:
-                    masker = mid
+            for intermediate in intermediates:
+                m_own = loader(project, intermediate)
+                if get_path(m_own.data, unit.config_path, MISSING) is not MISSING:
+                    masker = intermediate
             if masker:
                 plan.blocked.append(
-                    f"Promoting {u.canonical_key} to {target!r} is masked by intermediate analysis {masker!r} "
+                    f"Promoting {unit.canonical_key} to {target!r} is masked by intermediate analysis {masker!r} "
                     f"(so {source!r} resolves to {_show(got)} from {got_origin}). "
                     f"Promote to {masker!r} first or reconcile {masker!r} manually."
                 )
             else:
                 plan.blocked.append(
-                    f"After removing {u.canonical_key} from {source!r}, it would resolve to {_show(got)} "
-                    f"({got_origin}) instead of {_show(u.source_value)} from {target!r}."
+                    f"After removing {unit.canonical_key} from {source!r}, it would resolve to {_show(got)} "
+                    f"({got_origin}) instead of {_show(unit.source_value)} from {target!r}."
                 )
 
     # Check source retains all unselected config values.
-    moved_cfg_paths = {u.config_path for u in plan.moves if u.selector.kind == "config" and u.config_path}
-    for path, val in _leaf_map(cres.config).items():
+    moved_cfg_paths = {
+        unit.config_path for unit in plan.moves if unit.selector.kind == "config" and unit.config_path
+    }
+    for path, val in _leaf_map(resolved_source.config).items():
         if path in moved_cfg_paths:
             continue
-        if not yamlio.values_equal(get_path(after_cres.config, path, MISSING), val):
+        if not yamlio.values_equal(get_path(source_after.config, path, MISSING), val):
             plan.blocked.append(
                 f"Source {source!r} would lose unselected setting {pointer(path)} "
-                f"({_show(val)} -> {_show(get_path(after_cres.config, path, MISSING))})."
+                f"({_show(val)} -> {_show(get_path(source_after.config, path, MISSING))})."
             )
 
     # Verify target rule landing & no new problems & no masking on source.
-    plan.blocked += [f"{target}'s rule file after promotion: {x}" for x in after_tplan.problems if x not in tplan.problems]
-    plan.blocked += [f"{source}'s rule file after promotion: {x}" for x in after_cplan.problems if x not in cplan.problems]
-    plan.blocked += [f"{target}'s private scripts after promotion: {x}"
-                     for x in scripts.check_supersedes_compat(after_tplan, after_tb, after_tres)]
-    plan.blocked += [f"{source}'s private scripts after promotion: {x}"
-                     for x in scripts.check_supersedes_compat(after_cplan, after_cb, after_cres)]
+    plan.blocked += [
+        f"{target}'s rule file after promotion: {problem}"
+        for problem in target_plan_after.problems
+        if problem not in target_plan.problems
+    ]
+    plan.blocked += [
+        f"{source}'s rule file after promotion: {problem}"
+        for problem in source_plan_after.problems
+        if problem not in source_plan.problems
+    ]
+    plan.blocked += [
+        f"{target}'s private scripts after promotion: {problem}"
+        for problem in scripts.check_supersedes_compat(target_plan_after, target_bindings_after, target_after)
+    ]
+    plan.blocked += [
+        f"{source}'s private scripts after promotion: {problem}"
+        for problem in scripts.check_supersedes_compat(source_plan_after, source_bindings_after, source_after)
+    ]
 
-    t_landed = {v.name for vs in after_tplan.versions.values() for v in vs} | {r for r, _, _ in after_tplan.new_rules}
-    after_tvblocks = overrides.version_blocks(after_tplan, texts=rtexts)
-    after_tablocks = overrides.added_blocks(after_tplan, texts=rtexts)
-    for u in [u for u in plan.moves if u.selector.kind == "rule"]:
-        assert u.new_name is not None
-        if u.new_name not in t_landed:
-            plan.blocked.append(f"Rule {u.old_name!r} -> {u.new_name!r} would not land in {target}'s rule plan.")
+    target_rule_names = {
+        version.name for versions in target_plan_after.versions.values() for version in versions
+    } | {rule_name for rule_name, _, _ in target_plan_after.new_rules}
+    after_tvblocks = overrides.version_blocks(target_plan_after, texts=rule_texts)
+    after_tablocks = overrides.added_blocks(target_plan_after, texts=rule_texts)
+    for unit in [unit for unit in plan.moves if unit.selector.kind == "rule"]:
+        assert unit.new_name is not None
+        if unit.new_name not in target_rule_names:
+            plan.blocked.append(
+                f"Rule {unit.old_name!r} -> {unit.new_name!r} would not land in {target}'s rule plan."
+            )
             continue
-        if u.rule_kind == "override":
-            if after_cplan.newest(u.canonical_key) != u.new_name:
+        if unit.rule_kind == "override":
+            if source_plan_after.newest(unit.canonical_key) != unit.new_name:
                 plan.blocked.append(
-                    f"After removing {u.old_name!r}, {source!r} would resolve rule {u.canonical_key!r} to "
-                    f"{after_cplan.newest(u.canonical_key)!r} instead of {u.new_name!r} (masked by an intermediate rule)."
+                    f"After removing {unit.old_name!r}, {source!r} would resolve rule {unit.canonical_key!r} to "
+                    f"{source_plan_after.newest(unit.canonical_key)!r} instead of {unit.new_name!r} (masked by an intermediate rule)."
                 )
-            u.after_target_state = {
+            unit.after_target_state = {
                 "kind": "override",
                 "versions": [
-                    [v.name, v.analysis, overrides.fingerprint(txt)]
-                    for v, (_vn, txt) in zip(
-                        after_tplan.versions.get(u.canonical_key, []),
-                        after_tvblocks.get(u.canonical_key, []),
+                    [version.name, version.analysis, overrides.fingerprint(txt)]
+                    for version, (_vn, txt) in zip(
+                        target_plan_after.versions.get(unit.canonical_key, []),
+                        after_tvblocks.get(unit.canonical_key, []),
                     )
                 ],
-                "shared": shared_evidence_now.get(u.canonical_key),
+                "shared": shared_evidence_now.get(unit.canonical_key),
             }
         else:
-            if not any(r == u.new_name for r, _, _ in after_cplan.new_rules):
-                plan.blocked.append(f"After promotion, {source!r} would no longer inherit added rule {u.new_name!r}.")
-            u.after_target_state = {
+            if not any(rule_name == unit.new_name for rule_name, _, _ in source_plan_after.new_rules):
+                plan.blocked.append(
+                    f"After promotion, {source!r} would no longer inherit added rule {unit.new_name!r}."
+                )
+            unit.after_target_state = {
                 "kind": "added",
                 "added": {
                     "analysis": target,
-                    "fingerprint": overrides.fingerprint(after_tablocks[u.new_name]),
+                    "fingerprint": overrides.fingerprint(after_tablocks[unit.new_name]),
                 },
             }
 
@@ -2225,8 +2642,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
     except SnakemoltError as e:
         plan.blocked.append(str(e))
 
-    moved_roots_rule = {u.canonical_key for u in plan.moves if u.selector.kind == "rule"}
-    moved_roots_script = {u.canonical_key for u in plan.moves if u.selector.kind == "script"}
+    moved_roots_rule = {unit.canonical_key for unit in plan.moves if unit.selector.kind == "rule"}
+    moved_roots_script = {unit.canonical_key for unit in plan.moves if unit.selector.kind == "script"}
     all_analyses = project.analyses()
 
     for name in all_analyses:
@@ -2245,11 +2662,13 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 plan.live_affected.append(name)
 
         before_p = overrides.plan(project, before_res)
-        after_p = overrides.plan(project, after_res, texts=rtexts)
+        after_p = overrides.plan(project, after_res, texts=rule_texts)
         try:
             before_s = scripts.effective_summary(project, before_res, before_p, catalog=shared_catalog)
-            after_s = scripts.effective_summary(project, after_res, after_p, overlay=soverlay, catalog=shared_catalog)
-            after_sb = scripts.resolve_bindings(project, after_res, overlay=soverlay)
+            after_s = scripts.effective_summary(
+                project, after_res, after_p, overlay=script_overlay, catalog=shared_catalog
+            )
+            after_sb = scripts.resolve_bindings(project, after_res, overlay=script_overlay)
             s_compat = scripts.check_supersedes_compat(after_p, after_sb, after_res)
         except SnakemoltError as e:
             if in_target or in_source:
@@ -2257,15 +2676,19 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
             plan.impacts.append(AnalysisImpact(name, "blocked" if (in_target or in_source) else "unaffected", problems=[str(e)]))
             continue
 
-        probs = [x for x in after_p.problems if x not in before_p.problems]
-        probs += [x for x in s_compat if x not in probs]
+        probs = [problem for problem in after_p.problems if problem not in before_p.problems]
+        probs += [problem for problem in s_compat if problem not in probs]
         if composed is not None and (in_target or in_source):
             try:
                 if name in (source, target):
                     after_bad = schema.problems(after_res.config, composed, defaults)
                 else:
                     before_bad = set(schema.problems(before_res.config, composed, defaults))
-                    after_bad = [x for x in schema.problems(after_res.config, composed, defaults) if x not in before_bad]
+                    after_bad = [
+                        problem
+                        for problem in schema.problems(after_res.config, composed, defaults)
+                        if problem not in before_bad
+                    ]
             except SnakemoltError as e:
                 plan.blocked.append(str(e))
                 after_bad = []
@@ -2274,79 +2697,105 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 plan.blocked.append(f"{name}'s configuration would not validate: " + "; ".join(after_bad))
 
         if probs and name not in (source, target):
-            for x in probs:
-                if not x.startswith("schema: "):
-                    plan.blocked.append(f"{name}: {x}")
+            for problem in probs:
+                if not problem.startswith("schema: "):
+                    plan.blocked.append(f"{name}: {problem}")
 
         # Detailed before/after diffs (values, ordered version chains + fingerprints, added rules, scripts).
-        b_cfg, a_cfg = _leaf_map(before_res.config), _leaf_map(after_res.config)
+        before_config, after_config = _leaf_map(before_res.config), _leaf_map(after_res.config)
         key_diffs = []
-        for path in sorted(set(b_cfg) | set(a_cfg), key=lambda p: [str(x) for x in p]):
-            vb, va = b_cfg.get(path, MISSING), a_cfg.get(path, MISSING)
-            if not yamlio.values_equal(vb, va):
-                key_diffs.append((pointer(path), vb, va))
+        for path in sorted(
+            set(before_config) | set(after_config),
+            key=lambda key_path: [str(segment) for segment in key_path],
+        ):
+            before_value, after_value = before_config.get(path, MISSING), after_config.get(path, MISSING)
+            if not yamlio.values_equal(before_value, after_value):
+                key_diffs.append((pointer(path), before_value, after_value))
 
-        b_vb = overrides.version_blocks(before_p)
-        a_vb = overrides.version_blocks(after_p, texts=rtexts)
+        before_blocks = overrides.version_blocks(before_p)
+        after_blocks = overrides.version_blocks(after_p, texts=rule_texts)
         rule_diffs = []
-        for root in sorted(set(b_vb) | set(a_vb)):
-            bv = b_vb.get(root, [])
-            av = a_vb.get(root, [])
-            b_sig = [(n, overrides.fingerprint(t)) for n, t in bv]
-            a_sig = [(n, overrides.fingerprint(t)) for n, t in av]
-            if b_sig != a_sig:
+        for root in sorted(set(before_blocks) | set(after_blocks)):
+            before_versions = before_blocks.get(root, [])
+            after_versions = after_blocks.get(root, [])
+            before_signature = [
+                (version_name, overrides.fingerprint(block_text))
+                for version_name, block_text in before_versions
+            ]
+            after_signature = [
+                (version_name, overrides.fingerprint(block_text))
+                for version_name, block_text in after_versions
+            ]
+            if before_signature != after_signature:
                 # Rename-only check when source/descendant moved from old_name to new_name.
                 rename_only = False
                 if in_source and root in moved_roots_rule:
-                    if len(bv) == len(av) and all(
-                        (plan.renames.get(bn, bn) == an and _rename(bt, plan.renames, rename_supersedes=True) == at)
-                        for (bn, bt), (an, at) in zip(bv, av)
+                    if len(before_versions) == len(after_versions) and all(
+                        (
+                            plan.renames.get(bn, bn) == an
+                            and _rename(bt, plan.renames, rename_supersedes=True) == at
+                        )
+                        for (bn, bt), (an, at) in zip(before_versions, after_versions)
                     ):
                         rename_only = True
-                    elif len(bv) == len(av) + 1 and any(u.merged_into_target and u.canonical_key == root for u in plan.moves):
+                    elif len(before_versions) == len(after_versions) + 1 and any(
+                        unit.merged_into_target and unit.canonical_key == root for unit in plan.moves
+                    ):
                         rename_only = True
-                fmt = lambda vs: " > ".join(n for n, _ in vs) if vs else f"{root} (shared)"  # noqa: E731
-                rule_diffs.append((root, fmt(bv), fmt(av), rename_only))
+                format_versions = lambda versions: (
+                    " > ".join(version_name for version_name, _ in versions)
+                    if versions
+                    else f"{root} (shared)"
+                )  # noqa: E731
+                rule_diffs.append(
+                    (root, format_versions(before_versions), format_versions(after_versions), rename_only)
+                )
 
-        b_ab = overrides.added_blocks(before_p)
-        a_ab = overrides.added_blocks(after_p, texts=rtexts)
+        before_added = overrides.added_blocks(before_p)
+        after_added = overrides.added_blocks(after_p, texts=rule_texts)
         added_diffs = []
         if in_source:
             # Pair renamed added rules so they display as rename-only.
             handled_a: set[str] = set()
-            for r in sorted(b_ab):
-                nr = plan.renames.get(r, r)
-                if nr != r and nr in a_ab:
-                    same = _rename(b_ab[r], plan.renames, rename_supersedes=True) == a_ab[nr]
-                    added_diffs.append((nr, r, nr, same))
-                    handled_a.add(nr)
-                elif r not in a_ab:
-                    added_diffs.append((r, r, "(none)", False))
-                elif b_ab[r] != a_ab[r]:
-                    added_diffs.append((r, "added", "added (changed)", False))
-            for r in sorted(a_ab):
-                if r not in b_ab and r not in handled_a:
-                    added_diffs.append((r, "(none)", r, False))
+            for rule_name in sorted(before_added):
+                renamed_rule = plan.renames.get(rule_name, rule_name)
+                if renamed_rule != rule_name and renamed_rule in after_added:
+                    same = (
+                        _rename(before_added[rule_name], plan.renames, rename_supersedes=True)
+                        == after_added[renamed_rule]
+                    )
+                    added_diffs.append((renamed_rule, rule_name, renamed_rule, same))
+                    handled_a.add(renamed_rule)
+                elif rule_name not in after_added:
+                    added_diffs.append((rule_name, rule_name, "(none)", False))
+                elif before_added[rule_name] != after_added[rule_name]:
+                    added_diffs.append((rule_name, "added", "added (changed)", False))
+            for rule_name in sorted(after_added):
+                if rule_name not in before_added and rule_name not in handled_a:
+                    added_diffs.append((rule_name, "(none)", rule_name, False))
         else:
-            for r in sorted(set(b_ab) | set(a_ab)):
-                if r not in a_ab:
-                    added_diffs.append((r, r, "(none)", False))
-                elif r not in b_ab:
-                    added_diffs.append((r, "(none)", r, False))
-                elif b_ab[r] != a_ab[r]:
-                    added_diffs.append((r, "added", "added (changed)", False))
+            for rule_name in sorted(set(before_added) | set(after_added)):
+                if rule_name not in after_added:
+                    added_diffs.append((rule_name, rule_name, "(none)", False))
+                elif rule_name not in before_added:
+                    added_diffs.append((rule_name, "(none)", rule_name, False))
+                elif before_added[rule_name] != after_added[rule_name]:
+                    added_diffs.append((rule_name, "added", "added (changed)", False))
 
         script_diffs = []
         for root in sorted(set(before_s) | set(after_s)):
-            bs, as_ = before_s.get(root), after_s.get(root)
-            if bs != as_:
+            before_script, after_script = before_s.get(root), after_s.get(root)
+            if before_script != after_script:
                 owner_only = (
-                    isinstance(bs, dict) and isinstance(as_, dict)
-                    and bs.get("sha256") == as_.get("sha256")
+                    isinstance(before_script, dict)
+                    and isinstance(after_script, dict)
+                    and before_script.get("sha256") == after_script.get("sha256")
                 )
-                fb = f"{bs['owner']}:{bs['sha256'][:12]}" if bs else "(none)"
-                fa = f"{as_['owner']}:{as_['sha256'][:12]}" if as_ else "(none)"
-                script_diffs.append((root, fb, fa, owner_only))
+                before_label = (
+                    f"{before_script['owner']}:{before_script['sha256'][:12]}" if before_script else "(none)"
+                )
+                after_label = f"{after_script['owner']}:{after_script['sha256'][:12]}" if after_script else "(none)"
+                script_diffs.append((root, before_label, after_label, owner_only))
 
         has_behavior_change = (
             bool(key_diffs)
@@ -2356,67 +2805,78 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
         )
         overridden_items: list[str] = []
         if in_target and not in_source and name != target:
-            for u in plan.moves:
-                if u.selector.kind == "config" and u.config_path:
-                    orig = after_res.origins.get(u.config_path)
+            for unit in plan.moves:
+                if unit.selector.kind == "config" and unit.config_path:
+                    orig = after_res.origins.get(unit.config_path)
                     if orig and orig != f"analysis:{target}":
-                        overridden_items.append(u.canonical_key)
-                elif u.selector.kind == "rule" and u.rule_kind == "override":
-                    if after_p.newest(u.canonical_key) != u.new_name:
-                        overridden_items.append(u.canonical_key)
-                elif u.selector.kind == "script":
-                    if root := u.canonical_key:
+                        overridden_items.append(unit.canonical_key)
+                elif unit.selector.kind == "rule" and unit.rule_kind == "override":
+                    if after_p.newest(unit.canonical_key) != unit.new_name:
+                        overridden_items.append(unit.canonical_key)
+                elif unit.selector.kind == "script":
+                    if root := unit.canonical_key:
                         if after_s.get(root, {}).get("owner") != target:
                             overridden_items.append(root)
 
         if probs:
-            cat = "blocked"
+            category = "blocked"
         elif in_source:
-            cat = "keep"
+            category = "keep"
         elif in_target:
             if has_behavior_change or (name == target and bool(plan.moves)):
-                cat = "adopt"
+                category = "adopt"
             elif overridden_items:
-                cat = "locally_overridden"
+                category = "locally_overridden"
             else:
-                cat = "unaffected"
+                category = "unaffected"
         elif before_res.frozen or before_res.base.startswith("frozen:"):
-            cat = "frozen"
+            category = "frozen"
         else:
-            cat = "unaffected"
+            category = "unaffected"
 
-        plan.impacts.append(AnalysisImpact(
-            name=name, category=cat, keys=key_diffs, rules=rule_diffs,
-            added_rules=added_diffs, scripts=script_diffs,
-            overridden_items=overridden_items, problems=probs,
-        ))
+        plan.impacts.append(
+            AnalysisImpact(
+                name=name,
+                category=category,
+                keys=key_diffs,
+                rules=rule_diffs,
+                added_rules=added_diffs,
+                scripts=script_diffs,
+                overridden_items=overridden_items,
+                problems=probs,
+            )
+        )
 
     # --- 7. Retained private items in source & diffs --------------------------------------
     after_own_cfg = loader(project, source)
     for lp, _v in _leaves(after_own_cfg.data):
         plan.retained_private.append(pointer(lp))
-    for root, vs in sorted(after_cplan.versions.items()):
-        for v in vs:
-            if v.analysis == source and not v.copied:
-                plan.retained_private.append(v.name)
-    for r, a, _f in sorted(after_cplan.new_rules):
-        if a == source:
-            plan.retained_private.append(r)
-    for r, b in sorted(after_cb.items()):
+    for root, versions in sorted(source_plan_after.versions.items()):
+        for version in versions:
+            if version.analysis == source and not version.copied:
+                plan.retained_private.append(version.name)
+    for rule_name, owner, _f in sorted(source_plan_after.new_rules):
+        if owner == source:
+            plan.retained_private.append(rule_name)
+    for rule_name, b in sorted(source_bindings_after.items()):
         if b.owner == source:
-            plan.retained_private.append(f"script:{r}")
+            plan.retained_private.append(f"script:{rule_name}")
 
     # Deduplicate blockers while preserving order.
     plan.blocked = list(dict.fromkeys(plan.blocked))
     if not plan.is_blocked:
-        plan.writes = vfs.writes()
-        plan.modes = dict(vfs.modes)
-        plan.mtimes = {p: t for p, t in vfs.mtimes.items() if p in plan.writes}
-        plan.deletes = vfs.deletes()
-        for p, val in sorted(vfs.overlay.items()):
-            d = _compute_unified_diff(project, p, val)
-            if d:
-                plan.diffs[project.rel(p)] = d
+        plan.writes = proposed_files.writes()
+        plan.modes = dict(proposed_files.modes)
+        plan.mtimes = {
+            modified_path: mtime
+            for modified_path, mtime in proposed_files.mtimes.items()
+            if modified_path in plan.writes
+        }
+        plan.deletes = proposed_files.deletes()
+        for modified_path, content in sorted(proposed_files.overlay.items()):
+            file_diff = _compute_unified_diff(project, modified_path, content)
+            if file_diff:
+                plan.diffs[project.rel(modified_path)] = file_diff
     return plan
 
 
@@ -2424,172 +2884,185 @@ def _normalize_with_for_eq(block: str) -> list[tuple[str, object]] | None:
     parsed = _parse_with_directives(block)
     if parsed is None:
         return None
-    out: list[tuple[str, object]] = []
+    directives: list[tuple[str, object]] = []
     for dname, dlines, rest in parsed[2]:
         if dname == "params":
-            pk = _parse_params_keywords(dlines, rest)
-            out.append((dname, sorted(pk.items()) if pk is not None else dlines))
+            parameters = _parse_params_keywords(dlines, rest)
+            directives.append((dname, sorted(parameters.items()) if parameters is not None else dlines))
         else:
-            out.append((dname, [l.strip() for l in dlines]))
-    return sorted(out, key=lambda x: x[0])
+            directives.append((dname, [line.strip() for line in dlines]))
+    return sorted(directives, key=lambda x: x[0])
 
 
 # --- rendering ----------------------------------------------------------------------------
 
 
 def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = True) -> str:
-    S, T = plan.source, plan.target
-    out = [f"Selective promotion  {S} -> {T}"]
+    source, target = plan.source, plan.target
+    lines = [f"Selective promotion  {source} -> {target}"]
     if plan.moves:
         move_labels = []
-        for u in plan.moves:
-            if u.selector.kind == "config":
-                move_labels.append(f"{u.canonical_key}: {_show(u.target_before)} -> {_show(u.source_value)}")
-            elif u.selector.kind == "rule":
-                tag = " (merged)" if u.merged_into_target else ""
-                move_labels.append(f"{u.old_name} -> {u.new_name}{tag}")
-            elif u.selector.kind == "script":
-                move_labels.append(f"script {u.canonical_key}: {u.old_script_path} -> {u.new_script_path}")
-        out.append(f"Move                 {', '.join(move_labels)}")
+        for unit in plan.moves:
+            if unit.selector.kind == "config":
+                move_labels.append(
+                    f"{unit.canonical_key}: {_show(unit.target_before)} -> {_show(unit.source_value)}"
+                )
+            elif unit.selector.kind == "rule":
+                tag = " (merged)" if unit.merged_into_target else ""
+                move_labels.append(f"{unit.old_name} -> {unit.new_name}{tag}")
+            elif unit.selector.kind == "script":
+                move_labels.append(f"script {unit.canonical_key}: {unit.old_script_path} -> {unit.new_script_path}")
+        lines.append(f"Move                 {', '.join(move_labels)}")
     else:
-        out.append("Move                 (none)")
+        lines.append("Move                 (none)")
 
-    adopt = [i.name for i in plan.impacts if i.category == "adopt"]
+    adopt = [impact.name for impact in plan.impacts if impact.category == "adopt"]
     if adopt:
-        out.append(f"Adopt correction     {', '.join(adopt)}")
-    keep = [i for i in plan.impacts if i.category == "keep"]
+        lines.append(f"Adopt correction     {', '.join(adopt)}")
+    keep = [impact for impact in plan.impacts if impact.category == "keep"]
     if keep and plan.moves:
-        via = plan.edge_chain[1] if len(plan.edge_chain) > 2 else T
+        via = plan.edge_chain[1] if len(plan.edge_chain) > 2 else target
         keep_parts = []
-        for i in keep:
-            if i.name == S:
-                keep_parts.append(f"{S} (now inherits through {via})" if via != T else f"{S} (now inherits from {T})")
+        for impact in keep:
+            if impact.name == source:
+                keep_parts.append(
+                    f"{source} (now inherits through {via})"
+                    if via != target
+                    else f"{source} (now inherits from {target})"
+                )
             else:
-                keep_parts.append(i.name)
-        out.append(f"Keep correction      {', '.join(keep_parts)}")
-    loc_ov = [i for i in plan.impacts if i.overridden_items]
-    if loc_ov:
-        out.append("Locally overridden   " + ", ".join(f"{i.name} ({', '.join(i.overridden_items)})" for i in loc_ov))
+                keep_parts.append(impact.name)
+        lines.append(f"Keep correction      {', '.join(keep_parts)}")
+    local_overrides = [impact for impact in plan.impacts if impact.overridden_items]
+    if local_overrides:
+        lines.append(
+            "Locally overridden   "
+            + ", ".join(f"{impact.name} ({', '.join(impact.overridden_items)})" for impact in local_overrides)
+        )
     if plan.retained_private:
-        out.append(f"Keep private in {S}    {', '.join(plan.retained_private)}")
+        lines.append(f"Keep private in {source}    {', '.join(plan.retained_private)}")
     else:
-        out.append(f"Keep private in {S}    (none)")
+        lines.append(f"Keep private in {source}    (none)")
     if plan.redundants:
-        out.append("Redundant (kept)     " + ", ".join(u.canonical_key for u in plan.redundants))
-    outside = [i.name for i in plan.impacts if i.category in ("frozen", "unaffected")]
+        lines.append("Redundant (kept)     " + ", ".join(unit.canonical_key for unit in plan.redundants))
+    outside = [impact.name for impact in plan.impacts if impact.category in ("frozen", "unaffected")]
     if outside:
-        out.append(f"Outside live chain   {', '.join(outside)}")
-    out.append(f"Source after apply   {S} remains live, parent {plan.source_parent}")
+        lines.append(f"Outside live chain   {', '.join(outside)}")
+    lines.append(f"Source after apply   {source} remains live, parent {plan.source_parent}")
 
     if plan.renames:
-        out.append("Renames              " + ", ".join(f"{a} -> {b}" for a, b in plan.renames.items()))
+        lines.append("Renames              " + ", ".join(f"{a} -> {b}" for a, b in plan.renames.items()))
     if plan.source_removals:
-        out.append("Remove from source   " + ", ".join(plan.source_removals))
+        lines.append("Remove from source   " + ", ".join(plan.source_removals))
 
     # Detailed per-unit summary (values, ownership, digests).
-    out.append("")
-    out.append("Selected units:")
-    for u in plan.units:
-        if u.selector.kind == "config":
-            if u.status == "move":
-                out.append(
-                    f"  [move] {u.canonical_key}: {T} {_show(u.target_before)} ({u.target_before_origin or 'unset'}) "
-                    f"-> {_show(u.source_value)} (analysis:{T}); baseline {_show(u.base_value)} ({u.baseline_source})"
+    lines.append("")
+    lines.append("Selected units:")
+    for unit in plan.units:
+        if unit.selector.kind == "config":
+            if unit.status == "move":
+                lines.append(
+                    f"  [move] {unit.canonical_key}: {target} {_show(unit.target_before)} ({unit.target_before_origin or 'unset'}) "
+                    f"-> {_show(unit.source_value)} (analysis:{target}); baseline {_show(unit.base_value)} ({unit.baseline_source})"
                 )
-            elif u.status == "redundant":
-                out.append(f"  [redundant] {u.canonical_key}: {u.reason}")
+            elif unit.status == "redundant":
+                lines.append(f"  [redundant] {unit.canonical_key}: {unit.reason}")
             else:
-                out.append(f"  [blocked] {u.canonical_key}: {u.reason}")
-        elif u.selector.kind == "rule":
-            if u.status == "move":
-                action = "merge into" if u.merged_into_target else "move to"
-                out.append(
-                    f"  [move] rule {u.canonical_key}: {u.old_name} ({action} {u.new_name}, baseline {u.baseline_source})"
+                lines.append(f"  [blocked] {unit.canonical_key}: {unit.reason}")
+        elif unit.selector.kind == "rule":
+            if unit.status == "move":
+                action = "merge into" if unit.merged_into_target else "move to"
+                lines.append(
+                    f"  [move] rule {unit.canonical_key}: {unit.old_name} ({action} {unit.new_name}, baseline {unit.baseline_source})"
                 )
-            elif u.status == "redundant":
-                out.append(f"  [redundant] rule {u.canonical_key}: {u.reason}")
+            elif unit.status == "redundant":
+                lines.append(f"  [redundant] rule {unit.canonical_key}: {unit.reason}")
             else:
-                out.append(f"  [blocked] rule {u.canonical_key}: {u.reason}")
-        elif u.selector.kind == "script":
-            if u.status == "move":
-                tb = u.target_before_script or {}
-                out.append(
-                    f"  [move] script {u.canonical_key}: {tb.get('owner', '?')} "
-                    f"({(tb.get('sha256') or '?')[:12]}) -> {T} ({(u.new_sha256 or '?')[:12]}); "
-                    f"baseline {u.baseline_source}"
+                lines.append(f"  [blocked] rule {unit.canonical_key}: {unit.reason}")
+        elif unit.selector.kind == "script":
+            if unit.status == "move":
+                tb = unit.target_before_script or {}
+                lines.append(
+                    f"  [move] script {unit.canonical_key}: {tb.get('owner', '?')} "
+                    f"({(tb.get('sha256') or '?')[:12]}) -> {target} ({(unit.new_sha256 or '?')[:12]}); "
+                    f"baseline {unit.baseline_source}"
                 )
-            elif u.status == "redundant":
-                out.append(f"  [redundant] script {u.canonical_key}: {u.reason}")
+            elif unit.status == "redundant":
+                lines.append(f"  [redundant] script {unit.canonical_key}: {unit.reason}")
             else:
-                out.append(f"  [blocked] script {u.canonical_key}: {u.reason}")
+                lines.append(f"  [blocked] script {unit.canonical_key}: {unit.reason}")
 
     # Per-analysis diffs (distinguishing renames from behavior changes).
-    detail_impacts = [i for i in plan.impacts if i.keys or i.rules or i.added_rules or i.scripts]
+    detail_impacts = [
+        impact
+        for impact in plan.impacts
+        if impact.keys or impact.rules or impact.added_rules or impact.scripts
+    ]
     if detail_impacts:
-        out.append("")
-        out.append("Effective impacts:")
-        for i in detail_impacts:
-            parts = [f"{ptr}: {_show(b)} -> {_show(a)}" for ptr, b, a in i.keys]
-            for root, b, a, ro in i.rules:
+        lines.append("")
+        lines.append("Effective impacts:")
+        for impact in detail_impacts:
+            parts = [f"{ptr}: {_show(b)} -> {_show(a)}" for ptr, b, a in impact.keys]
+            for root, b, a, ro in impact.rules:
                 parts.append(f"rule {root}: {b} -> {a}" + (" (rename only)" if ro else ""))
-            for root, b, a, ro in i.added_rules:
+            for root, b, a, ro in impact.added_rules:
                 parts.append(f"added rule {root}: {b} -> {a}" + (" (rename only)" if ro else ""))
-            for root, b, a, oo in i.scripts:
+            for root, b, a, oo in impact.scripts:
                 parts.append(f"script {root}: {b} -> {a}" + (" (same bytes, ownership moved)" if oo else ""))
-            out.append(f"  {i.name} [{i.category}]: " + "; ".join(parts))
+            lines.append(f"  {impact.name} [{impact.category}]: " + "; ".join(parts))
 
     if plan.is_blocked:
-        out.append("")
-        out.append("Conflicts / blockers:")
-        for u in plan.units:
-            if u.status == "blocked":
-                out.append(f"  {u.selector.spec}: {u.reason}")
-        for b in plan.blocked:
-            out.append(f"  {b}")
-        out.append("Status               BLOCKED (no files changed)")
+        lines.append("")
+        lines.append("Conflicts / blockers:")
+        for unit in plan.units:
+            if unit.status == "blocked":
+                lines.append(f"  {unit.selector.spec}: {unit.reason}")
+        for blocker in plan.blocked:
+            lines.append(f"  {blocker}")
+        lines.append("Status               BLOCKED (no files changed)")
     else:
-        out.append("")
-        out.append("Conflicts            none")
+        lines.append("")
+        lines.append("Conflicts            none")
         if plan.shared_touched_note:
-            out.append(
+            lines.append(
                 "Note                 shared workflow files and config/defaults.yaml are NOT modified "
                 "(direct edits there remain project-wide)."
             )
         if plan.diffs:
-            out.append("")
-            out.append("File diffs:")
+            lines.append("")
+            lines.append("File diffs:")
             for _rel, diff_text in sorted(plan.diffs.items()):
-                out.append(diff_text.rstrip("\n"))
+                lines.append(diff_text.rstrip("\n"))
         if preview:
-            out.append("Preview only         no files changed")
-    return "\n".join(out)
+            lines.append("Preview only         no files changed")
+    return "\n".join(lines)
 
 
 # --- apply --------------------------------------------------------------------------------
 
 
-def _item_record(u: UnitPlan, source: str, target: str) -> dict:
+def _item_record(unit: UnitPlan, source: str, target: str) -> dict:
     rec: dict = {
-        "kind": u.selector.kind,
-        "selector": u.canonical_key,
+        "kind": unit.selector.kind,
+        "selector": unit.canonical_key,
         "old_owner": source,
         "new_owner": target,
-        "baseline_source": u.baseline_source,
-        "before_target": copy.deepcopy(u.before_target_state),
-        "after_target": copy.deepcopy(u.after_target_state),
+        "baseline_source": unit.baseline_source,
+        "before_target": copy.deepcopy(unit.before_target_state),
+        "after_target": copy.deepcopy(unit.after_target_state),
     }
-    if u.selector.kind == "config":
-        rec["source_value"] = copy.deepcopy(u.source_value)
-    elif u.selector.kind == "rule":
-        rec["rule_kind"] = u.rule_kind
-        rec["old_name"] = u.old_name
-        rec["new_name"] = u.new_name
-        rec["merged"] = u.merged_into_target
-    elif u.selector.kind == "script":
-        rec["old_path"] = u.old_script_path
-        rec["new_path"] = u.new_script_path
-        rec["old_sha256"] = u.old_sha256
-        rec["new_sha256"] = u.new_sha256
+    if unit.selector.kind == "config":
+        rec["source_value"] = copy.deepcopy(unit.source_value)
+    elif unit.selector.kind == "rule":
+        rec["rule_kind"] = unit.rule_kind
+        rec["old_name"] = unit.old_name
+        rec["new_name"] = unit.new_name
+        rec["merged"] = unit.merged_into_target
+    elif unit.selector.kind == "script":
+        rec["old_path"] = unit.old_script_path
+        rec["new_path"] = unit.new_script_path
+        rec["old_sha256"] = unit.old_sha256
+        rec["new_sha256"] = unit.new_sha256
     return rec
 
 
@@ -2601,7 +3074,7 @@ def promote_selective(project: Project, req: SelectiveRequest, *, apply: bool = 
         return Outcome(text), (2 if plan.is_blocked else 0)
 
     op_label = f"promote {req.source} --to {req.target or 'parent'} (selective)"
-    with Transaction(project, op_label) as tx:
+    with Transaction(project, op_label) as transaction:
         plan = make_selective_plan(project, req)
         text = render_selective(project, plan, preview=False)
         if plan.is_blocked:
@@ -2611,44 +3084,50 @@ def promote_selective(project: Project, req: SelectiveRequest, *, apply: bool = 
                 text + "\n\nAll selected items already match the target (local pins preserved); no files changed."
             ), 0
 
-        S, T = plan.source, plan.target
-        cres = resolve(project, S)
-        tres = resolve(project, T)
+        source, target = plan.source, plan.target
+        resolved_source = resolve(project, source)
+        resolved_target = resolve(project, target)
         # Every analysis whose state the plan checked: an uncommitted edit there could hide a
         # conflict that the committed file brings back.
-        affected_inputs = [f for n in plan.live_affected for f in files_read_by(project, resolve(project, n))]
+        affected_inputs = [
+            input_path
+            for analysis_name in plan.live_affected
+            for input_path in files_read_by(project, resolve(project, analysis_name))
+        ]
         clean_paths = (
-            files_read_by(project, cres)
-            + files_read_by(project, tres)
+            files_read_by(project, resolved_source)
+            + files_read_by(project, resolved_target)
             + affected_inputs
             + schema.schema_files(project)
-            + [project.lineage_file(n) for n in plan.edge_chain]
+            + [project.lineage_file(analysis_name) for analysis_name in plan.edge_chain]
             + list(plan.clean_extra)
             + list(plan.writes)
             + list(plan.deletes)
         )
-        tx.require_clean(clean_paths, why="selective promotion requires clean tracked inputs and destinations")
+        transaction.require_clean(
+            clean_paths, why="selective promotion requires clean tracked inputs and destinations"
+        )
         if plan.deletes:
-            tx.require_committed(plan.deletes, why="removed managed files must be recoverable from Git")
-        tx.require_not_running([S, T, *plan.live_affected])
-        tx.expected_digests = dict(plan.input_hashes)
+            transaction.require_committed(plan.deletes, why="removed managed files must be recoverable from Git")
+        transaction.require_not_running([source, target, *plan.live_affected])
+        transaction.expected_digests = dict(plan.input_hashes)
 
         for path, data in plan.writes.items():
-            tx.write(path, data, mode=plan.modes.get(path), mtime_ns=plan.mtimes.get(path))
+            transaction.write(path, data, mode=plan.modes.get(path), mtime_ns=plan.mtimes.get(path))
         for path in plan.deletes:
-            tx.delete(path)
+            transaction.delete(path)
             if project.analysis_scripts_dir in path.parents:
-                tx.prune_empty_dirs(path.parent, project.analysis_scripts_dir)
+                transaction.prune_empty_dirs(path.parent, project.analysis_scripts_dir)
 
         transfer_id = secrets.token_hex(8)
-        items = [_item_record(u, S, T) for u in plan.moves]
-        selectors_list = [u.selector.spec for u in plan.moves]
+        items = [_item_record(unit, source, target) for unit in plan.moves]
+        selectors_list = [unit.selector.spec for unit in plan.moves]
         file_hashes: dict[str, str | None] = {}
-        for p, data in sorted(plan.writes.items()):
+        for changed_path, data in sorted(plan.writes.items()):
             raw = data if isinstance(data, bytes) else data.encode("utf-8")
-            file_hashes[project.rel(p)] = scripts.sha256_bytes(raw)
-        for p in sorted(plan.deletes):
-            file_hashes[project.rel(p)] = None
+            file_hashes[project.rel(changed_path)] = scripts.sha256_bytes(raw)
+        for changed_path in sorted(plan.deletes):
+            file_hashes[project.rel(changed_path)] = None
 
         common = dict(
             transfer_id=transfer_id,
@@ -2658,33 +3137,41 @@ def promote_selective(project: Project, req: SelectiveRequest, *, apply: bool = 
             items=items,
             file_hashes=file_hashes,
         )
-        sl = lineage.load(project, S) or lineage.empty(S)
-        sl.setdefault("events", []).append(
-            lineage.event(project, "selective_promote", source=S, into=T,
-                          removed_from_source=list(plan.source_removals), **common)
+        source_lineage = lineage.load(project, source) or lineage.empty(source)
+        source_lineage.setdefault("events", []).append(
+            lineage.event(
+                project,
+                "selective_promote",
+                source=source,
+                into=target,
+                removed_from_source=list(plan.source_removals),
+                **common,
+            )
         )
-        tx.write(project.lineage_file(S), lineage.dumps(sl))
+        transaction.write(project.lineage_file(source), lineage.dumps(source_lineage))
 
-        tl = lineage.load(project, T) or lineage.empty(T)
-        tl.setdefault("events", []).append(
-            lineage.event(project, "selective_promoted_into", **{"from": S}, target=T, **common)
+        target_lineage = lineage.load(project, target) or lineage.empty(target)
+        target_lineage.setdefault("events", []).append(
+            lineage.event(project, "selective_promoted_into", **{"from": source}, target=target, **common)
         )
-        tx.write(project.lineage_file(T), lineage.dumps(tl))
+        transaction.write(project.lineage_file(target), lineage.dumps(target_lineage))
 
-    link_notes = [n for who in (T, S) if (n := ensure_link(project, who))]
-    changed = sorted(set([*plan.writes, *plan.deletes, project.lineage_file(S), project.lineage_file(T)]))
+    link_notes = [link_note for who in (target, source) if (link_note := ensure_link(project, who))]
+    changed = sorted(set([*plan.writes, *plan.deletes, project.lineage_file(source), project.lineage_file(target)]))
     notes = [text, *link_notes]
-    rerun = [i.name for i in plan.impacts if i.category == "adopt"]
+    rerun = [impact.name for impact in plan.impacts if impact.category == "adopt"]
     if rerun:
         notes.append(
             "Promotion updated definitions only (no jobs ran and no past results were modified). "
-            "To inspect reruns: 'snakemake -n' in " + ", ".join(f"results/{n}" for n in rerun) + "."
+            "To inspect reruns: 'snakemake -n' in "
+            + ", ".join(f"results/{analysis_name}" for analysis_name in rerun)
+            + "."
         )
-    notes.append("Changed paths:\n" + "\n".join(f"  {project.rel(p)}" for p in changed))
+    notes.append("Changed paths:\n" + "\n".join(f"  {project.rel(changed_path)}" for changed_path in changed))
     return Outcome(
-        f"Selectively promoted {len(plan.moves)} item(s) from {S} into {T}; {S} remains live (parent {plan.source_parent}).",
+        f"Selectively promoted {len(plan.moves)} item(s) from {source} into {target}; {source} remains live (parent {plan.source_parent}).",
         changed=changed,
-        commit_message=f"Selectively promote {S} -> {T}: {', '.join(u.canonical_key for u in plan.moves)}",
+        commit_message=f"Selectively promote {source} -> {target}: {', '.join(unit.canonical_key for unit in plan.moves)}",
         notes=notes,
     ), 0
 

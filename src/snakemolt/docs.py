@@ -67,14 +67,18 @@ class Entry:
 
     @property
     def columns(self) -> str | None:
-        for d in self.doc:
-            if d.strip().lower().startswith("columns:"):
-                return d.strip()[len("columns:"):].strip()
+        for doc_line in self.doc:
+            if doc_line.strip().lower().startswith("columns:"):
+                return doc_line.strip()[len("columns:"):].strip()
         return None
 
     @property
     def description(self) -> str:
-        return " ".join(d.strip() for d in self.doc if d.strip() and not d.strip().lower().startswith("columns:"))
+        return " ".join(
+            doc_line.strip()
+            for doc_line in self.doc
+            if doc_line.strip() and not doc_line.strip().lower().startswith("columns:")
+        )
 
 
 @dataclass
@@ -91,12 +95,12 @@ class Rule:
 
     @property
     def summary(self) -> str | None:
-        s = self.tags.get("summary")
-        return s.strip() if s and s.strip() else None
+        summary_text = self.tags.get("summary")
+        return summary_text.strip() if summary_text and summary_text.strip() else None
 
     @property
     def tag_list(self) -> list[str]:
-        return [t.strip() for t in (self.tags.get("tags") or "").split(",") if t.strip()]
+        return [tag.strip() for tag in (self.tags.get("tags") or "").split(",") if tag.strip()]
 
 
 @dataclass
@@ -129,9 +133,9 @@ def _string_mask(lines: list[str]) -> list[bool]:
                 inside = None
             continue
         mask.append(False)
-        for q in ('"""', "'''"):
-            if line.count(q) % 2 == 1:
-                inside = q
+        for quote_marker in ('"""', "'''"):
+            if line.count(quote_marker) % 2 == 1:
+                inside = quote_marker
     return mask
 
 
@@ -139,35 +143,35 @@ def _depth_state(text: str, in_quote: str | None = None) -> tuple[int, str | Non
     """Return ``(bracket_delta, ending_quote, stripped_text)`` skipping strings and ``#`` comments."""
     delta = 0
     quote = in_quote
-    i = 0
-    n = len(text)
-    end = n
-    while i < n:
-        ch = text[i]
+    position = 0
+    text_length = len(text)
+    end = text_length
+    while position < text_length:
+        character = text[position]
         if quote:
-            if len(quote) == 3 and text[i:i + 3] == quote:
+            if len(quote) == 3 and text[position:position + 3] == quote:
                 quote = None
-                i += 3
+                position += 3
                 continue
-            if ch == "\\" and i + 1 < n:
-                i += 2
+            if character == "\\" and position + 1 < text_length:
+                position += 2
                 continue
-            if len(quote) == 1 and ch == quote:
+            if len(quote) == 1 and character == quote:
                 quote = None
-        elif text[i:i + 3] in ('"""', "'''"):
-            quote = text[i:i + 3]
-            i += 3
+        elif text[position:position + 3] in ('"""', "'''"):
+            quote = text[position:position + 3]
+            position += 3
             continue
-        elif ch in ("'", '"'):
-            quote = ch
-        elif ch == "#":
-            end = i
+        elif character in ("'", '"'):
+            quote = character
+        elif character == "#":
+            end = position
             break
-        elif ch in "([{":
+        elif character in "([{":
             delta += 1
-        elif ch in ")]}":
+        elif character in ")]}":
             delta -= 1
-        i += 1
+        position += 1
     return delta, quote, text[:end]
 
 
@@ -187,51 +191,51 @@ def _split_entries(text: str) -> list[str]:
     cur: list[str] = []
     depth = 0
     quote: str | None = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
+    position = 0
+    text_length = len(text)
+    while position < text_length:
+        character = text[position]
         if quote:
-            if len(quote) == 3 and text[i:i + 3] == quote:
+            if len(quote) == 3 and text[position:position + 3] == quote:
                 cur.append(quote)
                 quote = None
-                i += 3
+                position += 3
                 continue
-            cur.append(ch)
-            if ch == "\\" and i + 1 < n:
-                i += 1
-                cur.append(text[i])
-            elif len(quote) == 1 and ch == quote:
+            cur.append(character)
+            if character == "\\" and position + 1 < text_length:
+                position += 1
+                cur.append(text[position])
+            elif len(quote) == 1 and character == quote:
                 quote = None
-        elif text[i:i + 3] in ('"""', "'''"):
-            quote = text[i:i + 3]
+        elif text[position:position + 3] in ('"""', "'''"):
+            quote = text[position:position + 3]
             cur.append(quote)
-            i += 3
+            position += 3
             continue
-        elif ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-        elif ch == "#":
-            nl = text.find("\n", i)
-            if nl == -1:
+        elif character in ("'", '"'):
+            quote = character
+            cur.append(character)
+        elif character == "#":
+            newline_index = text.find("\n", position)
+            if newline_index == -1:
                 break
             cur.append("\n")
-            i = nl + 1
+            position = newline_index + 1
             continue
-        elif ch in "([{":
+        elif character in "([{":
             depth += 1
-            cur.append(ch)
-        elif ch in ")]}":
+            cur.append(character)
+        elif character in ")]}":
             depth = max(0, depth - 1)
-            cur.append(ch)
-        elif ch == "," and depth == 0:
+            cur.append(character)
+        elif character == "," and depth == 0:
             part = "".join(cur).strip()
             if part:
                 parts.append(part)
             cur = []
         else:
-            cur.append(ch)
-        i += 1
+            cur.append(character)
+        position += 1
     part = "".join(cur).strip()
     if part:
         parts.append(part)
@@ -241,9 +245,9 @@ def _split_entries(text: str) -> list[str]:
 def _doc_parts(block: list[str]) -> tuple[dict, list[str]]:
     tags, text = {}, []
     for line in block:
-        m = TAG_RE.match(line)
-        if m:
-            tags[m.group("tag")] = m.group("value").strip()
+        match = TAG_RE.match(line)
+        if match:
+            tags[match.group("tag")] = match.group("value").strip()
         else:
             text.append(line[1:] if line.startswith(" ") else line)
     while text and not text[0].strip():
@@ -253,31 +257,35 @@ def _doc_parts(block: list[str]) -> tuple[dict, list[str]]:
     return tags, text
 
 
-def _resolve(entry: Entry) -> None:
-    e = entry.expr.strip().rstrip(",").strip()
+def _resolve_entry_pattern(entry: Entry) -> None:
+    expression = entry.expr.strip().rstrip(",").strip()
     while True:
-        m = re.fullmatch(rf"({'|'.join(WRAPPERS)})\((.*)\)", e, re.S)
-        if not m:
+        match = re.fullmatch(rf"({'|'.join(WRAPPERS)})\((.*)\)", expression, re.S)
+        if not match:
             break
-        entry.flags.append(m.group(1))
-        e = m.group(2).strip()
-    if re.fullmatch(STRING_RE.pattern, e, re.S) and not e[:1].lower() == "f":
-        entry.pattern = e[e.index(e[-1]) + 1:-1] if e[0] in "rRbBuU" else e[1:-1]
+        entry.flags.append(match.group(1))
+        expression = match.group(2).strip()
+    if re.fullmatch(STRING_RE.pattern, expression, re.S) and not expression[:1].lower() == "f":
+        entry.pattern = (
+            expression[expression.index(expression[-1]) + 1 : -1]
+            if expression[0] in "rRbBuU"
+            else expression[1:-1]
+        )
         return
-    m = re.match(rf"expand\(\s*({STRING_RE.pattern})\s*,", e, re.S)
-    if m:
-        lit = m.group(1)
-        entry.pattern = lit[lit.index(lit[-1]) + 1:-1]  # after any r/b/u prefix
+    match = re.match(rf"expand\(\s*({STRING_RE.pattern})\s*,", expression, re.S)
+    if match:
+        literal = match.group(1)
+        entry.pattern = literal[literal.index(literal[-1]) + 1:-1]  # after any r/b/u prefix
         entry.flags.append("expand")
         entry.unsupported = "expand() (the pattern is shown before expansion)"
         return
-    if e.startswith("unpack("):
+    if expression.startswith("unpack("):
         entry.unsupported = "unpack()"
         return
     # input functions, config lookups, concatenations: shown as unresolved, not warned about
 
 
-class _Parser:
+class _WorkflowDocParser:
     def __init__(self, text: str, rel: str):
         self.lines = text.splitlines()
         self.mask = _string_mask(self.lines)
@@ -285,19 +293,24 @@ class _Parser:
         self.findings: list[Finding] = []
         self.copied: list[tuple[int, int, str]] = []
         start = None
-        for i, l in enumerate(self.lines, start=1):
-            if l.startswith(FROZEN_BLOCK_START):
-                start = (i, l[len(FROZEN_BLOCK_START):].split()[0] if l[len(FROZEN_BLOCK_START):].split() else "?")
-            elif l.startswith(FROZEN_BLOCK_END) and start:
-                self.copied.append((start[0], i, start[1]))
+        for line_number, line in enumerate(self.lines, start=1):
+            if line.startswith(FROZEN_BLOCK_START):
+                start = (
+                    line_number,
+                    line[len(FROZEN_BLOCK_START) :].split()[0]
+                    if line[len(FROZEN_BLOCK_START) :].split()
+                    else "?",
+                )
+            elif line.startswith(FROZEN_BLOCK_END) and start:
+                self.copied.append((start[0], line_number, start[1]))
                 start = None
 
     def where(self, line: int) -> str:
         return f"{self.rel}:{line}"
 
     def copied_from(self, line: int) -> str | None:
-        for a, b, origin in self.copied:
-            if a <= line <= b:
+        for start_line, end_line, origin in self.copied:
+            if start_line <= line <= end_line:
                 return origin
         return None
 
@@ -305,103 +318,128 @@ class _Parser:
         if block and not self.copied_from(block[0][0]):
             self.findings.append(Finding("error", self.where(block[0][0]), f"orphaned #: comment: {why}"))
 
-    def body_end(self, i: int, indent: int) -> int:
+    def body_end(self, line_index: int, indent: int) -> int:
         """Index after the last line of the block that starts at line index ``i``."""
-        open_depth, open_quote, _ = _depth_state(self.lines[i])
+        open_depth, open_quote, _ = _depth_state(self.lines[line_index])
         if open_quote and len(open_quote) == 1:
             open_quote = None
-        j = i + 1
-        last = i
-        while j < len(self.lines):
-            l = self.lines[j]
-            if self.mask[j] or open_quote is not None or open_depth > 0 or (l.strip() and _indent(l) > indent):
-                last = j
-                delta, open_quote, _ = _depth_state(l, open_quote)
+        next_index = line_index + 1
+        last = line_index
+        while next_index < len(self.lines):
+            line = self.lines[next_index]
+            if (
+                self.mask[next_index]
+                or open_quote is not None
+                or open_depth > 0
+                or (line.strip() and _indent(line) > indent)
+            ):
+                last = next_index
+                delta, open_quote, _ = _depth_state(line, open_quote)
                 if open_quote and len(open_quote) == 1:
                     open_quote = None
                 open_depth = max(0, open_depth + delta)
-            elif l.strip():
+            elif line.strip():
                 break
-            j += 1
+            next_index += 1
         return last + 1
 
     def parse(self, doc: FileDoc) -> FileDoc:
         block: list[tuple[int, str]] = []
-        i = 0
-        n = len(self.lines)
-        while i < n:
-            raw, ln = self.lines[i], i + 1
-            if self.mask[i]:
-                i += 1
+        line_index = 0
+        line_count = len(self.lines)
+        while line_index < line_count:
+            raw, line_number = self.lines[line_index], line_index + 1
+            if self.mask[line_index]:
+                line_index += 1
                 continue
-            m = DOC_RE.match(raw)
-            if m:
-                block.append((ln, m.group("text")))
-                i += 1
+            match = DOC_RE.match(raw)
+            if match:
+                block.append((line_number, match.group("text")))
+                line_index += 1
                 continue
-            s = raw.strip()
-            if not s:
+            stripped_line = raw.strip()
+            if not stripped_line:
                 if block:
                     self._module_or_orphan(doc, block, "a blank line separates it from the code below")
                 block = []
-                i += 1
+                line_index += 1
                 continue
-            if s.startswith("#"):
-                i += 1
+            if stripped_line.startswith("#"):
+                line_index += 1
                 continue
-            m = RULE_RE.match(raw)
-            if m:
+            match = RULE_RE.match(raw)
+            if match:
                 block = self._take_module(doc, block)
-                end = self.body_end(i, _indent(raw))
-                tags, text = _doc_parts([t for _, t in block])
-                r = Rule(m.group("name"), m.group("kind"), ln, tags, text, copied_from=self.copied_from(ln))
-                r.entries = self._entries(i + 1, end, r)
-                doc.rules.append(r)
-                block, i = [], end
+                end = self.body_end(line_index, _indent(raw))
+                tags, text = _doc_parts([comment_text for _, comment_text in block])
+                rule = Rule(
+                    match.group("name"),
+                    match.group("kind"),
+                    line_number,
+                    tags,
+                    text,
+                    copied_from=self.copied_from(line_number),
+                )
+                rule.entries = self._entries(line_index + 1, end, rule)
+                doc.rules.append(rule)
+                block, line_index = [], end
                 continue
-            m = USE_RULE_RE.match(raw)
-            if m:
+            match = USE_RULE_RE.match(raw)
+            if match:
                 block = self._take_module(doc, block)
-                end = self.body_end(i, _indent(raw))
-                if m.group("module"):
-                    if m.group("base") == "*" and m.group("new") and m.group("new").endswith("*"):
-                        doc.imports.append((m.group("module"), m.group("new")[:-1]))
+                end = self.body_end(line_index, _indent(raw))
+                if match.group("module"):
+                    if match.group("base") == "*" and match.group("new") and match.group("new").endswith("*"):
+                        doc.imports.append((match.group("module"), match.group("new")[:-1]))
                     self.orphan(block, "module imports are not documented with #:")
-                elif m.group("new"):
-                    tags, text = _doc_parts([t for _, t in block])
+                elif match.group("new"):
+                    tags, text = _doc_parts([comment_text for _, comment_text in block])
                     body = "\n".join(
-                        l for l in self.lines[i + 1:end]
-                        if l.strip() and not l.strip().startswith("#")
+                        body_line
+                        for body_line in self.lines[line_index + 1 : end]
+                        if body_line.strip() and not body_line.strip().startswith("#")
                     )
-                    doc.rules.append(Rule(m.group("new"), "override", ln, tags, text, base=m.group("base").strip(),
-                                          body=_dedent(body), copied_from=self.copied_from(ln)))
-                block, i = [], end
+                    doc.rules.append(
+                        Rule(
+                            match.group("new"),
+                            "override",
+                            line_number,
+                            tags,
+                            text,
+                            base=match.group("base").strip(),
+                            body=_dedent(body),
+                            copied_from=self.copied_from(line_number),
+                        )
+                    )
+                block, line_index = [], end
                 continue
-            m = MODULE_RE.match(raw)
-            if m:
+            match = MODULE_RE.match(raw)
+            if match:
                 block = self._take_module(doc, block)
-                end = self.body_end(i, _indent(raw))
-                sm = SNAKEFILE_RE.search("\n".join(self.lines[i:end]))
+                end = self.body_end(line_index, _indent(raw))
+                sm = SNAKEFILE_RE.search("\n".join(self.lines[line_index:end]))
                 if sm:
-                    doc.module_files[m.group("name")] = sm.group("path")
+                    doc.module_files[match.group("name")] = sm.group("path")
                 self.orphan(block, "modules are documented in their own files")
-                block, i = [], end
+                block, line_index = [], end
                 continue
             # any other statement
             if block:
                 self._module_or_orphan(doc, block, "it is not above a rule, an override or a named input/output")
             block = []
             if COMPOUND_RE.match(raw):
-                i += 1  # read the body: rules may be defined inside if/else blocks and loops
+                line_index += 1  # read the body: rules may be defined inside if/else blocks and loops
             elif COMPOUND_HEAD_RE.match(raw) and _depth(raw) > 0:
                 depth = _depth(raw)
-                i += 1
-                while i < n and depth > 0:
-                    if not self.mask[i]:
-                        depth += _depth(self.lines[i])
-                    i += 1  # step past the closing '):' into the body
+                line_index += 1
+                while line_index < line_count and depth > 0:
+                    if not self.mask[line_index]:
+                        depth += _depth(self.lines[line_index])
+                    line_index += 1  # step past the closing '):' into the body
             else:
-                i = self.body_end(i, _indent(raw)) if raw.rstrip().endswith(":") else i + 1
+                line_index = (
+                    self.body_end(line_index, _indent(raw)) if raw.rstrip().endswith(":") else line_index + 1
+                )
         if block:
             self._module_or_orphan(doc, block, "nothing follows it")
         return doc
@@ -417,44 +455,62 @@ class _Parser:
         return block
 
     def _module_or_orphan(self, doc: FileDoc, block, why: str) -> None:
-        tags, text = _doc_parts([t for _, t in block])
+        tags, text = _doc_parts([description_line for _, description_line in block])
         if "module" in tags:
             if self.copied_from(block[0][0]):
                 return  # an ancestor's header, copied by freeze
             if doc.description:
                 self.findings.append(Finding("error", self.where(block[0][0]), "a second @module block"))
                 return
-            doc.description = " ".join([tags["module"], *[t.strip() for t in text if t.strip()]]).strip()
+            doc.description = " ".join(
+                [
+                    tags["module"],
+                    *[description_line.strip() for description_line in text if description_line.strip()],
+                ]
+            ).strip()
         else:
             self.orphan(block, why)
 
     def _entries(self, start: int, end: int, rule: Rule) -> list[Entry]:
         lines = [(j + 1, self.lines[j], self.mask[j]) for j in range(start, end)]
-        first = next((l for _, l, mk in lines if not mk and l.strip() and not l.strip().startswith("#")), None)
+        first = next(
+            (
+                line
+                for _, line, masked in lines
+                if not masked and line.strip() and not line.strip().startswith("#")
+            ),
+            None,
+        )
         if first is None:
             return []
-        d = _indent(first)
-        out: list[Entry] = []
-        k = 0
+        directive_indent = _indent(first)
+        entries: list[Entry] = []
+        line_index = 0
         pending: list[tuple[int, str]] = []
-        while k < len(lines):
-            ln, l, mk = lines[k]
-            if mk:
-                k += 1
+        while line_index < len(lines):
+            line_number, line, masked = lines[line_index]
+            if masked:
+                line_index += 1
                 continue
-            m = DIRECTIVE_RE.match(l)
-            if l.strip() and _indent(l) == d and m and not l.strip().startswith("#"):
-                self.orphan(pending, f"it is above the '{m.group('name')}:' directive, not an entry")
+            match = DIRECTIVE_RE.match(line)
+            if line.strip() and _indent(line) == directive_indent and match and not line.strip().startswith("#"):
+                self.orphan(pending, f"it is above the '{match.group('name')}:' directive, not an entry")
                 pending = []
-                directive = m.group("name")
-                block_end = k + 1
-                open_depth, open_quote, _ = _depth_state(m.group("rest"))
+                directive = match.group("name")
+                block_end = line_index + 1
+                open_depth, open_quote, _ = _depth_state(match.group("rest"))
                 if open_quote and len(open_quote) == 1:
                     open_quote = None
                 while block_end < len(lines):
-                    l2, mk2 = lines[block_end][1], lines[block_end][2]
-                    if mk2 or open_quote is not None or open_depth > 0 or not l2.strip() or _indent(l2) > d:
-                        delta, open_quote, _ = _depth_state(l2, open_quote)
+                    next_line, next_masked = lines[block_end][1], lines[block_end][2]
+                    if (
+                        next_masked
+                        or open_quote is not None
+                        or open_depth > 0
+                        or not next_line.strip()
+                        or _indent(next_line) > directive_indent
+                    ):
+                        delta, open_quote, _ = _depth_state(next_line, open_quote)
                         if open_quote and len(open_quote) == 1:
                             open_quote = None
                         open_depth = max(0, open_depth + delta)
@@ -462,28 +518,30 @@ class _Parser:
                         continue
                     break
                 if directive in FILE_DIRECTIVES:
-                    out += self._directive_entries(directive, ln, m.group("rest"), lines[k + 1:block_end], rule)
+                    entries += self._directive_entries(
+                        directive, line_number, match.group("rest"), lines[line_index + 1 : block_end], rule
+                    )
                 else:
-                    for ln2, l2, mk2 in lines[k + 1:block_end]:
-                        dm = DOC_RE.match(l2)
-                        if dm and not mk2:
-                            pending.append((ln2, dm.group("text")))
-                        elif l2.strip():
+                    for ln2, next_line, next_masked in lines[line_index + 1:block_end]:
+                        comment_match = DOC_RE.match(next_line)
+                        if comment_match and not next_masked:
+                            pending.append((ln2, comment_match.group("text")))
+                        elif next_line.strip():
                             self.orphan(pending, f"#: documents entries of {', '.join(FILE_DIRECTIVES)} only")
                             pending = []
                     self.orphan(pending, f"#: documents entries of {', '.join(FILE_DIRECTIVES)} only")
                     pending = []
-                k = block_end
+                line_index = block_end
                 continue
-            dm = DOC_RE.match(l)
-            if dm:
-                pending.append((ln, dm.group("text")))
-            k += 1
+            comment_match = DOC_RE.match(line)
+            if comment_match:
+                pending.append((line_number, comment_match.group("text")))
+            line_index += 1
         self.orphan(pending, "nothing follows it in the rule")
-        return out
+        return entries
 
     def _directive_entries(self, directive: str, ln: int, rest: str, block, rule: Rule) -> list[Entry]:
-        out: list[Entry] = []
+        entries: list[Entry] = []
         items: list[tuple[int, str, list[str], bool]] = []  # line, text, doc, multi-line
         doc: list[tuple[int, str]] = []
         cur: list[str] = []
@@ -491,100 +549,117 @@ class _Parser:
 
         def flush(end_ln: int) -> None:
             nonlocal cur, cur_quote
-            for idx, part in enumerate(_split_entries("\n".join(cur))):
+            for entry_index, part in enumerate(_split_entries("\n".join(cur))):
                 is_multi = "\n" in part
-                clean = " ".join(p.strip() for p in part.split("\n")).strip()
+                clean = " ".join(fragment.strip() for fragment in part.split("\n")).strip()
                 if clean:
-                    items.append((cur_line if idx == 0 else end_ln, clean, cur_doc if idx == 0 else [], is_multi))
+                    items.append(
+                        (
+                            cur_line if entry_index == 0 else end_ln,
+                            clean,
+                            cur_doc if entry_index == 0 else [],
+                            is_multi,
+                        )
+                    )
             cur = []
             cur_quote = None
 
         def start_line(line_no: int, raw: str, d_lines: list[str]) -> None:
             nonlocal cur, cur_line, cur_doc, depth, cur_quote
-            dd, q, stripped = _depth_state(raw)
-            if q and len(q) == 1:
-                q = None
+            depth_change, open_quote, stripped = _depth_state(raw)
+            if open_quote and len(open_quote) == 1:
+                open_quote = None
             cleaned = stripped.strip()
             if not cleaned:
                 return
-            if dd > 0 or q is not None:
+            if depth_change > 0 or open_quote is not None:
                 parts = _split_entries(cleaned)
-                for idx, part in enumerate(parts[:-1]):
-                    items.append((line_no, part, d_lines if idx == 0 else [], False))
+                for entry_index, part in enumerate(parts[:-1]):
+                    items.append((line_no, part, d_lines if entry_index == 0 else [], False))
                 cur = [parts[-1]] if parts else [cleaned]
                 cur_line = line_no
                 cur_doc = d_lines if len(parts) <= 1 else []
-                depth = max(0, dd)
-                cur_quote = q
+                depth = max(0, depth_change)
+                cur_quote = open_quote
             else:
-                for idx, part in enumerate(_split_entries(cleaned)):
-                    items.append((line_no, part, d_lines if idx == 0 else [], False))
+                for entry_index, part in enumerate(_split_entries(cleaned)):
+                    items.append((line_no, part, d_lines if entry_index == 0 else [], False))
 
         start_line(ln, rest, [])
-        for ln2, l2, mk in block:
+        for line_number, line_text, masked in block:
             if cur:
-                dd, cur_quote, stripped = _depth_state(l2, cur_quote)
+                depth_change, cur_quote, stripped = _depth_state(line_text, cur_quote)
                 if cur_quote and len(cur_quote) == 1:
                     cur_quote = None
                 piece = stripped.strip()
                 if piece:
                     cur.append(piece)
-                depth += dd
+                depth += depth_change
                 if depth <= 0 and cur_quote is None:
-                    flush(ln2)
+                    flush(line_number)
                 continue
-            s = l2.strip()
-            if not s:
+            stripped_line = line_text.strip()
+            if not stripped_line:
                 if doc:
                     self.orphan(doc, "a blank line separates it from the entry")
                 doc = []
                 continue
-            dm = DOC_RE.match(l2)
-            if dm:
-                doc.append((ln2, dm.group("text")))
+            comment_match = DOC_RE.match(line_text)
+            if comment_match:
+                doc.append((line_number, comment_match.group("text")))
                 continue
-            if s.startswith("#"):
+            if stripped_line.startswith("#"):
                 continue
-            start_line(ln2, s, [t for _, t in doc])
+            start_line(line_number, stripped_line, [comment_text for _, comment_text in doc])
             doc = []
         if cur:
             flush(cur_line)
         self.orphan(doc, "nothing follows it")
-        for line, text, d, multi in items:
-            m = NAMED_RE.match(text)
-            name, expr = (m.group("name"), m.group("expr")) if m else (None, text)
-            e = Entry(directive, name, expr.strip().rstrip(","), line, [x[1:] if x.startswith(" ") else x for x in d])
+        for line, text, doc_lines, multi in items:
+            entry_match = NAMED_RE.match(text)
+            name, expr = (entry_match.group("name"), entry_match.group("expr")) if entry_match else (None, text)
+            entry = Entry(
+                directive,
+                name,
+                expr.strip().rstrip(","),
+                line,
+                [doc_line[1:] if doc_line.startswith(" ") else doc_line for doc_line in doc_lines],
+            )
             if name is None and expr.strip().rstrip(","):
-                e.unsupported = "a positional entry (name it to document it)"
+                entry.unsupported = "a positional entry (name it to document it)"
             else:
-                _resolve(e)
-                if multi and not e.unsupported:
-                    e.unsupported = "an entry over several lines"
-            if name is None and d:
-                self.orphan([(line - 1, d[0])], "only named entries can be documented")
-                e.doc = []
-            out.append(e)
-        return out
+                _resolve_entry_pattern(entry)
+                if multi and not entry.unsupported:
+                    entry.unsupported = "an entry over several lines"
+            if name is None and doc_lines:
+                self.orphan([(line - 1, doc_lines[0])], "only named entries can be documented")
+                entry.doc = []
+            entries.append(entry)
+        return entries
 
 
 def _dedent(text: str) -> str:
     lines = text.splitlines()
-    ind = min((_indent(l) for l in lines if l.strip()), default=0)
-    return "\n".join(l[ind:] for l in lines)
+    common_indent = min((_indent(line) for line in lines if line.strip()), default=0)
+    return "\n".join(line[common_indent:] for line in lines)
 
 
 # --- the project's files ----------------------------------------------------------------
 
 
 def source_files(project: Project) -> list[Path]:
-    wf = project.workflow_dir
+    workflow_dir = project.workflow_dir
     out = []
-    for p in sorted(wf.rglob("*")):
-        rel = p.relative_to(wf)
-        if not p.is_file() or any(part.startswith(".") for part in rel.parts) or rel.parts[0] in ("profiles", "analysis_scripts"):
+    for source_path in sorted(workflow_dir.rglob("*")):
+        rel = source_path.relative_to(workflow_dir)
+        if (
+            not source_path.is_file()
+            or any(part.startswith(".") for part in rel.parts)
+            or rel.parts[0] in ("profiles", "analysis_scripts")
+        ):
             continue
-        if p.name == "Snakefile" or p.suffix in (".smk", ".snakefile"):
-            out.append(p)
+        if source_path.name == "Snakefile" or source_path.suffix in (".smk", ".snakefile"):
+            out.append(source_path)
     return out
 
 
@@ -595,56 +670,62 @@ def _page_for(rel_wf: Path) -> str:
 def collect(project: Project) -> tuple[list[FileDoc], list[Finding]]:
     analyses = set(project.analyses())
     docs, findings = [], []
-    for p in source_files(project):
-        rel_wf = p.relative_to(project.workflow_dir)
+    for source_path in source_files(project):
+        rel_wf = source_path.relative_to(project.workflow_dir)
         group, module, analysis = "workflow", None, None
         if rel_wf.parts[0] == "modules" and len(rel_wf.parts) > 2:
             group, module = "module", rel_wf.parts[1]
-        elif rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and p.stem in analyses:
-            group, analysis = "analysis", p.stem
-        fd = FileDoc(project.rel(p), _page_for(rel_wf), rel_wf.as_posix(), group, module)
-        parser = _Parser(p.read_text(), project.rel(p))
-        parser.parse(fd)
-        docs.append(fd)
+        elif rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and source_path.stem in analyses:
+            group, analysis = "analysis", source_path.stem
+        file_doc = FileDoc(project.rel(source_path), _page_for(rel_wf), rel_wf.as_posix(), group, module)
+        parser = _WorkflowDocParser(source_path.read_text(), project.rel(source_path))
+        parser.parse(file_doc)
+        docs.append(file_doc)
         findings += parser.findings
     return docs, findings
 
 
 def _no_summary(project: Project) -> set[str]:
     try:
-        s = project.settings()
+        settings = project.settings()
     except Exception:
-        s = {}
-    return set((s.get("docs") or {}).get("no_summary", DEFAULT_NO_SUMMARY))
+        settings = {}
+    return set((settings.get("docs") or {}).get("no_summary", DEFAULT_NO_SUMMARY))
 
 
 def lint(project: Project, docs: list[FileDoc]) -> list[Finding]:
     out = []
     exempt = _no_summary(project)
-    for fd in docs:
-        if not fd.description:
-            out.append(Finding("warning", fd.rel, "no '#: @module:' block describes the file"))
-        for r in fd.rules:
-            where = f"{fd.rel}:{r.line}"
-            if r.copied_from:
+    for file_doc in docs:
+        if not file_doc.description:
+            out.append(Finding("warning", file_doc.rel, "no '#: @module:' block describes the file"))
+        for rule in file_doc.rules:
+            where = f"{file_doc.rel}:{rule.line}"
+            if rule.copied_from:
                 continue
-            if r.kind == "override":
-                if not r.summary:
-                    out.append(Finding("warning", where, f"override {r.name!r} has no @summary"))
-                elif r.summary.upper().startswith("TODO"):
-                    out.append(Finding("warning", where, f"override {r.name!r}: the @summary is still a TODO"))
+            if rule.kind == "override":
+                if not rule.summary:
+                    out.append(Finding("warning", where, f"override {rule.name!r} has no @summary"))
+                elif rule.summary.upper().startswith("TODO"):
+                    out.append(Finding("warning", where, f"override {rule.name!r}: the @summary is still a TODO"))
                 continue
-            if r.name in exempt:
+            if rule.name in exempt:
                 continue
-            if not r.summary:
-                out.append(Finding("error", where, f"rule {r.name!r} has no @summary "
-                                                   "(or list it under [docs] no_summary in snakemolt.toml)"))
-            for e in r.entries:
-                label = f"{r.name}.{e.directive}" + (f".{e.name}" if e.name else "")
-                if e.unsupported:
-                    out.append(Finding("warning", f"{fd.rel}:{e.line}", f"{label}: {e.unsupported}"))
-                if e.name and not e.doc and e.directive in ("input", "output"):
-                    out.append(Finding("warning", f"{fd.rel}:{e.line}", f"{label} is not documented"))
+            if not rule.summary:
+                out.append(
+                    Finding(
+                        "error",
+                        where,
+                        f"rule {rule.name!r} has no @summary "
+                        "(or list it under [docs] no_summary in snakemolt.toml)",
+                    )
+                )
+            for entry in rule.entries:
+                label = f"{rule.name}.{entry.directive}" + (f".{entry.name}" if entry.name else "")
+                if entry.unsupported:
+                    out.append(Finding("warning", f"{file_doc.rel}:{entry.line}", f"{label}: {entry.unsupported}"))
+                if entry.name and not entry.doc and entry.directive in ("input", "output"):
+                    out.append(Finding("warning", f"{file_doc.rel}:{entry.line}", f"{label} is not documented"))
     return out
 
 
@@ -670,70 +751,78 @@ def rule_index(docs: list[FileDoc]) -> dict[str, tuple[FileDoc, Rule]]:
     """Name as used in the workflow -> where it is defined (module rules get their prefix)."""
     imports: dict[str, str] = {}  # module name in 'module <name>:' -> prefix
     alias: dict[str, str] = {}  # directory under workflow/modules/ -> module name
-    for fd in docs:
-        for m, prefix in fd.imports:
+    for file_doc in docs:
+        for m, prefix in file_doc.imports:
             imports[m] = prefix
-        for m, path in fd.module_files.items():
+        for m, path in file_doc.module_files.items():
             parts = Path(path).parts
             if len(parts) > 1 and parts[0] == "modules":
                 alias[parts[1]] = m
-    idx = {}
-    for fd in docs:
-        for r in fd.rules:
-            if r.copied_from:
+    rule_lookup = {}
+    for file_doc in docs:
+        for rule in file_doc.rules:
+            if rule.copied_from:
                 continue
-            prefix = imports.get(alias.get(fd.module, fd.module), "") if fd.module else ""
-            name = prefix + r.name if fd.group == "module" and r.kind != "override" else r.name
-            idx.setdefault(name, (fd, r))
-    return idx
+            prefix = imports.get(alias.get(file_doc.module, file_doc.module), "") if file_doc.module else ""
+            name = prefix + rule.name if file_doc.group == "module" and rule.kind != "override" else rule.name
+            rule_lookup.setdefault(name, (file_doc, rule))
+    return rule_lookup
 
 
 def render_page(fd: FileDoc, index: dict) -> str:
-    out = [HEADER, f"# {fd.title}\n"]
+    lines = [HEADER, f"# {fd.title}\n"]
     if fd.description:
-        out.append(fd.description + "\n")
-    out.append(f"Source: `{fd.rel}`\n")
+        lines.append(fd.description + "\n")
+    lines.append(f"Source: `{fd.rel}`\n")
     if fd.imports:
-        out.append("Modules imported here: " + ", ".join(f"`{m}` (rules as `{p}*`)" for m, p in fd.imports) + "\n")
-    for r in fd.rules:
-        out.append(f'<a id="{_anchor(r.name)}"></a>\n')
-        kind = {"checkpoint": " (checkpoint)", "override": " (override)"}.get(r.kind, "")
-        out.append(f"## {r.name}{kind}\n")
-        if r.copied_from:
-            out.append(f"*Copied from `{r.copied_from}` when this analysis was frozen.*\n")
-        out.append(f"**{r.summary}**\n" if r.summary else "*No summary.*\n")
-        if r.tag_list:
-            out.append("Tags: " + ", ".join(f"`{t}`" for t in r.tag_list) + "\n")
-        if r.tags.get("supersedes"):
-            out.append(f"Supersedes `{r.tags['supersedes']}`.\n")
-        if r.text:
-            out.append("\n".join(t.rstrip() for t in r.text).strip() + "\n")
-        if r.kind == "override":
-            local = next((x for x in fd.rules if x.name == r.base), None)
-            target = (fd, local) if local else index.get(r.base)
-            ref = f"[`{r.base}`]({_rel_link(fd.page, target[0].page, _anchor(target[1].name))})" if target else f"`{r.base}`"
-            out.append(f"Extends {ref}. Changes:\n")
-            out.append("```python\n" + (r.body or "# (nothing yet)") + "\n```\n")
+        lines.append(
+            "Modules imported here: " + ", ".join(f"`{m}` (rules as `{p}*`)" for m, p in fd.imports) + "\n"
+        )
+    for rule in fd.rules:
+        lines.append(f'<a id="{_anchor(rule.name)}"></a>\n')
+        kind = {"checkpoint": " (checkpoint)", "override": " (override)"}.get(rule.kind, "")
+        lines.append(f"## {rule.name}{kind}\n")
+        if rule.copied_from:
+            lines.append(f"*Copied from `{rule.copied_from}` when this analysis was frozen.*\n")
+        lines.append(f"**{rule.summary}**\n" if rule.summary else "*No summary.*\n")
+        if rule.tag_list:
+            lines.append("Tags: " + ", ".join(f"`{tag}`" for tag in rule.tag_list) + "\n")
+        if rule.tags.get("supersedes"):
+            lines.append(f"Supersedes `{rule.tags['supersedes']}`.\n")
+        if rule.text:
+            lines.append("\n".join(description_line.rstrip() for description_line in rule.text).strip() + "\n")
+        if rule.kind == "override":
+            local = next((candidate_rule for candidate_rule in fd.rules if candidate_rule.name == rule.base), None)
+            target = (fd, local) if local else index.get(rule.base)
+            ref = (
+                f"[`{rule.base}`]({_rel_link(fd.page, target[0].page, _anchor(target[1].name))})"
+                if target
+                else f"`{rule.base}`"
+            )
+            lines.append(f"Extends {ref}. Changes:\n")
+            lines.append("```python\n" + (rule.body or "# (nothing yet)") + "\n```\n")
             continue
         for directive in FILE_DIRECTIVES:
-            es = [e for e in r.entries if e.directive == directive]
-            if not es:
+            directive_entries = [entry for entry in rule.entries if entry.directive == directive]
+            if not directive_entries:
                 continue
-            out.append(f"**{directive.capitalize()}**\n")
-            out.append("| Name | Path | Description |\n|---|---|---|")
-            for e in es:
-                if e.pattern is not None:
-                    path = f"`{e.pattern}`"
+            lines.append(f"**{directive.capitalize()}**\n")
+            lines.append("| Name | Path | Description |\n|---|---|---|")
+            for entry in directive_entries:
+                if entry.pattern is not None:
+                    path = f"`{entry.pattern}`"
                 else:
-                    path = f"unresolved: `{_cell(e.expr)}`"
-                if e.flags:
-                    path += " (" + ", ".join(e.flags) + ")"
-                desc = e.description
-                if e.columns:
-                    desc = (desc + " " if desc else "") + f"Columns: {e.columns.rstrip('.')}."
-                out.append(f"| {('`' + e.name + '`') if e.name else '(positional)'} | {_cell(path)} | {_cell(desc) or '—'} |")
-            out.append("")
-    return "\n".join(out).rstrip("\n") + "\n"
+                    path = f"unresolved: `{_cell(entry.expr)}`"
+                if entry.flags:
+                    path += " (" + ", ".join(entry.flags) + ")"
+                desc = entry.description
+                if entry.columns:
+                    desc = (desc + " " if desc else "") + f"Columns: {entry.columns.rstrip('.')}."
+                lines.append(
+                    f"| {('`' + entry.name + '`') if entry.name else '(positional)'} | {_cell(path)} | {_cell(desc) or '—'} |"
+                )
+            lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 @dataclass
@@ -750,27 +839,27 @@ class Coverage:
 
 
 def coverage(project: Project, docs: list[FileDoc]) -> Coverage:
-    c = Coverage()
+    stats = Coverage()
     exempt = _no_summary(project)
-    for fd in docs:
-        for r in fd.rules:
-            if r.copied_from:
+    for file_doc in docs:
+        for rule in file_doc.rules:
+            if rule.copied_from:
                 continue
-            if r.kind == "override":
-                c.overrides += 1
-                c.overrides_documented += bool(r.summary and not r.summary.upper().startswith("TODO"))
+            if rule.kind == "override":
+                stats.overrides += 1
+                stats.overrides_documented += bool(rule.summary and not rule.summary.upper().startswith("TODO"))
                 continue
-            c.rules += 1
-            if r.name in exempt:
-                c.rules_exempt += 1
+            stats.rules += 1
+            if rule.name in exempt:
+                stats.rules_exempt += 1
                 continue
-            c.rules_documented += bool(r.summary)
-            for e in r.entries:
-                c.decls += 1
-                c.decls_documented += bool(e.doc)
-                c.decls_unreadable += e.pattern is None
-                c.decls_warned += e.pattern is not None and e.unsupported is not None
-    return c
+            stats.rules_documented += bool(rule.summary)
+            for entry in rule.entries:
+                stats.decls += 1
+                stats.decls_documented += bool(entry.doc)
+                stats.decls_unreadable += entry.pattern is None
+                stats.decls_warned += entry.pattern is not None and entry.unsupported is not None
+    return stats
 
 
 def render_index(project: Project, docs: list[FileDoc], index: dict) -> str:
@@ -778,40 +867,56 @@ def render_index(project: Project, docs: list[FileDoc], index: dict) -> str:
            "Generated by `snakemolt docs build` from the `#:` comments in `workflow/`. "
            "Edit the comments, not these pages.\n"]
     groups = [("workflow", "Workflow files"), ("module", "Modules"), ("analysis", "Analysis overrides")]
-    for g, title in groups:
-        fds = [fd for fd in docs if fd.group == g]
-        if not fds:
+    for group, title in groups:
+        group_docs = [file_doc for file_doc in docs if file_doc.group == group]
+        if not group_docs:
             continue
         out.append(f"## {title}\n")
-        out += [f"- [{fd.title}]({fd.page})" + (f" — {fd.description}" if fd.description else "") for fd in fds]
+        out += [
+            f"- [{file_doc.title}]({file_doc.page})"
+            + (f" — {file_doc.description}" if file_doc.description else "")
+            for file_doc in group_docs
+        ]
         out.append("")
-    rules = sorted(((name, fd, r) for name, (fd, r) in index.items() if r.kind != "override"), key=lambda x: x[0])
+    rules = sorted(
+        ((name, file_doc, rule) for name, (file_doc, rule) in index.items() if rule.kind != "override"),
+        key=lambda x: x[0],
+    )
     if rules:
         out.append("## Rules by name\n")
         out.append("| Rule | Summary | Defined in |\n|---|---|---|")
-        for name, fd, r in rules:
-            shown = f"`{name}`" + (f" (`{r.name}` in module {fd.module})" if name != r.name else "")
-            out.append(f"| {shown} | {_cell(r.summary or '—')} | [{fd.title}]({fd.page}#{_anchor(r.name)}) |")
+        for name, file_doc, rule in rules:
+            shown = f"`{name}`" + (f" (`{rule.name}` in module {file_doc.module})" if name != rule.name else "")
+            out.append(
+                f"| {shown} | {_cell(rule.summary or '—')} | [{file_doc.title}]({file_doc.page}#{_anchor(rule.name)}) |"
+            )
         out.append("")
     tags: dict[str, list] = {}
-    for name, fd, r in rules:
-        for t in r.tag_list:
-            tags.setdefault(t, []).append((name, fd, r))
+    for name, file_doc, rule in rules:
+        for tag in rule.tag_list:
+            tags.setdefault(tag, []).append((name, file_doc, rule))
     if tags:
         out.append("## Rules by tag\n")
-        for t in sorted(tags):
-            out.append(f"### {t}\n")
-            out += [f"- [`{name}`]({fd.page}#{_anchor(r.name)})" + (f" — {r.summary}" if r.summary else "")
-                    for name, fd, r in tags[t]]
+        for tag in sorted(tags):
+            out.append(f"### {tag}\n")
+            out += [
+                f"- [`{name}`]({file_doc.page}#{_anchor(rule.name)})"
+                + (f" — {rule.summary}" if rule.summary else "")
+                for name, file_doc, rule in tags[tag]
+            ]
             out.append("")
-    c = coverage(project, docs)
+    stats = coverage(project, docs)
     out.append("## Coverage\n")
     out.append("| | Total | Documented | Other |\n|---|---|---|---|")
-    out.append(f"| Rules (each counted in its defining file) | {c.rules} | {c.rules_documented} | "
-               f"{c.rules_exempt} exempt ({', '.join(sorted(_no_summary(project)))}) |")
-    out.append(f"| Inputs, outputs, logs, benchmarks of non-exempt rules | {c.decls} | {c.decls_documented} | "
-               f"{c.decls_unreadable} with a path not readable statically, {c.decls_warned} read with a warning |")
-    out.append(f"| Overrides | {c.overrides} | {c.overrides_documented} | |")
+    out.append(
+        f"| Rules (each counted in its defining file) | {stats.rules} | {stats.rules_documented} | "
+        f"{stats.rules_exempt} exempt ({', '.join(sorted(_no_summary(project)))}) |"
+    )
+    out.append(
+        f"| Inputs, outputs, logs, benchmarks of non-exempt rules | {stats.decls} | {stats.decls_documented} | "
+        f"{stats.decls_unreadable} with a path not readable statically, {stats.decls_warned} read with a warning |"
+    )
+    out.append(f"| Overrides | {stats.overrides} | {stats.overrides_documented} | |")
     return "\n".join(out).rstrip("\n") + "\n"
 
 
@@ -828,14 +933,14 @@ class Report:
 
     @property
     def errors(self) -> list[Finding]:
-        return [f for f in self.findings if f.level == "error"]
+        return [finding for finding in self.findings if finding.level == "error"]
 
 
 def generate(project: Project) -> Report:
     docs, findings = collect(project)
     findings += lint(project, docs)
     index = rule_index(docs)
-    pages = {fd.page: render_page(fd, index) for fd in docs}
+    pages = {file_doc.page: render_page(file_doc, index) for file_doc in docs}
     pages["index.md"] = render_index(project, docs, index)
     findings.sort(key=lambda f: (f.level != "error", f.where, f.message))
     return Report(pages, findings)
@@ -845,39 +950,47 @@ def _existing(project: Project) -> dict[str, Path]:
     root = project.root / REFERENCE
     if not root.is_dir():
         return {}
-    return {p.relative_to(root).as_posix(): p for p in sorted(root.rglob("*")) if p.is_file() and p.name not in KEEP}
+    return {
+        page_path.relative_to(root).as_posix(): page_path
+        for page_path in sorted(root.rglob("*"))
+        if page_path.is_file() and page_path.name not in KEEP
+    }
 
 
 def check(project: Project) -> Report:
-    rep = generate(project)
+    report = generate(project)
     have = _existing(project)
-    for page, text in rep.pages.items():
+    for page, text in report.pages.items():
         if page not in have:
-            rep.stale.append(f"{REFERENCE / page} is missing")
+            report.stale.append(f"{REFERENCE / page} is missing")
         elif have[page].read_text() != text:
-            rep.stale.append(f"{REFERENCE / page} is out of date")
+            report.stale.append(f"{REFERENCE / page} is out of date")
     for page in have:
-        if page not in rep.pages:
-            rep.stale.append(f"{REFERENCE / page} documents a file that no longer exists")
-    return rep
+        if page not in report.pages:
+            report.stale.append(f"{REFERENCE / page} documents a file that no longer exists")
+    return report
 
 
 def build(project: Project) -> Report:
-    rep = generate(project)
+    report = generate(project)
     root = project.root / REFERENCE
     have = _existing(project)
-    for page, text in rep.pages.items():
-        p = root / page
+    for page, text in report.pages.items():
+        page_path = root / page
         if page in have and have[page].read_text() == text:
             continue
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-        rep.written.append(page)
-    for page, p in have.items():
-        if page not in rep.pages:
-            p.unlink()
-            rep.removed.append(page)
-    for d in sorted((x for x in root.rglob("*") if x.is_dir()), key=lambda x: len(x.parts), reverse=True):
-        if not any(d.iterdir()):
-            d.rmdir()
-    return rep
+        page_path.parent.mkdir(parents=True, exist_ok=True)
+        page_path.write_text(text)
+        report.written.append(page)
+    for page, page_path in have.items():
+        if page not in report.pages:
+            page_path.unlink()
+            report.removed.append(page)
+    for directory in sorted(
+        (candidate_dir for candidate_dir in root.rglob("*") if candidate_dir.is_dir()),
+        key=lambda candidate_dir: len(candidate_dir.parts),
+        reverse=True,
+    ):
+        if not any(directory.iterdir()):
+            directory.rmdir()
+    return report

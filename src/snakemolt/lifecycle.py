@@ -31,14 +31,14 @@ class Outcome:
     def suggestion(self, project: Project) -> str | None:
         if not self.changed or not self.commit_message:
             return None
-        files = " ".join(_shell_quote(project.rel(p)) for p in self.changed)
+        files = " ".join(_shell_quote(project.rel(entry_path)) for entry_path in self.changed)
         return f"git add {files} && git commit -m {_shell_quote(self.commit_message)}"
 
 
-def _shell_quote(s: str) -> str:
+def _shell_quote(argument: str) -> str:
     import shlex
 
-    return shlex.quote(s)
+    return shlex.quote(argument)
 
 
 # --- init ------------------------------------------------------------------------------
@@ -55,7 +55,7 @@ def _snakemake_pin() -> str:
 
 def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
     dest = Path(dest).resolve()
-    if dest.exists() and any(p.name != ".git" for p in dest.iterdir()):
+    if dest.exists() and any(entry_path.name != ".git" for entry_path in dest.iterdir()):
         raise SnakemoltError(f"{dest} is not empty.")
     name = name or dest.name
     values = {
@@ -64,8 +64,8 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
         "@@SNAKEMAKE_VERSION@@": _snakemake_pin(),
         "@@SNAKEMOLT_REPO@@": REPOSITORY,
     }
-    skel = resources.files("snakemolt") / "skeleton"
-    layers = [skel / "base"] + ([skel / "example"] if example else [])
+    skeleton = resources.files("snakemolt") / "skeleton"
+    layers = [skeleton / "base"] + ([skeleton / "example"] if example else [])
     dest.mkdir(parents=True, exist_ok=True)
     for layer in layers:
         _copy_tree(Path(str(layer)), dest, values)
@@ -85,24 +85,24 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
 
 
 def _copy_tree(src: Path, dest: Path, values: dict) -> None:
-    for p in sorted(src.rglob("*")):
-        rel = p.relative_to(src)
-        if "__pycache__" in rel.parts or p.name == ".DS_Store":
+    for source_path in sorted(src.rglob("*")):
+        rel = source_path.relative_to(src)
+        if "__pycache__" in rel.parts or source_path.name == ".DS_Store":
             continue
         target = dest / rel
-        if p.is_dir():
+        if source_path.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        data = p.read_bytes()
+        data = source_path.read_bytes()
         try:
             text = data.decode()
-            for k, v in values.items():
-                text = text.replace(k, v)
+            for placeholder, replacement in values.items():
+                text = text.replace(placeholder, replacement)
             target.write_text(text)
         except UnicodeDecodeError:
             target.write_bytes(data)
-        shutil.copymode(p, target)
+        shutil.copymode(source_path, target)
 
 
 # --- helpers -----------------------------------------------------------------------------
@@ -117,15 +117,15 @@ def link_workdir(project: Project, name: str, d: Path) -> None:
 def ensure_unused(project: Project, name: str) -> None:
     check_name(name)
     taken = [
-        p
-        for p in (
+        candidate_path
+        for candidate_path in (
             project.analysis_file(name),
             project.lineage_file(name),
             project.rules_file(name),
             project.scripts_dir(name),
             project.workdir(name),
         )
-        if p.exists() or p.is_symlink()
+        if candidate_path.exists() or candidate_path.is_symlink()
     ]
     if taken:
         hint = " (A project rule file workflow/rules/<name>.smk also reserves the name.)"
@@ -133,16 +133,19 @@ def ensure_unused(project: Project, name: str) -> None:
             hint = (f" To create its working directory (a clone has no results/), run "
                     f"'snakemolt restore {name}'.")
         raise SnakemoltError(
-            f"Name {name!r} is already used: " + ", ".join(project.rel(p) for p in taken) + "." + hint
+            f"Name {name!r} is already used: "
+            + ", ".join(project.rel(candidate_path) for candidate_path in taken)
+            + "."
+            + hint
         )
 
 
 def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
     """Tracked files that determine an analysis's effective configuration and overrides."""
-    files = [project.analysis_file(n) for n in resolved.chain]
+    files = [project.analysis_file(analysis_name) for analysis_name in resolved.chain]
     if resolved.base == "defaults":
         files.append(project.defaults_file)
-    files += [f for _, f in overrides.candidate_files(project, resolved)]  # deleted ones too
+    files += [rules_path for _, rules_path in overrides.candidate_files(project, resolved)]  # deleted ones too
     files += scripts.candidate_files(project, resolved)
     return files
 
@@ -330,10 +333,10 @@ def _leaf_pointers(data, path=()) -> list[str]:
     from .resolve import pointer
 
     if isinstance(data, dict) and data:
-        out = []
-        for k, v in data.items():
-            out += _leaf_pointers(v, path + (k,))
-        return out
+        pointers = []
+        for key, value in data.items():
+            pointers += _leaf_pointers(value, path + (key,))
+        return pointers
     return [pointer(path)] if path else []
 
 
@@ -351,18 +354,22 @@ def snapshot_text(name: str, res: Resolved, date: str) -> str:
 
 
 def live_children(project: Project, name: str, *, strict: bool = False) -> list[str]:
-    out = []
-    for a in project.analyses():
+    children = []
+    for analysis_name in project.analyses():
         try:
-            f = read_analysis(project, a)
+            analysis_file = read_analysis(project, analysis_name)
         except SnakemoltError:
             if strict:
                 raise
             continue
-        if f.parent == name or (strict and f.parent and project.analysis_file(f.parent).is_file()
-                                and project.analysis_file(f.parent).samefile(project.analysis_file(name))):
-            out.append(a)
-    return out
+        if analysis_file.parent == name or (
+            strict
+            and analysis_file.parent
+            and project.analysis_file(analysis_file.parent).is_file()
+            and project.analysis_file(analysis_file.parent).samefile(project.analysis_file(name))
+        ):
+            children.append(analysis_name)
+    return children
 
 
 @dataclass
@@ -378,23 +385,30 @@ def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> Fre
     files = overrides.chain_files(project, res)
     rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
     if rules_text is not None:
-        f = project.rules_file(name)
-        broken = overrides.analyze([(name, f)], project=project, texts={f: rules_text}).problems
+        rules_path = project.rules_file(name)
+        broken = overrides.analyze([(name, rules_path)], project=project, texts={rules_path: rules_text}).problems
         if broken:
             raise SnakemoltError(
-                f"Freezing {name} would leave {project.rel(f)} unusable:\n"
-                + "\n".join(f"  {x}" for x in broken)
-                + f"\nCheck how {project.rel(f)} is laid out (its '#: @module:' block, then the rules)."
+                f"Freezing {name} would leave {project.rel(rules_path)} unusable:\n"
+                + "\n".join(f"  {problem}" for problem in broken)
+                + f"\nCheck how {project.rel(rules_path)} is laid out (its '#: @module:' block, then the rules)."
             )
-        writes[f] = rules_text
+        writes[rules_path] = rules_text
     script_writes, copied_scripts, script_stats = scripts.freeze_script_changes(project, name, res)
     writes.update(script_writes)
     event = dict(
         frozen_from=res.parent,
         keys=_leaf_pointers(own.data),
-        rules=sorted({v.name for vs in plan.versions.values() for v in vs if v.analysis == name}
-                     | {r for r, a, _ in plan.new_rules if a == name}),
-        copied=[project.rel(f) for a, f in files if a != name],
+        rules=sorted(
+            {
+                version.name
+                for versions in plan.versions.values()
+                for version in versions
+                if version.analysis == name
+            }
+            | {rule_name for rule_name, owner, _ in plan.new_rules if owner == name}
+        ),
+        copied=[project.rel(rules_path) for owner, rules_path in files if owner != name],
         **({"copied_scripts": copied_scripts} if copied_scripts else {}),
     )
     return FreezeChanges(writes, event, script_stats)
@@ -424,43 +438,47 @@ def freeze(project: Project, name: str) -> Outcome:
     from . import schema, yamlio
 
     check_name(name)
-    with Transaction(project, f"freeze {name}") as tx:  # recovers a crashed operation first
-        own = read_analysis(project, name)
-        if own.frozen:
-            origin = f" (frozen from {own.frozen_from})" if own.frozen_from else ""
+    with Transaction(project, f"freeze {name}") as transaction:  # recovers a crashed operation first
+        analysis_file = read_analysis(project, name)
+        if analysis_file.frozen:
+            origin = f" (frozen from {analysis_file.frozen_from})" if analysis_file.frozen_from else ""
             raise SnakemoltError(f"{name} is already frozen{origin}.")
-        res = resolve(project, name)
-        plan = overrides.plan(project, res)
+        resolved = resolve(project, name)
+        plan = overrides.plan(project, resolved)
         overrides.require_clean(plan)
         defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
-        schema.validate(res.config, schema.compose(project), defaults=defaults, what=name)
-        cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
-        tx.require_clean(files_read_by(project, res) + [lin])
-        tx.require_not_running([name])
+        schema.validate(resolved.config, schema.compose(project), defaults=defaults, what=name)
+        config_path, rules, lineage_path = (
+            project.analysis_file(name),
+            project.rules_file(name),
+            project.lineage_file(name),
+        )
+        transaction.require_clean(files_read_by(project, resolved) + [lineage_path])
+        transaction.require_not_running([name])
 
-        fc = freeze_changes(project, name, res, plan, own)
-        for path, text in fc.writes.items():
-            tx.write(path, text, **fc.stats.get(path, {}))
-        rules_text = fc.writes.get(rules)
+        freeze_plan = freeze_changes(project, name, resolved, plan, analysis_file)
+        for path, text in freeze_plan.writes.items():
+            transaction.write(path, text, **freeze_plan.stats.get(path, {}))
+        rules_text = freeze_plan.writes.get(rules)
         data = lineage.load(project, name) or lineage.empty(name)
-        data.setdefault("events", []).append(lineage.event(project, "freeze", **fc.event))
-        tx.write(lin, lineage.dumps(data))
+        data.setdefault("events", []).append(lineage.event(project, "freeze", **freeze_plan.event))
+        transaction.write(lineage_path, lineage.dumps(data))
     link_note = ensure_link(project, name)
-    script_paths = [p for p in fc.writes if p not in (cfg, rules)]
-    changed = [cfg, lin] + ([rules] if rules_text is not None else []) + sorted(script_paths)
+    script_paths = [script_path for script_path in freeze_plan.writes if script_path not in (config_path, rules)]
+    changed = [config_path, lineage_path] + ([rules] if rules_text is not None else []) + sorted(script_paths)
     notes = [link_note] if link_note else []
-    kids = live_children(project, name)
-    if kids:
+    live_child_names = live_children(project, name)
+    if live_child_names:
         notes.append(
-            f"Live children ({', '.join(kids)}) now start from {name}'s snapshot: later changes to "
+            f"Live children ({', '.join(live_child_names)}) now start from {name}'s snapshot: later changes to "
             f"{name}'s former ancestors and to config/defaults.yaml no longer reach them."
         )
-    source = f"from {res.parent}" if res.parent else "from config/defaults.yaml"
+    source = f"from {resolved.parent}" if resolved.parent else "from config/defaults.yaml"
     tail = f", {project.rel(rules)} its full overrides" if rules_text is not None else ""
     if script_paths:
         tail += f", and {project.rel(project.scripts_dir(name))}/ its copied private scripts"
     return Outcome(
-        f"Froze {name!r} {source}: {project.rel(cfg)} now holds its full configuration{tail}.",
+        f"Froze {name!r} {source}: {project.rel(config_path)} now holds its full configuration{tail}.",
         changed=changed,
         commit_message=f"Freeze {name}",
         notes=notes,
@@ -473,47 +491,55 @@ def freeze(project: Project, name: str) -> Outcome:
 def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
     """Remove an analysis's tracked files (and, with ``workdir``, its results)."""
     check_name(name)
-    with Transaction(project, f"delete {name}") as tx:  # recovers a crashed operation first
+    with Transaction(project, f"delete {name}") as transaction:  # recovers a crashed operation first
         read_analysis(project, name)  # exists?
-        kids = live_children(project, name, strict=True)
-        if kids:
+        live_child_names = live_children(project, name, strict=True)
+        if live_child_names:
             raise SnakemoltError(
-                f"{name} has live children ({', '.join(kids)}), which inherit from it. Freeze them first "
+                f"{name} has live children ({', '.join(live_child_names)}), which inherit from it. Freeze them first "
                 f"('snakemolt freeze <child>') or delete them."
             )
-        cfg, rules, lin = project.analysis_file(name), project.rules_file(name), project.lineage_file(name)
+        config_path, rules, lineage_path = (
+            project.analysis_file(name),
+            project.rules_file(name),
+            project.lineage_file(name),
+        )
         managed_scripts, unmanaged_scripts = scripts.managed_files_of(project, name)
         if unmanaged_scripts:
             raise SnakemoltError(
                 f"Cannot delete {name!r}: {project.rel(project.scripts_dir(name))}/ contains unmanaged files "
                 "that Snakemolt will not delete or orphan:\n"
-                + "\n".join(f"  {project.rel(u)}" for u in unmanaged_scripts)
+                + "\n".join(f"  {project.rel(unmanaged_path)}" for unmanaged_path in unmanaged_scripts)
                 + "\nMove or remove them first, then retry."
             )
-        files = [f for f in (cfg, rules, lin) if f.exists() or f.is_symlink()] + managed_scripts
-        tx.require_clean(files, why="deleted files must be recoverable from Git", follow_links=False)
-        tx.require_committed(files, why="deleted files must be recoverable from Git")
-        tx.require_not_running([name])
-        for f in files:
-            tx.delete(f)
+        files = [
+            tracked_path
+            for tracked_path in (config_path, rules, lineage_path)
+            if tracked_path.exists() or tracked_path.is_symlink()
+        ] + managed_scripts
+        transaction.require_clean(files, why="deleted files must be recoverable from Git", follow_links=False)
+        transaction.require_committed(files, why="deleted files must be recoverable from Git")
+        transaction.require_not_running([name])
+        for tracked_path in files:
+            transaction.delete(tracked_path)
         if os.path.lexists(project.scripts_dir(name)):
-            for f in managed_scripts:
-                tx.prune_empty_dirs(f.parent, project.analysis_scripts_dir)
-            tx.prune_empty_dirs(project.scripts_dir(name), project.analysis_scripts_dir)
+            for tracked_path in managed_scripts:
+                transaction.prune_empty_dirs(tracked_path.parent, project.analysis_scripts_dir)
+            transaction.prune_empty_dirs(project.scripts_dir(name), project.analysis_scripts_dir)
         if workdir:
-            tx.remove_workdir(name)
+            transaction.remove_workdir(name)
     frozen = []
-    for a in project.analyses():
+    for analysis_name in project.analyses():
         try:
-            if read_analysis(project, a).frozen_from == name:
-                frozen.append(a)
+            if read_analysis(project, analysis_name).frozen_from == name:
+                frozen.append(analysis_name)
         except SnakemoltError:
             pass
     notes = []
     if frozen:
         notes.append(f"Frozen analyses ({', '.join(frozen)}) keep 'frozen_from: {name}' as history.")
-    wd = project.workdir(name)
-    if not workdir and wd.is_dir():
+    results_path = project.workdir(name)
+    if not workdir and results_path.is_dir():
         notes.append(
             f"results/{name} was kept, with its outputs; its links now point to nothing. Remove it "
             f"by hand when you no longer need it (rm -rf results/{name})."
@@ -539,7 +565,11 @@ def known_rules(project: Project) -> set[str]:
     from .docs import collect, rule_index
 
     docs, _findings = collect(project)
-    return {name for name, (fd, r) in rule_index(docs).items() if fd.group != "analysis" and r.kind != "override"}
+    return {
+        name
+        for name, (file_doc, rule_doc) in rule_index(docs).items()
+        if file_doc.group != "analysis" and rule_doc.kind != "override"
+    }
 
 
 def override(project: Project, analysis: str, rule: str, *, script: bool = False) -> Outcome:
@@ -547,23 +577,27 @@ def override(project: Project, analysis: str, rule: str, *, script: bool = False
     if script:
         return override_script(project, analysis, rule)
     check_name(analysis)
-    with Transaction(project, f"override {analysis} {rule}") as tx:  # recovers a crashed operation first
-        res = resolve(project, analysis)
+    with Transaction(project, f"override {analysis} {rule}") as transaction:  # recovers a crashed operation first
+        resolved = resolve(project, analysis)
         # The analysis's own file may hold unfinished edits (adding several stubs in a row is
         # normal), but the version the stub extends must come from committed ancestor files.
-        tx.require_clean(
-            [f for a, f in overrides.candidate_files(project, res) if a != analysis],
+        transaction.require_clean(
+            [
+                rules_path
+                for owner, rules_path in overrides.candidate_files(project, resolved)
+                if owner != analysis
+            ],
             why="the stub extends the newest committed version of the rule",
         )
-        plan = overrides.plan(project, res)
+        plan = overrides.plan(project, resolved)
         overrides.require_clean(plan)
         root = plan.root_of(rule)
         base = plan.newest(root)
-        for v in plan.versions.get(root, []):
-            if v.analysis == analysis and not v.copied:
+        for version in plan.versions.get(root, []):
+            if version.analysis == analysis and not version.copied:
                 raise SnakemoltError(
-                    f"{analysis} already overrides {root!r} as {v.name!r} "
-                    f"({project.rel(v.file)}:{v.line}); edit that block instead."
+                    f"{analysis} already overrides {root!r} as {version.name!r} "
+                    f"({project.rel(version.file)}:{version.line}); edit that block instead."
                 )
         notes = []
         if root not in known_rules(project) and not plan.versions.get(root):
@@ -572,23 +606,27 @@ def override(project: Project, analysis: str, rule: str, *, script: bool = False
                 "(module rules carry their import prefix, e.g. stats_top_words)."
             )
         new_name = f"{root}_{analysis}"
-        f = project.rules_file(analysis)
-        old = f.read_text() if f.exists() else f"#: @module: Rule overrides of analysis {analysis}.\n"
+        rules_path = project.rules_file(analysis)
+        old = (
+            rules_path.read_text()
+            if rules_path.exists()
+            else f"#: @module: Rule overrides of analysis {analysis}.\n"
+        )
         if old and not old.endswith("\n"):
             old += "\n"
         stub = (
             f"\n#:\n#: @summary: TODO what {analysis} changes in {root}\n#:\n"
             f"use rule {base} as {new_name} with:\n"
-            + "".join(f"    {h}\n" for h in overrides.stub_hint(root))
+            + "".join(f"    {header_line}\n" for header_line in overrides.stub_hint(root))
         )
-        tx.require_not_running([analysis])
-        tx.write(f, old + stub)
+        transaction.require_not_running([analysis])
+        transaction.write(rules_path, old + stub)
     if link_note := ensure_link(project, analysis):
         notes.append(link_note)
     extends = f"the shared rule {root!r}" if base == root else f"{base!r}"
     return Outcome(
-        f"Appended 'use rule {base} as {new_name} with:' to {project.rel(f)} (extends {extends}).",
-        changed=[f],
+        f"Appended 'use rule {base} as {new_name} with:' to {project.rel(rules_path)} (extends {extends}).",
+        changed=[rules_path],
         commit_message=f"{analysis}: override {root}",
         notes=notes,
     )
@@ -598,9 +636,9 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
     """Create a private tracked copy of ``rule``'s effective local script for ``analysis``."""
     check_name(analysis)
     scripts.check_rule_ident(rule)
-    with Transaction(project, f"override {analysis} {rule} --script") as tx:
-        res = resolve(project, analysis)
-        plan = overrides.plan(project, res)
+    with Transaction(project, f"override {analysis} {rule} --script") as transaction:
+        resolved = resolve(project, analysis)
+        plan = overrides.plan(project, resolved)
         overrides.require_clean(plan)
         root = plan.root_of(rule)
         own_manifest = scripts.load_manifest(project, analysis)
@@ -609,31 +647,36 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
                 f"{analysis} already has a private script for {root!r}: "
                 f"{project.rel(own_manifest[root].abs_path)}; edit that file instead."
             )
-        chain = scripts.chain_analyses(res)
-        pos = {n: i for i, n in enumerate(chain)}
+        chain = scripts.chain_analyses(resolved)
+        chain_positions = {analysis_name: index for index, analysis_name in enumerate(chain)}
         # Ancestor positions whose bindings an explicit @supersedes bypasses: strictly after the
         # version the superseding rule extends, up to the superseded version's owner, and before
         # the superseding analysis itself (the same window check_supersedes_compat reports).
         bypassed: set[int] = set()
-        vs = plan.versions.get(root) or []
-        by_name = {v.name: v for v in vs}
-        for v in vs:
-            if not v.supersedes or v.analysis not in pos:
+        versions = plan.versions.get(root) or []
+        by_name = {version.name: version for version in versions}
+        for version in versions:
+            if not version.supersedes or version.analysis not in chain_positions:
                 continue
-            sup = by_name.get(v.supersedes)
-            if sup is None or sup.analysis not in pos:
+            superseded_version = by_name.get(version.supersedes)
+            if superseded_version is None or superseded_version.analysis not in chain_positions:
                 continue
-            base_v = by_name.get(v.extends)
-            base_pos = pos[base_v.analysis] if (base_v and base_v.analysis in pos) else -1
-            bypassed.update(range(base_pos + 1, min(pos[v.analysis], pos[sup.analysis] + 1)))
+            base_v = by_name.get(version.extends)
+            base_pos = chain_positions[base_v.analysis] if (base_v and base_v.analysis in chain_positions) else -1
+            bypassed.update(
+                range(
+                    base_pos + 1,
+                    min(chain_positions[version.analysis], chain_positions[superseded_version.analysis] + 1),
+                )
+            )
 
         inherited_binding = None
-        for anc in chain[:-1]:
-            if pos[anc] in bypassed:
+        for ancestor in chain[:-1]:
+            if chain_positions[ancestor] in bypassed:
                 continue
-            mb = scripts.load_manifest(project, anc)
-            if root in mb:
-                inherited_binding = mb[root]
+            ancestor_manifest = scripts.load_manifest(project, ancestor)
+            if root in ancestor_manifest:
+                inherited_binding = ancestor_manifest[root]
 
         if inherited_binding is not None:
             where = project.rel(project.scripts_manifest(inherited_binding.owner))
@@ -649,28 +692,36 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
             scripts.check_supported_script(src_path)
 
         clean_inputs = (
-            [f for a, f in overrides.candidate_files(project, res) if a != analysis]
-            + [project.scripts_manifest(a) for a in chain[:-1]]
+            [
+                rules_path
+                for owner, rules_path in overrides.candidate_files(project, resolved)
+                if owner != analysis
+            ]
+            + [project.scripts_manifest(owner) for owner in chain[:-1]]
             + [src_path]
         )
-        tx.require_clean(
+        transaction.require_clean(
             clean_inputs,
             why="the private script copy records the committed version it was copied from",
         )
-        tx.require_not_running([analysis])
+        transaction.require_not_running([analysis])
         rel_in_dir = f"{root}/{src_path.name}"
-        dst = project.scripts_dir(analysis) / rel_in_dir
-        scripts._check_no_symlinks_under(project.analysis_scripts_dir, dst, project.rel(dst))
-        if os.path.lexists(dst) or project.exact_exists(dst):
+        destination_path = project.scripts_dir(analysis) / rel_in_dir
+        scripts._check_no_symlinks_under(
+            project.analysis_scripts_dir, destination_path, project.rel(destination_path)
+        )
+        if os.path.lexists(destination_path) or project.exact_exists(destination_path):
             raise SnakemoltError(
-                f"{project.rel(dst)} already exists; refusing to overwrite an existing private script."
+                f"{project.rel(destination_path)} already exists; refusing to overwrite an existing private script."
             )
-        mf = project.scripts_manifest(analysis)
-        if os.path.lexists(mf):
-            scripts._check_no_symlinks_under(project.analysis_scripts_dir, mf, project.rel(mf))
+        manifest_path = project.scripts_manifest(analysis)
+        if os.path.lexists(manifest_path):
+            scripts._check_no_symlinks_under(
+                project.analysis_scripts_dir, manifest_path, project.rel(manifest_path)
+            )
         data = src_path.read_bytes()
         src_stat = scripts.file_stat(src_path)
-        entries = {r: scripts.binding_to_entry(b) for r, b in own_manifest.items()}
+        entries = {rule_name: scripts.binding_to_entry(binding) for rule_name, binding in own_manifest.items()}
         entries[root] = {
             "path": rel_in_dir,
             "source_owner": src_owner,
@@ -680,17 +731,17 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
         }
         # Same bytes and mtime as the source: Snakemake's script-mtime check does not rerun
         # anything until the copy is edited.
-        tx.write(dst, data, **src_stat)
-        tx.write(mf, scripts.dump_manifest(analysis, entries))
+        transaction.write(destination_path, data, **src_stat)
+        transaction.write(manifest_path, scripts.dump_manifest(analysis, entries))
     notes = [
-        f"Edit {project.rel(dst)} directly; {src_rel} was left unchanged.",
+        f"Edit {project.rel(destination_path)} directly; {src_rel} was left unchanged.",
         f"This copy is private to {analysis} and its live descendants (whole-file replacement; "
         f"later edits to the source script do not merge automatically). Direct edits to shared "
         f"files under workflow/ remain project-wide.",
     ]
     return Outcome(
-        f"Copied private script for {root!r} (from {src_owner}: {src_rel}) to {project.rel(dst)}.",
-        changed=[dst, mf],
+        f"Copied private script for {root!r} (from {src_owner}: {src_rel}) to {project.rel(destination_path)}.",
+        changed=[destination_path, manifest_path],
         commit_message=f"{analysis}: private script for {root}",
         notes=notes,
     )

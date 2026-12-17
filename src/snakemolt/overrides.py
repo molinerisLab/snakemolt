@@ -41,8 +41,8 @@ _STUB_HINT_ROOT_RE = re.compile(r"# Relative paths resolve like those of \S+; fo
 
 def is_stub_hint(line: str) -> bool:
     """Whether ``line`` is one of the stub's own hint comments, which carry nothing of the user's."""
-    s = line.strip()
-    return s in _STUB_HINT_FIXED or bool(_STUB_HINT_ROOT_RE.fullmatch(s))
+    stripped_line = line.strip()
+    return stripped_line in _STUB_HINT_FIXED or bool(_STUB_HINT_ROOT_RE.fullmatch(stripped_line))
 
 
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
@@ -74,16 +74,20 @@ class OverridePlan:
 
     def ruleorder_groups(self) -> list[list[str]]:
         """For each overridden rule: its versions newest first, then the shared rule."""
-        return [[v.name for v in reversed(vs)] + [root] for root, vs in self.versions.items() if vs]
+        return [
+            [version.name for version in reversed(versions)] + [root]
+            for root, versions in self.versions.items()
+            if versions
+        ]
 
     def newest(self, rule: str) -> str:
         root = self.root_of(rule)
-        vs = self.versions.get(root)
-        return vs[-1].name if vs else root
+        versions = self.versions.get(root)
+        return versions[-1].name if versions else root
 
     def root_of(self, rule: str) -> str:
-        for root, vs in self.versions.items():
-            if rule == root or any(v.name == rule for v in vs):
+        for root, versions in self.versions.items():
+            if rule == root or any(version.name == rule for version in versions):
                 return root
         return rule
 
@@ -94,7 +98,7 @@ def candidate_files(project: Project, resolved: Resolved) -> list[tuple[str, Pat
     Clean checks need the missing ones too: an uncommitted deletion changes what runs.
     """
     names = [resolved.name] if resolved.frozen else resolved.chain
-    return [(n, project.rules_file(n)) for n in names]
+    return [(analysis_name, project.rules_file(analysis_name)) for analysis_name in names]
 
 
 def chain_files(project: Project, resolved: Resolved,
@@ -104,35 +108,35 @@ def chain_files(project: Project, resolved: Resolved,
     A ``None`` entry in ``texts`` denotes a file removed in a virtual overlay.
     """
     texts = texts or {}
-    out: list[tuple[str, Path]] = []
-    for n, f in candidate_files(project, resolved):
-        if f in texts:
-            if texts[f] is not None:
-                out.append((n, f))
-        elif f.is_file():
-            out.append((n, f))
-    return out
+    rule_files: list[tuple[str, Path]] = []
+    for analysis_name, rules_path in candidate_files(project, resolved):
+        if rules_path in texts:
+            if texts[rules_path] is not None:
+                rule_files.append((analysis_name, rules_path))
+        elif rules_path.is_file():
+            rule_files.append((analysis_name, rules_path))
+    return rule_files
 
 
 def plan(project: Project, resolved: Resolved, texts: dict[Path, str | None] | None = None) -> OverridePlan:
-    p = analyze(chain_files(project, resolved, texts), project=project, texts=texts)
+    override_plan = analyze(chain_files(project, resolved, texts), project=project, texts=texts)
     texts = texts or {}
-    for _a, f in candidate_files(project, resolved):
-        if f not in texts and f.is_symlink() and not f.exists():
-            p.problems.append(
-                f"{project.rel(f)}: broken symlink (points to {os.readlink(f)!r}, which does not exist)."
+    for _a, rules_path in candidate_files(project, resolved):
+        if rules_path not in texts and rules_path.is_symlink() and not rules_path.exists():
+            override_plan.problems.append(
+                f"{project.rel(rules_path)}: broken symlink (points to {os.readlink(rules_path)!r}, which does not exist)."
             )
-    return p
+    return override_plan
 
 
 def copied_ranges(text: str) -> list[tuple[int, int]]:
     """Line ranges (1-based, inclusive) of blocks that freeze copied from ancestors."""
     ranges, start = [], None
-    for i, line in enumerate(text.splitlines(), start=1):
+    for line_number, line in enumerate(text.splitlines(), start=1):
         if line.startswith(FROZEN_BLOCK_START):
-            start = i
+            start = line_number
         elif line.startswith(FROZEN_BLOCK_END) and start is not None:
-            ranges.append((start, i))
+            ranges.append((start, line_number))
             start = None
     return ranges
 
@@ -140,101 +144,114 @@ def copied_ranges(text: str) -> list[tuple[int, int]]:
 def analyze(files: list[tuple[str, Path]], project: Project | None = None,
             texts: dict[Path, str] | None = None) -> OverridePlan:
     """``texts`` replaces the content of some files (to check a change before writing it)."""
-    p = OverridePlan(files=list(files))
+    override_plan = OverridePlan(files=list(files))
     defined: dict[str, Path] = {}
-    rel = (lambda f: project.rel(f)) if project else str
+    rel = (lambda rules_path: project.rel(rules_path)) if project else str
 
-    def define(name: str, f: Path, line: int) -> bool:
+    def define(name: str, rules_path: Path, line: int) -> bool:
         if name in defined:
-            p.problems.append(
-                f"{rel(f)}:{line}: rule {name!r} is already defined in {rel(defined[name])}."
+            override_plan.problems.append(
+                f"{rel(rules_path)}:{line}: rule {name!r} is already defined in {rel(defined[name])}."
             )
             return False
-        defined[name] = f
-        p.lines[name] = line
+        defined[name] = rules_path
+        override_plan.lines[name] = line
         return True
 
     texts = texts or {}
-    for analysis, f in files:
-        text = texts[f] if f in texts else f.read_text()
-        res = scan_text(text, f)
+    for analysis, rules_path in files:
+        text = texts[rules_path] if rules_path in texts else rules_path.read_text()
+        scan_result = scan_text(text, rules_path)
         copied = copied_ranges(text)
 
         def own(line: int) -> bool:  # written by this analysis, not copied by freeze
-            return not any(a <= line <= b for a, b in copied)
+            return not any(start_line <= line <= end_line for start_line, end_line in copied)
 
-        p.problems.extend(res.errors)
-        for h, line in res.handlers:
-            p.problems.append(
-                f"{rel(f)}:{line}: '{h}:' is not allowed in analysis rule files; "
+        override_plan.problems.extend(scan_result.errors)
+        for line_number, line in scan_result.handlers:
+            override_plan.problems.append(
+                f"{rel(rules_path)}:{line}: '{line_number}:' is not allowed in analysis rule files; "
                 "Snakemolt registers the run handlers."
             )
-        for r in res.rules:
-            if own(r.line) and not r.name.endswith(f"_{analysis}"):
-                p.problems.append(
-                    f"{rel(f)}:{r.line}: new rule {r.name!r} must end with '_{analysis}'."
+        for rule in scan_result.rules:
+            if own(rule.line) and not rule.name.endswith(f"_{analysis}"):
+                override_plan.problems.append(
+                    f"{rel(rules_path)}:{rule.line}: new rule {rule.name!r} must end with '_{analysis}'."
                 )
-            if define(r.name, f, r.line):
-                p.new_rules.append((r.name, analysis, f))
-        for u in res.use_rules:
-            if u.module:
-                p.problems.append(
-                    f"{rel(f)}:{u.line}: module imports belong in workflow/Snakefile, not in an analysis rule file."
-                )
-                continue
-            if not u.new or not u.with_:
-                p.problems.append(
-                    f"{rel(f)}:{u.line}: write overrides as 'use rule {u.base} as <name> with:'."
+            if define(rule.name, rules_path, rule.line):
+                override_plan.new_rules.append((rule.name, analysis, rules_path))
+        for use_rule in scan_result.use_rules:
+            if use_rule.module:
+                override_plan.problems.append(
+                    f"{rel(rules_path)}:{use_rule.line}: module imports belong in workflow/Snakefile, not in an analysis rule file."
                 )
                 continue
-            if own(u.line) and not u.new.endswith(f"_{analysis}"):
-                p.problems.append(
-                    f"{rel(f)}:{u.line}: override {u.new!r} must end with '_{analysis}'."
+            if not use_rule.new or not use_rule.with_:
+                override_plan.problems.append(
+                    f"{rel(rules_path)}:{use_rule.line}: write overrides as 'use rule {use_rule.base} as <name> with:'."
                 )
-            root = p.root_of(u.base)
-            versions = p.versions.setdefault(root, [])
-            if versions and u.base != versions[-1].name:
+                continue
+            if own(use_rule.line) and not use_rule.new.endswith(f"_{analysis}"):
+                override_plan.problems.append(
+                    f"{rel(rules_path)}:{use_rule.line}: override {use_rule.new!r} must end with '_{analysis}'."
+                )
+            root = override_plan.root_of(use_rule.base)
+            versions = override_plan.versions.setdefault(root, [])
+            if versions and use_rule.base != versions[-1].name:
                 newest = versions[-1]
-                if u.doc.get("supersedes") != newest.name:
-                    p.problems.append(
-                        f"Competing overrides of rule {root!r}: {u.new!r} ({rel(f)}:{u.line}) extends "
-                        f"{u.base!r}, but the newest version in the chain is {newest.name!r} "
+                if use_rule.doc.get("supersedes") != newest.name:
+                    override_plan.problems.append(
+                        f"Competing overrides of rule {root!r}: {use_rule.new!r} ({rel(rules_path)}:{use_rule.line}) extends "
+                        f"{use_rule.base!r}, but the newest version in the chain is {newest.name!r} "
                         f"({rel(newest.file)}:{newest.line}). Either write "
-                        f"'use rule {newest.name} as {u.new} with:', or keep yours and mark it with "
+                        f"'use rule {newest.name} as {use_rule.new} with:', or keep yours and mark it with "
                         f"'#: @supersedes: {newest.name}' on the line above."
                     )
-            if define(u.new, f, u.line):
+            if define(use_rule.new, rules_path, use_rule.line):
                 versions.append(
-                    Version(u.new, analysis, f, u.line, u.base, copied=not own(u.line),
-                            supersedes=u.doc.get("supersedes"))
+                    Version(
+                        use_rule.new,
+                        analysis,
+                        rules_path,
+                        use_rule.line,
+                        use_rule.base,
+                        copied=not own(use_rule.line),
+                        supersedes=use_rule.doc.get("supersedes"),
+                    )
                 )
-    return p
+    return override_plan
 
 
 def require_clean(p: OverridePlan) -> None:
     if p.problems:
-        raise SnakemoltError("\n".join(["Rule overrides cannot be used:", *("  " + x for x in p.problems)]))
+        raise SnakemoltError(
+            "\n".join(["Rule overrides cannot be used:", *("  " + problem for problem in p.problems)])
+        )
 
 
 def _segments(text: str, origin: str) -> list[tuple[str, list[str]]]:
     """Split a file into (origin, lines): blocks copied earlier keep their recorded origin."""
-    out: list[tuple[str, list[str]]] = []
-    cur_origin, cur = origin, []
+    segments: list[tuple[str, list[str]]] = []
+    cur_origin, current_lines = origin, []
     inside = False
     for line in text.splitlines():
         if line.startswith(FROZEN_BLOCK_START):
-            if cur:
-                out.append((cur_origin, cur))
+            if current_lines:
+                segments.append((cur_origin, current_lines))
             words = line[len(FROZEN_BLOCK_START):].split()
-            cur_origin, cur, inside = (words[0] if words else origin), [], True
+            cur_origin, current_lines, inside = (words[0] if words else origin), [], True
         elif line.startswith(FROZEN_BLOCK_END) and inside:
-            out.append((cur_origin, cur))
-            cur_origin, cur, inside = origin, [], False
+            segments.append((cur_origin, current_lines))
+            cur_origin, current_lines, inside = origin, [], False
         else:
-            cur.append(line)
-    if cur:
-        out.append((cur_origin, cur))
-    return [(o, ls) for o, ls in out if any(l.strip() for l in ls)]
+            current_lines.append(line)
+    if current_lines:
+        segments.append((cur_origin, current_lines))
+    return [
+        (segment_origin, segment_lines)
+        for segment_origin, segment_lines in segments
+        if any(line.strip() for line in segment_lines)
+    ]
 
 
 def _split_header(text: str) -> tuple[str, str]:
@@ -247,15 +264,15 @@ def _split_header(text: str) -> tuple[str, str]:
     lines = text.splitlines(keepends=True)
     if not lines or not lines[0].startswith("#: @module"):
         return "", text
-    n = 0
-    while n < len(lines) and lines[n].strip() and lines[n].lstrip().startswith("#"):
-        n += 1
-    if n < len(lines) and lines[n].strip():  # the comments run straight into a statement
-        m = 1
-        while m < n and not _TAGGED.match(lines[m]):
-            m += 1
-        n = m
-    return "".join(lines[:n]), "".join(lines[n:])
+    header_end = 0
+    while header_end < len(lines) and lines[header_end].strip() and lines[header_end].lstrip().startswith("#"):
+        header_end += 1
+    if header_end < len(lines) and lines[header_end].strip():  # the comments run straight into a statement
+        first_tag = 1
+        while first_tag < header_end and not _TAGGED.match(lines[first_tag]):
+            first_tag += 1
+        header_end = first_tag
+    return "".join(lines[:header_end]), "".join(lines[header_end:])
 
 
 def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Path]],
@@ -266,7 +283,7 @@ def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Pa
     their names. The analysis's own content follows, since its overrides extend those versions.
     """
     own_file = project.rules_file(analysis)
-    ancestors = [(a, f) for a, f in files if a != analysis]
+    ancestors = [(analysis_name, rules_path) for analysis_name, rules_path in files if analysis_name != analysis]
     if not ancestors:
         return None
     own = own_file.read_text() if own_file.is_file() else ""
@@ -276,8 +293,8 @@ def frozen_rules_text(project: Project, analysis: str, files: list[tuple[str, Pa
     note = (f"# Frozen from {frozen_from}: the blocks below are copies of its chain's overrides; "
             "their rules keep the names they had there.\n")
     parts = [header.rstrip("\n") + "\n", note]
-    for _, f in ancestors:
-        for origin, lines in _segments(f.read_text(), project.rel(f)):
+    for _, rules_path in ancestors:
+        for origin, lines in _segments(rules_path.read_text(), project.rel(rules_path)):
             body = "\n".join(lines).strip("\n")
             parts.append(f"\n{FROZEN_BLOCK_START}{origin}\n{body}\n{FROZEN_BLOCK_END}\n")
     if rest.strip():
@@ -297,7 +314,7 @@ def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]
     """
     # Tokenize from line 1 so outer indentation levels remain on the tokenizer's stack; otherwise a
     # dedent to an enclosing block after a deeply nested rule raises IndentationError.
-    source = "".join(l + "\n" for l in lines)
+    source = "".join(source_line + "\n" for source_line in lines)
     level = 0
     base_level: int | None = None
     depth = 0
@@ -305,37 +322,37 @@ def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]
     at_start = True
     last_tok_end: int | None = None
     try:
-        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type == tokenize.INDENT:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.INDENT:
                 level += 1
                 continue
-            if tok.type == tokenize.DEDENT:
+            if token.type == tokenize.DEDENT:
                 level = max(0, level - 1)
                 continue
-            if tok.type == tokenize.NEWLINE:
+            if token.type == tokenize.NEWLINE:
                 at_start = True
                 continue
-            if tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER, tokenize.ENCODING):
+            if token.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENDMARKER, tokenize.ENCODING):
                 continue
-            if tok.start[0] >= line:
+            if token.start[0] >= line:
                 if base_level is None:
                     base_level = level
                     at_start = False
-                elif at_start and depth == 0 and fdepth == 0 and level <= base_level and tok.start[0] > line:
-                    return tok.start[0] - 1, last_tok_end
+                elif at_start and depth == 0 and fdepth == 0 and level <= base_level and token.start[0] > line:
+                    return token.start[0] - 1, last_tok_end
                 else:
                     at_start = False
-                last_tok_end = tok.end[0]
+                last_tok_end = token.end[0]
             else:
                 at_start = False
-            if tok.type == tokenize.OP:
-                if tok.string in "([{":
+            if token.type == tokenize.OP:
+                if token.string in "([{":
                     depth += 1
-                elif tok.string in ")]}":
+                elif token.string in ")]}":
                     depth = max(0, depth - 1)
-            elif tok.type == _FSTRING_START:
+            elif token.type == _FSTRING_START:
                 fdepth += 1
-            elif tok.type == _FSTRING_END:
+            elif token.type == _FSTRING_END:
                 fdepth = max(0, fdepth - 1)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return None, None
@@ -348,14 +365,19 @@ def block_text(text: str, line: int) -> str:
     end, keep_through = _statement_end(lines, line)
     base_indent = len(lines[line - 1]) - len(lines[line - 1].lstrip())
     out = [lines[line - 1]]
-    for i, l in enumerate(lines[line:], start=line):
+    for i, source_line in enumerate(lines[line:], start=line):
         if end is not None and i >= end:
             break
-        if end is None and l.strip() and (len(l) - len(l.lstrip())) <= base_indent and not l.lstrip().startswith("#"):
+        if (
+            end is None
+            and source_line.strip()
+            and (len(source_line) - len(source_line.lstrip())) <= base_indent
+            and not source_line.lstrip().startswith("#")
+        ):
             break
-        if l.startswith(FROZEN_BLOCK_END):
+        if source_line.startswith(FROZEN_BLOCK_END):
             break
-        out.append(l)
+        out.append(source_line)
     min_len = max(1, keep_through - (line - 1)) if keep_through is not None else 0
     while len(out) > min_len and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
         out.pop()  # trailing blank lines and the next statement's comments
@@ -367,12 +389,15 @@ def version_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dic
     texts = texts or {}
     cache: dict[Path, str] = {}
 
-    def read(f: Path) -> str:
-        if f not in cache:
-            cache[f] = texts[f] if f in texts else f.read_text()
-        return cache[f]
+    def read(rules_path: Path) -> str:
+        if rules_path not in cache:
+            cache[rules_path] = texts[rules_path] if rules_path in texts else rules_path.read_text()
+        return cache[rules_path]
 
-    return {root: [(v.name, block_text(read(v.file), v.line)) for v in vs] for root, vs in p.versions.items()}
+    return {
+        root: [(version.name, block_text(read(version.file), version.line)) for version in versions]
+        for root, versions in p.versions.items()
+    }
 
 
 def added_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, str]:
@@ -380,12 +405,12 @@ def added_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[
     texts = texts or {}
     cache: dict[Path, str] = {}
 
-    def read(f: Path) -> str:
-        if f not in cache:
-            cache[f] = texts[f] if f in texts else f.read_text()
-        return cache[f]
+    def read(rules_path: Path) -> str:
+        if rules_path not in cache:
+            cache[rules_path] = texts[rules_path] if rules_path in texts else rules_path.read_text()
+        return cache[rules_path]
 
-    return {name: block_text(read(f), p.lines[name]) for name, _a, f in p.new_rules}
+    return {name: block_text(read(rules_path), p.lines[name]) for name, _a, rules_path in p.new_rules}
 
 
 def fingerprint(text: str) -> str:

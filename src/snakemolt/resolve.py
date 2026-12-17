@@ -48,18 +48,18 @@ class AnalysisFile:
 def validate_config_values(data: Any, source: str, path: Path_ = ()) -> None:
     """Require values that round-trip through the JSON run record without coercion."""
     if isinstance(data, dict):
-        for k, v in data.items():
-            if not isinstance(k, str):
+        for key, config_value in data.items():
+            if not isinstance(key, str):
                 where = f" at {pointer(path)}" if path else ""
-                hint = str(k).lower() if isinstance(k, bool) else str(k)
+                hint = str(key).lower() if isinstance(key, bool) else str(key)
                 raise SnakemoltError(
-                    f"{source}{where}: mapping key {k!r} must be a string, not {type(k).__name__} "
+                    f"{source}{where}: mapping key {key!r} must be a string, not {type(key).__name__} "
                     f"(quote it, e.g. {hint!r})."
                 )
-            validate_config_values(v, source, path + (k,))
+            validate_config_values(config_value, source, path + (key,))
     elif isinstance(data, list):
-        for i, item in enumerate(data):
-            validate_config_values(item, source, path + (i,))
+        for item_index, item in enumerate(data):
+            validate_config_values(item, source, path + (item_index,))
     elif data is not None and (not isinstance(data, (str, bool, int, float))
                                or isinstance(data, float) and not math.isfinite(data)):
         raise SnakemoltError(
@@ -81,10 +81,10 @@ def parse_analysis(name: str, raw: dict, source: str = "") -> AnalysisFile:
         check_name(parent, f"parent of {name}")
         return AnalysisFile(name, raw, parent=parent)
     if "frozen_from" in raw:
-        ff = raw.pop("frozen_from")
-        if ff is not None:
-            check_name(ff, f"frozen_from of {name}")
-        return AnalysisFile(name, raw, frozen=True, frozen_from=ff)
+        frozen_from = raw.pop("frozen_from")
+        if frozen_from is not None:
+            check_name(frozen_from, f"frozen_from of {name}")
+        return AnalysisFile(name, raw, frozen=True, frozen_from=frozen_from)
     return AnalysisFile(name, raw)
 
 
@@ -113,17 +113,17 @@ def chain(project: Project, name: str, loader=None) -> list[AnalysisFile]:
             raise SnakemoltError(f"Cycle in analysis parents: {cycle}")
         seen.append(current)
         try:
-            f = loader(project, current)
+            analysis_file = loader(project, current)
         except SnakemoltError:
             if current == name or project.exists(current):
                 raise
             raise SnakemoltError(
                 f"Analysis {seen[-2]!r} names parent {current!r}, which does not exist."
             ) from None
-        files.append(f)
-        if f.frozen or f.parent is None:
+        files.append(analysis_file)
+        if analysis_file.frozen or analysis_file.parent is None:
             break
-        current = f.parent
+        current = analysis_file.parent
     files.reverse()
     return files
 
@@ -133,37 +133,37 @@ def chain(project: Project, name: str, loader=None) -> list[AnalysisFile]:
 
 def deep_merge(base: dict, over: dict) -> dict:
     """Return a new dict: maps merge recursively, anything else replaces."""
-    out = copy.deepcopy(base)
-    _merge(out, over, None, None, ())
-    return out
+    merged_config = copy.deepcopy(base)
+    _merge(merged_config, over, None, None, ())
+    return merged_config
 
 
 def _label_leaves(value: Any, origins: dict, label: str, path: Path_) -> None:
     if isinstance(value, dict) and value:
-        for k, v in value.items():
-            _label_leaves(v, origins, label, path + (k,))
+        for key, config_value in value.items():
+            _label_leaves(config_value, origins, label, path + (key,))
     else:
         origins[path] = label
 
 
-def _drop_under(origins: dict, path: Path_) -> None:
-    n = len(path)
-    for p in [p for p in origins if p[:n] == path]:
-        del origins[p]
+def _remove_descendant_origins(origins: dict, path: Path_) -> None:
+    prefix_length = len(path)
+    for origin_path in [origin_path for origin_path in origins if origin_path[:prefix_length] == path]:
+        del origins[origin_path]
 
 
 def _merge(base: dict, over: dict, origins: dict | None, label: str | None, path: Path_) -> None:
-    for k, v in over.items():
-        p = path + (k,)
-        if isinstance(v, dict) and isinstance(base.get(k), dict):
-            _merge(base[k], v, origins, label, p)
-            if origins is not None and not v and not base[k]:
-                origins[p] = label
+    for key, config_value in over.items():
+        key_path = path + (key,)
+        if isinstance(config_value, dict) and isinstance(base.get(key), dict):
+            _merge(base[key], config_value, origins, label, key_path)
+            if origins is not None and not config_value and not base[key]:
+                origins[key_path] = label
         else:
-            base[k] = copy.deepcopy(v)
+            base[key] = copy.deepcopy(config_value)
             if origins is not None:
-                _drop_under(origins, p)
-                _label_leaves(base[k], origins, label, p)
+                _remove_descendant_origins(origins, key_path)
+                _label_leaves(base[key], origins, label, key_path)
 
 
 @dataclass
@@ -196,9 +196,9 @@ def resolve(project: Project, name: str, cli: dict | None = None, loader=None,
         defaults = defaults_loader(project) if defaults_loader is not None else yamlio.load(project.defaults_file)
         validate_config_values(defaults, project.rel(project.defaults_file))
         _merge(config, defaults, origins, "defaults", ())
-    for f in files:
-        label = f"frozen:{f.name}" if f.frozen else f"analysis:{f.name}"
-        _merge(config, f.data, origins, label, ())
+    for analysis_file in files:
+        label = f"frozen:{analysis_file.name}" if analysis_file.frozen else f"analysis:{analysis_file.name}"
+        _merge(config, analysis_file.data, origins, label, ())
     if cli:
         validate_config_values(cli, "--config/--configfile")
         _merge(config, cli, origins, "cli", ())
@@ -207,7 +207,7 @@ def resolve(project: Project, name: str, cli: dict | None = None, loader=None,
         name=name,
         config=config,
         origins=origins,
-        chain=[f.name for f in files],
+        chain=[analysis_file.name for analysis_file in files],
         base=base,
         frozen=own.frozen,
         parent=own.parent,
@@ -217,16 +217,16 @@ def resolve(project: Project, name: str, cli: dict | None = None, loader=None,
 
 
 def get_path(data: dict, path: Path_, default: Any = None) -> Any:
-    cur: Any = data
-    for k in path:
-        if not isinstance(cur, dict) or k not in cur:
+    current_value: Any = data
+    for key in path:
+        if not isinstance(current_value, dict) or key not in current_value:
             return default
-        cur = cur[k]
-    return cur
+        current_value = current_value[key]
+    return current_value
 
 
 def pointer(path: Path_) -> str:
-    return "/" + "/".join(str(k).replace("~", "~0").replace("/", "~1") for k in path)
+    return "/" + "/".join(str(key).replace("~", "~0").replace("/", "~1") for key in path)
 
 
 def parse_pointer(raw: str) -> tuple[str, ...]:
@@ -242,22 +242,22 @@ def parse_pointer(raw: str) -> tuple[str, ...]:
     if raw == "/":
         raise SnakemoltError("Invalid config pointer '/': cannot select the document root.")
     parts: list[str] = []
-    for seg in raw[1:].split("/"):
-        i = 0
+    for segment in raw[1:].split("/"):
+        position = 0
         decoded: list[str] = []
-        while i < len(seg):
-            ch = seg[i]
-            if ch == "~":
-                if i + 1 >= len(seg) or seg[i + 1] not in ("0", "1"):
+        while position < len(segment):
+            character = segment[position]
+            if character == "~":
+                if position + 1 >= len(segment) or segment[position + 1] not in ("0", "1"):
                     raise SnakemoltError(
-                        f"Invalid config pointer {raw!r}: malformed escape in segment {seg!r} "
+                        f"Invalid config pointer {raw!r}: malformed escape in segment {segment!r} "
                         "(only '~0' and '~1' are valid)."
                     )
-                decoded.append("~" if seg[i + 1] == "0" else "/")
-                i += 2
+                decoded.append("~" if segment[position + 1] == "0" else "/")
+                position += 2
             else:
-                decoded.append(ch)
-                i += 1
+                decoded.append(character)
+                position += 1
         parts.append("".join(decoded))
     if parts[0] in RESERVED_KEYS:
         raise SnakemoltError(

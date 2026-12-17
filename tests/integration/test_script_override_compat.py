@@ -6,35 +6,34 @@ pytestmark = pytest.mark.integration
 
 
 def test_use_rule_with_rejects_script_directive(example):
-    p = example
-    p.sm("new", "A")
-    p.write(
+    project = example
+    project.snakemolt("new", "A")
+    project.write(
         "workflow/rules/A.smk",
         '#: @module: A\n\nuse rule stats_top_words as stats_top_words_A with:\n    script: "x.py"\n',
     )
-    p.commit()
-    r = p.snakemake("A", "-n", check=False)
-    assert r.returncode != 0
-    assert "script" in (r.stdout + r.stderr).lower()
+    project.commit()
+    command_result = project.snakemake("A", "-n", check=False)
+    assert command_result.returncode != 0
+    assert "script" in (command_result.stdout + command_result.stderr).lower()
 
 
 def test_replacing_active_rule_script_after_finalize_runs_replacement(example):
-    p = example
-    p.sm("new", "A")
-    p.commit()
-    alt = p.root / "workflow/alt_top.py"
-    alt.write_text(
-        'with open(snakemake.output.top, "w") as out:\n'
-        '    out.write(f"ALT\\t{snakemake.params.n}\\n")\n'
+    project = example
+    project.snakemolt("new", "A")
+    project.commit()
+    alternate_script = project.root / "workflow/alt_top.py"
+    alternate_script.write_text(
+        'with open(snakemake.output.top, "w") as out:\n    out.write(f"ALT\\t{snakemake.params.n}\\n")\n'
     )
-    shared = p.read("workflow/modules/stats/workflow/scripts/top_words.py")
+    shared = project.read("workflow/modules/stats/workflow/scripts/top_words.py")
 
     # Patch SM.finalize() tail via Snakefile to simulate binding replacement on active rule.
-    sf = p.read("workflow/Snakefile")
+    snakefile_text = project.read("workflow/Snakefile")
     hook = (
         "\nimport snakemake.script as _sm_script, snakemake.common as _sm_common\n"
         "_r = workflow.get_rule('stats_top_words')\n"
-        f"_bound = {str(alt.resolve())!r}\n"
+        f"_bound = {str(alternate_script.resolve())!r}\n"
         "_orig_basedir = _r.basedir\n"
         "_cfg = (_r.module_globals or {}).get('config', config)\n"
         "def _run(input, output, params, wildcards, threads, resources, log, rule,\n"
@@ -53,13 +52,13 @@ def test_replacing_active_rule_script_after_finalize_runs_replacement(example):
         "_r.ruleinfo.func = _run\n"
         "assert _r.basedir == _orig_basedir\n"
     )
-    p.write("workflow/Snakefile", sf + hook)
-    p.snakemake("A")
-    assert p.read("results/A/results/stats/top_words.tsv") == "ALT\t5\n"
-    assert p.read("workflow/modules/stats/workflow/scripts/top_words.py") == shared
+    project.write("workflow/Snakefile", snakefile_text + hook)
+    project.snakemake("A")
+    assert project.read("results/A/results/stats/top_words.tsv") == "ALT\t5\n"
+    assert project.read("workflow/modules/stats/workflow/scripts/top_words.py") == shared
 
     # Also test after an override of stats_top_words (params n=2) and rule retirement.
-    p.sm("override", "A", "stats_top_words")
-    p.append("workflow/rules/A.smk", "    params:\n        n=2,\n")
-    p.snakemake("A")
-    assert p.read("results/A/results/stats/top_words.tsv") == "ALT\t2\n"
+    project.snakemolt("override", "A", "stats_top_words")
+    project.append("workflow/rules/A.smk", "    params:\n        n=2,\n")
+    project.snakemake("A")
+    assert project.read("results/A/results/stats/top_words.tsv") == "ALT\t2\n"

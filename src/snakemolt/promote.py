@@ -42,27 +42,27 @@ MISSING = object()
 def _leaves(data, path=()):
     """(path, value) for every leaf; lists and scalars are leaves, empty maps are skipped."""
     if isinstance(data, dict):
-        for k, v in data.items():
-            yield from _leaves(v, path + (k,))
+        for key, value in data.items():
+            yield from _leaves(value, path + (key,))
     elif path:
         yield path, data
 
 
 def _set_path(data: dict, path: tuple, value) -> None:
-    cur = data
-    for k in path[:-1]:
-        if not isinstance(cur.get(k), dict):
-            cur[k] = {}
-        cur = cur[k]
-    cur[path[-1]] = copy.deepcopy(value)
+    current_mapping = data
+    for key in path[:-1]:
+        if not isinstance(current_mapping.get(key), dict):
+            current_mapping[key] = {}
+        current_mapping = current_mapping[key]
+    current_mapping[path[-1]] = copy.deepcopy(value)
 
 
-def _show(v) -> str:
-    return "(unset)" if v is MISSING else json.dumps(v, default=str)
+def _show(value) -> str:
+    return "(unset)" if value is MISSING else json.dumps(value, default=str)
 
 
 def _leaf_map(config: dict) -> dict:
-    return {path: v for path, v in _leaves(config)}
+    return {path: value for path, value in _leaves(config)}
 
 
 @dataclass
@@ -111,7 +111,7 @@ class Plan:
 
     @property
     def descendant_problems(self) -> list[Impact]:
-        return [i for i in self.impacts if i.problems]
+        return [impact for impact in self.impacts if impact.problems]
 
 
 # --- planning -----------------------------------------------------------------------------
@@ -142,12 +142,12 @@ def _rename(text: str, renames: dict[str, str], *, rename_supersedes: bool = Fal
                 continue
             if token.type == tokenize.COMMENT:
                 if rename_supersedes:
-                    m = _SUPERSEDES_COMMENT_RE.match(token.string)
-                    if m and m.group(2) in renames:
-                        row, col = token.start
-                        s = col + m.start(2)
-                        e = col + m.end(2)
-                        edits.append((row - 1, s, e, renames[m.group(2)]))
+                    match = _SUPERSEDES_COMMENT_RE.match(token.string)
+                    if match and match.group(2) in renames:
+                        row, column = token.start
+                        name_start = column + match.start(2)
+                        name_end = column + match.end(2)
+                        edits.append((row - 1, name_start, name_end, renames[match.group(2)]))
                 continue
             if token.type == tokenize.NL:
                 continue
@@ -157,8 +157,8 @@ def _rename(text: str, renames: dict[str, str], *, rename_supersedes: bool = Fal
                         or (statement[:2] == ["use", "rule"] and statement[-1] == "as")
                         or statement[-2:] in (["rules", "."], ["checkpoints", "."])
                         or statement[:2] in (["ruleorder", ":"], ["localrules", ":"])):
-                    row, col = token.start
-                    edits.append((row - 1, col, token.end[1], renames[token.string]))
+                    row, column = token.start
+                    edits.append((row - 1, column, token.end[1], renames[token.string]))
             statement.append(token.string)
     except (tokenize.TokenError, SyntaxError) as e:
         raise SnakemoltError(f"Cannot safely rename the promoted rules: {e}") from None
@@ -168,46 +168,50 @@ def _rename(text: str, renames: dict[str, str], *, rename_supersedes: bool = Fal
 
 
 def _script_changes(before: dict, after: dict) -> list[tuple[str, str, str]]:
-    show = lambda s: f"{s['owner']}:{(s.get('sha256') or '?')[:12]}" if s else "(none)"  # noqa: E731
+    show = lambda script: f"{script['owner']}:{(script.get('sha256') or '?')[:12]}" if script else "(none)"  # noqa: E731
     return [(root, show(before.get(root)), show(after.get(root)))
             for root in sorted(set(before) | set(after)) if before.get(root) != after.get(root)]
 
 
-def _diff(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan) -> Impact:
-    imp = Impact(name)
-    b, a = _leaf_map(before_cfg), _leaf_map(after_cfg)
-    for path in sorted(set(b) | set(a), key=lambda p: [str(x) for x in p]):
-        vb, va = b.get(path, MISSING), a.get(path, MISSING)
-        if not yamlio.values_equal(vb, va):
-            imp.keys.append((pointer(path), vb, va))
+def _compute_promotion_impact(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan) -> Impact:
+    impact = Impact(name)
+    before_leaves, after_leaves = _leaf_map(before_cfg), _leaf_map(after_cfg)
+    for path in sorted(
+        set(before_leaves) | set(after_leaves), key=lambda key_path: [str(segment) for segment in key_path]
+    ):
+        before_value, after_value = before_leaves.get(path, MISSING), after_leaves.get(path, MISSING)
+        if not yamlio.values_equal(before_value, after_value):
+            impact.keys.append((pointer(path), before_value, after_value))
     for root in sorted(set(before_plan.versions) | set(after_plan.versions)):
-        nb, na = before_plan.newest(root), after_plan.newest(root)
-        if nb != na:
-            imp.rules.append((root, nb, na))
-    imp.problems = [x for x in after_plan.problems if x not in before_plan.problems]
-    added = {r for r, _, _ in after_plan.new_rules} - {r for r, _, _ in before_plan.new_rules}
-    imp.rules.extend((r, "absent", r) for r in sorted(added))
-    return imp
+        before_rule, after_rule = before_plan.newest(root), after_plan.newest(root)
+        if before_rule != after_rule:
+            impact.rules.append((root, before_rule, after_rule))
+    impact.problems = [problem for problem in after_plan.problems if problem not in before_plan.problems]
+    added = {rule_name for rule_name, _, _ in after_plan.new_rules} - {
+        rule_name for rule_name, _, _ in before_plan.new_rules
+    }
+    impact.rules.extend((rule_name, "absent", rule_name) for rule_name in sorted(added))
+    return impact
 
 
 def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> Plan:
     check_name(child)
-    own = read_analysis(project, child)
-    if own.frozen:
+    child_file = read_analysis(project, child)
+    if child_file.frozen:
         raise SnakemoltError(f"{child} is frozen; only live analyses can be promoted.")
-    if own.parent is None:
+    if child_file.parent is None:
         raise SnakemoltError(
             f"{child} has no parent. Promoting into config/defaults.yaml is not supported: "
             "edit the defaults directly."
         )
-    parent = own.parent
-    pfile = read_analysis(project, parent)
-    if pfile.frozen:
+    parent = child_file.parent
+    parent_file = read_analysis(project, parent)
+    if parent_file.frozen:
         raise SnakemoltError(
             f"{child}'s parent {parent} is frozen; promoting into a frozen analysis is not supported."
         )
-    lin = lineage.load(project, child) or {}
-    derived = lin.get("derived") or {}
+    child_lineage = lineage.load(project, child) or {}
+    derived = child_lineage.get("derived") or {}
     if derived.get("parent") != parent or not isinstance((derived.get("baseline") or {}).get("config"), dict):
         raise SnakemoltError(
             f"{project.rel(project.lineage_file(child))} has no derivation baseline from {parent}, so "
@@ -215,46 +219,58 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             "'snakemolt derive'."
         )
     plan = Plan(child, parent, derived.get("date"))
-    base_cfg = derived["baseline"]["config"]
+    baseline_config = derived["baseline"]["config"]
 
-    cres = resolve(project, child)
-    pres = resolve(project, parent)
-    cplan = overrides.plan(project, cres)
-    if cplan.problems:
-        plan.blocked += [f"{child}'s rule overrides: {x}" for x in cplan.problems]
-    pplan = overrides.plan(project, pres)
+    resolved_child = resolve(project, child)
+    resolved_parent = resolve(project, parent)
+    child_plan = overrides.plan(project, resolved_child)
+    if child_plan.problems:
+        plan.blocked += [f"{child}'s rule overrides: {problem}" for problem in child_plan.problems]
+    parent_plan = overrides.plan(project, resolved_parent)
 
     # configuration: three-way per leaf the child sets
-    for path, value in _leaves(own.data):
-        base = get_path(base_cfg, path, MISSING)
-        now = get_path(pres.config, path, MISSING)
-        mv = KeyMove(path, base, now, value)
+    for path, value in _leaves(child_file.data):
+        base = get_path(baseline_config, path, MISSING)
+        now = get_path(resolved_parent.config, path, MISSING)
+        key_move = KeyMove(path, base, now, value)
         if yamlio.values_equal(value, now):
             continue
         if yamlio.values_equal(now, base):
-            plan.moves.append(mv)
+            plan.moves.append(key_move)
         elif yamlio.values_equal(value, base):
-            plan.kept.append(mv)
+            plan.kept.append(key_move)
         else:
-            plan.conflicts.append(mv)
+            plan.conflicts.append(key_move)
 
     # rules: the child's own versions and new rules, renamed to the parent's suffix
-    owned_versions = [v for vs in cplan.versions.values() for v in vs if v.analysis == child]
-    owned_rules = [r for r, a, _ in cplan.new_rules if a == child]
-    parent_versions = {v.name: v for vs in pplan.versions.values() for v in vs if v.analysis == parent}
-    for v in owned_versions:
-        if v.extends in parent_versions:
-            pv = parent_versions[v.extends]
+    owned_versions = [
+        version
+        for versions in child_plan.versions.values()
+        for version in versions
+        if version.analysis == child
+    ]
+    owned_rules = [rule_name for rule_name, owner, _ in child_plan.new_rules if owner == child]
+    parent_versions = {
+        version.name: version
+        for versions in parent_plan.versions.values()
+        for version in versions
+        if version.analysis == parent
+    }
+    for version in owned_versions:
+        if version.extends in parent_versions:
+            parent_version = parent_versions[version.extends]
             plan.blocked.append(
-                f"{v.name!r} ({project.rel(v.file)}:{v.line}) extends {parent}'s {pv.name!r} "
-                f"({project.rel(pv.file)}:{pv.line}). Version 1 cannot merge two 'with:' blocks: copy "
-                f"{child}'s changes into {pv.name!r} by hand, delete {v.name!r}, commit, then promote."
+                f"{version.name!r} ({project.rel(version.file)}:{version.line}) extends {parent}'s {parent_version.name!r} "
+                f"({project.rel(parent_version.file)}:{parent_version.line}). Version 1 cannot merge two 'with:' blocks: copy "
+                f"{child}'s changes into {parent_version.name!r} by hand, delete {version.name!r}, commit, then promote."
             )
-    defined = {v.name for vs in pplan.versions.values() for v in vs} | {r for r, _, _ in pplan.new_rules}
+    defined = {version.name for versions in parent_plan.versions.values() for version in versions} | {
+        rule_name for rule_name, _, _ in parent_plan.new_rules
+    }
     from .lifecycle import known_rules
 
     taken = defined | known_rules(project)
-    for name in [v.name for v in owned_versions] + owned_rules:
+    for name in [version.name for version in owned_versions] + owned_rules:
         if not name.endswith(f"_{child}"):
             continue  # reported by the override checks
         new = name[: -len(child)] + parent
@@ -265,50 +281,61 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     # the parent's new files
     praw = yamlio.load(project.analysis_file(parent))
     taken_moves = plan.moves + (plan.conflicts if accept_conflicts else [])
-    for mv in taken_moves:
-        _set_path(praw, mv.path, mv.child)
+    for key_move in taken_moves:
+        _set_path(praw, key_move.path, key_move.child)
     pcfg_path = project.analysis_file(parent)
     if taken_moves:
         plan.writes[pcfg_path] = yamlio.render_preserving(pcfg_path.read_text(), praw)
-    crules = project.rules_file(child)
-    prules = project.rules_file(parent)
+    child_rules_path = project.rules_file(child)
+    parent_rules_path = project.rules_file(parent)
     texts: dict[Path, str] = {}
-    if crules.is_file():
-        _, body = overrides._split_header(crules.read_text())
+    if child_rules_path.is_file():
+        _, body = overrides._split_header(child_rules_path.read_text())
         if body.strip():
-            old = prules.read_text() if prules.is_file() else f"#: @module: Rule overrides of analysis {parent}.\n"
+            old = (
+                parent_rules_path.read_text()
+                if parent_rules_path.is_file()
+                else f"#: @module: Rule overrides of analysis {parent}.\n"
+            )
             if not old.endswith("\n"):
                 old += "\n"
             moved = _rename(body.strip("\n"), plan.renames)
-            plan.writes[prules] = (
+            plan.writes[parent_rules_path] = (
                 f"{old}\n# Promoted from {child} on {lineage.today()[:10]}:\n{moved}\n"
             )
-            texts[prules] = plan.writes[prules]
+            texts[parent_rules_path] = plan.writes[parent_rules_path]
 
     # managed private scripts owned by the child
-    c_own_scripts: dict[str, scripts.Binding] = {}
-    p_own_scripts: dict[str, scripts.Binding] = {}
-    p_eff_scripts: dict[str, scripts.Binding] = {}
+    child_manifest: dict[str, scripts.Binding] = {}
+    parent_manifest: dict[str, scripts.Binding] = {}
+    parent_bindings: dict[str, scripts.Binding] = {}
     try:
-        c_own_scripts = scripts.load_manifest(project, child)
-        p_own_scripts = scripts.load_manifest(project, parent)
-        p_eff_scripts = scripts.resolve_bindings(project, pres)
-        c_eff_scripts = scripts.resolve_bindings(project, cres)
-        plan.blocked += [f"{child}'s private scripts: {x}" for x in scripts.check_supersedes_compat(cplan, c_eff_scripts, cres)]
+        child_manifest = scripts.load_manifest(project, child)
+        parent_manifest = scripts.load_manifest(project, parent)
+        parent_bindings = scripts.resolve_bindings(project, resolved_parent)
+        child_bindings = scripts.resolve_bindings(project, resolved_child)
+        plan.blocked += [
+            f"{child}'s private scripts: {problem}"
+            for problem in scripts.check_supersedes_compat(child_plan, child_bindings, resolved_child)
+        ]
     except SnakemoltError as e:
         plan.blocked.append(f"Private script error: {e}")
 
     from .selective import _BaselineResolver  # imported here: selective imports this module
 
     # Git at the derivation commit first (also for lineage written before stored evidence).
-    baselines = _BaselineResolver(project, child, parent, [parent, child], lin, lineage.load(project, parent) or {})
-    p_manifest_entries = {r: scripts.binding_to_entry(b) for r, b in p_own_scripts.items()}
+    baselines = _BaselineResolver(
+        project, child, parent, [parent, child], child_lineage, lineage.load(project, parent) or {}
+    )
+    parent_entries = {
+        rule_name: scripts.binding_to_entry(binding) for rule_name, binding in parent_manifest.items()
+    }
     p_manifest_dirty = False
-    for root, cb in sorted(c_own_scripts.items()):
+    for root, child_binding in sorted(child_manifest.items()):
         try:
-            c_data = scripts.read_binding_bytes(project, cb)
+            c_data = scripts.read_binding_bytes(project, child_binding)
             c_sha = scripts.sha256_bytes(c_data)
-            c_stat = scripts.file_stat(cb.abs_path)
+            c_stat = scripts.file_stat(child_binding.abs_path)
         except (SnakemoltError, OSError) as e:
             plan.blocked.append(str(e))
             continue
@@ -316,41 +343,43 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         if new_root != root:
             # The child's added rule moves under the parent's name: its binding follows it. The
             # parent never had this rule, so it has no script of its own to protect.
-            if new_root in p_eff_scripts:
+            if new_root in parent_bindings:
                 plan.blocked.append(
                     f"Cannot move {child}'s private script for added rule {root!r}: {parent} already "
                     f"has a script binding for {new_root!r}."
                 )
                 continue
-            fname = Path(cb.rel_path).name
-            dst = project.scripts_dir(parent) / f"{new_root}/{fname}"
-            if os.path.lexists(dst):
-                plan.blocked.append(f"Cannot copy private script for {new_root!r}: {project.rel(dst)} already exists.")
+            fname = Path(child_binding.rel_path).name
+            destination_path = project.scripts_dir(parent) / f"{new_root}/{fname}"
+            if os.path.lexists(destination_path):
+                plan.blocked.append(
+                    f"Cannot copy private script for {new_root!r}: {project.rel(destination_path)} already exists."
+                )
                 continue
-            plan.writes[dst] = c_data
-            plan.stats[dst] = c_stat
-            p_manifest_entries[new_root] = {
+            plan.writes[destination_path] = c_data
+            plan.stats[destination_path] = c_stat
+            parent_entries[new_root] = {
                 "path": f"{new_root}/{fname}",
                 "source_owner": child,
-                "source_path": project.rel(cb.abs_path),
+                "source_path": project.rel(child_binding.abs_path),
                 "base_sha256": c_sha,
             }
             p_manifest_dirty = True
-            plan.script_moves[new_root] = (project.rel(cb.abs_path), project.rel(dst))
+            plan.script_moves[new_root] = (project.rel(child_binding.abs_path), project.rel(destination_path))
             continue
-        if root in p_eff_scripts:
-            p_sha = p_eff_scripts[root].sha256
+        if root in parent_bindings:
+            p_sha = parent_bindings[root].sha256
         else:
             try:
-                sp = scripts.resolve_shared_script(project, root, override_plan=pplan)
-                p_sha = scripts.sha256_bytes(sp.read_bytes())
-                plan.clean_extra.append(sp)
+                shared_script_path = scripts.resolve_shared_script(project, root, override_plan=parent_plan)
+                p_sha = scripts.sha256_bytes(shared_script_path.read_bytes())
+                plan.clean_extra.append(shared_script_path)
             except SnakemoltError as e:
                 plan.blocked.append(f"Private script for {root!r}: {e}")
                 continue
         if p_sha == c_sha:
             continue
-        if root in p_own_scripts:
+        if root in parent_manifest:
             plan.blocked.append(
                 f"Both {parent} and {child} define private scripts for {root!r}. "
                 f"Full promotion cannot merge them automatically; use "
@@ -372,27 +401,29 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
                 f"(baseline {b_sha[:12]}, {parent} now {p_sha[:12]}, {child} {c_sha[:12]})."
             )
             continue
-        fname = Path(cb.rel_path).name
+        fname = Path(child_binding.rel_path).name
         rel_in_dir = f"{root}/{fname}"
-        dst = project.scripts_dir(parent) / rel_in_dir
-        if os.path.lexists(dst):
-            plan.blocked.append(f"Cannot copy private script for {root!r}: {project.rel(dst)} already exists.")
+        destination_path = project.scripts_dir(parent) / rel_in_dir
+        if os.path.lexists(destination_path):
+            plan.blocked.append(
+                f"Cannot copy private script for {root!r}: {project.rel(destination_path)} already exists."
+            )
             continue
-        plan.writes[dst] = c_data
-        plan.stats[dst] = c_stat
-        p_manifest_entries[root] = {
+        plan.writes[destination_path] = c_data
+        plan.stats[destination_path] = c_stat
+        parent_entries[root] = {
             "path": rel_in_dir,
             "source_owner": child,
-            "source_path": project.rel(cb.abs_path),
+            "source_path": project.rel(child_binding.abs_path),
             "base_sha256": c_sha,
-            **({"base_rule": cb.base_rule} if cb.base_rule else {}),
+            **({"base_rule": child_binding.base_rule} if child_binding.base_rule else {}),
         }
         p_manifest_dirty = True
-        plan.script_moves[root] = (project.rel(cb.abs_path), project.rel(dst))
+        plan.script_moves[root] = (project.rel(child_binding.abs_path), project.rel(destination_path))
     if p_manifest_dirty:
-        plan.writes[project.scripts_manifest(parent)] = scripts.dump_manifest(parent, p_manifest_entries)
+        plan.writes[project.scripts_manifest(parent)] = scripts.dump_manifest(parent, parent_entries)
 
-    if not (plan.moves or plan.conflicts or prules in texts or plan.script_moves):
+    if not (plan.moves or plan.conflicts or parent_rules_path in texts or plan.script_moves):
         plan.blocked.append(
             f"Nothing to promote: {parent} already has every value {child} sets"
             + (f" (or kept its own, see above)" if plan.kept else "")
@@ -401,20 +432,26 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         )
 
     # the child's freeze, from its pre-promotion state
-    if not cplan.problems:
+    if not child_plan.problems:
         try:
-            fc = freeze_changes(project, child, cres, cplan, own)
+            freeze_plan = freeze_changes(project, child, resolved_child, child_plan, child_file)
         except SnakemoltError as e:
             plan.blocked.append(str(e))
         else:
-            plan.writes.update(fc.writes)
-            plan.stats.update(fc.stats)
-            plan.child_event = fc.event
-            texts.update({p: t for p, t in fc.writes.items() if p.suffix == ".smk"})
+            plan.writes.update(freeze_plan.writes)
+            plan.stats.update(freeze_plan.stats)
+            plan.child_event = freeze_plan.event
+            texts.update(
+                {
+                    rules_path: rule_text
+                    for rules_path, rule_text in freeze_plan.writes.items()
+                    if rules_path.suffix == ".smk"
+                }
+            )
 
     # simulate: the parent with its new file, the child frozen
     new_parent = parse_analysis(parent, praw)
-    frozen_child = AnalysisFile(child, copy.deepcopy(cres.config), frozen=True, frozen_from=parent)
+    frozen_child = AnalysisFile(child, copy.deepcopy(resolved_child.config), frozen=True, frozen_from=parent)
 
     def loader(proj, name):
         if name == parent:
@@ -423,43 +460,60 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             return frozen_child
         return read_analysis(proj, name)
 
-    after_p = resolve(project, parent, loader=loader)
-    after_pplan = overrides.plan(project, after_p, texts)
-    plan.parent_impact = _diff(parent, pres.config, after_p.config, pplan, after_pplan)
-    script_overlay = {p: v for p, v in plan.writes.items() if project.analysis_scripts_dir in p.parents}
+    parent_after = resolve(project, parent, loader=loader)
+    parent_plan_after = overrides.plan(project, parent_after, texts)
+    plan.parent_impact = _compute_promotion_impact(
+        parent, resolved_parent.config, parent_after.config, parent_plan, parent_plan_after
+    )
+    script_overlay = {
+        script_path: content
+        for script_path, content in plan.writes.items()
+        if project.analysis_scripts_dir in script_path.parents
+    }
     catalog = None
     try:
         catalog, _amb = scripts.shared_rules_catalog(project)
         plan.parent_impact.scripts = _script_changes(
-            scripts.effective_summary(project, pres, pplan, catalog=catalog),
-            scripts.effective_summary(project, after_p, after_pplan, overlay=script_overlay, catalog=catalog),
+            scripts.effective_summary(project, resolved_parent, parent_plan, catalog=catalog),
+            scripts.effective_summary(
+                project, parent_after, parent_plan_after, overlay=script_overlay, catalog=catalog
+            ),
         )
     except SnakemoltError as e:
         plan.blocked.append(f"{parent}'s private scripts after promotion: {e}")
     if script_overlay:
         try:
-            after_pb = scripts.resolve_bindings(project, after_p, overlay=script_overlay)
-            plan.blocked += [f"{parent}'s private scripts: {x}"
-                             for x in scripts.check_supersedes_compat(after_pplan, after_pb, after_p)]
+            parent_bindings_after = scripts.resolve_bindings(project, parent_after, overlay=script_overlay)
+            plan.blocked += [
+                f"{parent}'s private scripts: {problem}"
+                for problem in scripts.check_supersedes_compat(
+                    parent_plan_after, parent_bindings_after, parent_after
+                )
+            ]
         except SnakemoltError as e:
             plan.blocked.append(f"{parent}'s private scripts after promotion: {e}")
-    landed = {v.name for vs in after_pplan.versions.values() for v in vs} | {r for r, _, _ in after_pplan.new_rules}
-    lost = [f"{a} -> {b}" for a, b in plan.renames.items() if b not in landed]
-    plan.blocked += [f"{parent}'s rule file after promotion: {x}" for x in after_pplan.problems
-                     if x not in pplan.problems]
+    landed = {version.name for versions in parent_plan_after.versions.values() for version in versions} | {
+        rule_name for rule_name, _, _ in parent_plan_after.new_rules
+    }
+    lost = [f"{old_name} -> {new_name}" for old_name, new_name in plan.renames.items() if new_name not in landed]
+    plan.blocked += [
+        f"{parent}'s rule file after promotion: {problem}"
+        for problem in parent_plan_after.problems
+        if problem not in parent_plan.problems
+    ]
     if lost:
         plan.blocked.append(
             f"These rules would not reach {parent}'s rule file: {', '.join(lost)}. "
-            f"Check how {project.rel(crules)} is laid out (its '#: @module:' block, then the rules)."
+            f"Check how {project.rel(child_rules_path)} is laid out (its '#: @module:' block, then the rules)."
         )
     defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
     composed = None
     try:
         composed = schema.compose(project)
-        bad = schema.problems(after_p.config, composed, defaults)
+        bad = schema.problems(parent_after.config, composed, defaults)
         if bad:
             plan.blocked.append(f"{parent}'s configuration would not validate: " + "; ".join(bad))
-        child_bad = schema.problems(cres.config, composed, defaults)
+        child_bad = schema.problems(resolved_child.config, composed, defaults)
         if child_bad:
             plan.blocked.append(f"{child}'s configuration does not validate: " + "; ".join(child_bad))
     except SnakemoltError as e:
@@ -479,32 +533,38 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         after = resolve(project, name, loader=loader)
         after_plan = overrides.plan(project, after, texts)
         before_plan = overrides.plan(project, before)
-        imp = _diff(name, before.config, after.config, before_plan, after_plan)
+        impact = _compute_promotion_impact(name, before.config, after.config, before_plan, after_plan)
         if catalog is not None:
             try:
-                imp.scripts = _script_changes(
+                impact.scripts = _script_changes(
                     scripts.effective_summary(project, before, before_plan, catalog=catalog),
-                    scripts.effective_summary(project, after, after_plan, overlay=script_overlay, catalog=catalog),
+                    scripts.effective_summary(
+                        project, after, after_plan, overlay=script_overlay, catalog=catalog
+                    ),
                 )
             except SnakemoltError as e:
                 plan.blocked.append(f"{name}'s private scripts after promotion: {e}")
         if script_overlay:
             try:
-                ab = scripts.resolve_bindings(project, after, overlay=script_overlay)
-                imp.problems += scripts.check_supersedes_compat(after_plan, ab, after)
+                after_bindings = scripts.resolve_bindings(project, after, overlay=script_overlay)
+                impact.problems += scripts.check_supersedes_compat(after_plan, after_bindings, after)
             except SnakemoltError as e:
                 plan.blocked.append(f"{name}'s private scripts after promotion: {e}")
         if composed is not None:
             try:
                 before_bad = set(schema.problems(before.config, composed, defaults))
-                after_bad = [x for x in schema.problems(after.config, composed, defaults) if x not in before_bad]
+                after_bad = [
+                    problem
+                    for problem in schema.problems(after.config, composed, defaults)
+                    if problem not in before_bad
+                ]
             except SnakemoltError as e:
                 plan.blocked.append(str(e))
                 after_bad = []
             if after_bad:
                 plan.blocked.append(f"{name}'s configuration would not validate: " + "; ".join(after_bad))
-        if imp.changed:
-            plan.impacts.append(imp)
+        if impact.changed:
+            plan.impacts.append(impact)
     return plan
 
 
@@ -512,50 +572,60 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
 
 
 def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
-    P, C = plan.parent, plan.child
+    parent, child = plan.parent, plan.child
     since = f" (derived {plan.derived_date[:10]})" if plan.derived_date else ""
-    out = [f"Promote {C} into {P}{since}:"]
-    pi = plan.parent_impact
-    if pi and (pi.keys or pi.rules or pi.scripts):
-        out.append(f"  {P} changes:")
-        out += [f"    {ptr}: {_show(b)} -> {_show(a)}" for ptr, b, a in pi.keys]
-        out += [f"    rule {root}: uses {a} (was {b})" for root, b, a in pi.rules]
-        out += [f"    script {root}: {a} (was {b})" for root, b, a in pi.scripts]
+    lines = [f"Promote {child} into {parent}{since}:"]
+    parent_impact = plan.parent_impact
+    if parent_impact and (parent_impact.keys or parent_impact.rules or parent_impact.scripts):
+        lines.append(f"  {parent} changes:")
+        lines += [f"    {ptr}: {_show(before)} -> {_show(after)}" for ptr, before, after in parent_impact.keys]
+        lines += [f"    rule {root}: uses {after} (was {before})" for root, before, after in parent_impact.rules]
+        lines += [f"    script {root}: {after} (was {before})" for root, before, after in parent_impact.scripts]
     else:
-        out.append(f"  {P}'s effective configuration, rules and scripts do not change.")
+        lines.append(f"  {parent}'s effective configuration, rules and scripts do not change.")
     if plan.renames:
-        out.append("  Rules renamed as they move: " + ", ".join(f"{a} -> {b}" for a, b in plan.renames.items()))
+        lines.append(
+            "  Rules renamed as they move: "
+            + ", ".join(f"{old_name} -> {new_name}" for old_name, new_name in plan.renames.items())
+        )
     if plan.script_moves:
-        out.append("  Private scripts copied:")
-        out += [f"    {root}: {src} -> {dst}" for root, (src, dst) in sorted(plan.script_moves.items())]
+        lines.append("  Private scripts copied:")
+        lines += [f"    {root}: {src} -> {dst}" for root, (src, dst) in sorted(plan.script_moves.items())]
     if plan.kept:
-        out.append(f"  Not moved ({C}'s value is the one {P} had when {C} was derived; {P} changed it since):")
-        out += [f"    {m.pointer}: {P} keeps {_show(m.parent)} ({C} has {_show(m.child)})" for m in plan.kept]
-    out.append(f"  {C} freezes at its current state (frozen_from: {P}); its outputs are left unchanged.")
+        lines.append(
+            f"  Not moved ({child}'s value is the one {parent} had when {child} was derived; {parent} changed it since):"
+        )
+        lines += [
+            f"    {key_move.pointer}: {parent} keeps {_show(key_move.parent)} ({child} has {_show(key_move.child)})"
+            for key_move in plan.kept
+        ]
+    lines.append(f"  {child} freezes at its current state (frozen_from: {parent}); its outputs are left unchanged.")
     if plan.conflicts:
-        verdict = f"{C}'s value is taken" if accept_conflicts else "blocks the promotion"
-        out.append(f"  Conflicts: {P} also changed these keys since {C} was derived ({verdict}):")
-        out += [f"    {m.pointer}: baseline {_show(m.base)}, {P} now {_show(m.parent)}, {C} {_show(m.child)}"
-                for m in plan.conflicts]
-    changed = [i for i in plan.impacts if i.keys or i.rules or i.scripts]
+        verdict = f"{child}'s value is taken" if accept_conflicts else "blocks the promotion"
+        lines.append(f"  Conflicts: {parent} also changed these keys since {child} was derived ({verdict}):")
+        lines += [
+            f"    {key_move.pointer}: baseline {_show(key_move.base)}, {parent} now {_show(key_move.parent)}, {child} {_show(key_move.child)}"
+            for key_move in plan.conflicts
+        ]
+    changed = [impact for impact in plan.impacts if impact.keys or impact.rules or impact.scripts]
     if changed:
-        out.append("  Other live analyses that change:")
-        for i in changed:
-            parts = [f"{ptr} {_show(b)} -> {_show(a)}" for ptr, b, a in i.keys]
-            parts += [f"rule {root} uses {a} (was {b})" for root, b, a in i.rules]
-            parts += [f"script {root} {a} (was {b})" for root, b, a in i.scripts]
-            out.append(f"    {i.name}: " + "; ".join(parts))
+        lines.append("  Other live analyses that change:")
+        for impact in changed:
+            parts = [f"{ptr} {_show(before)} -> {_show(after)}" for ptr, before, after in impact.keys]
+            parts += [f"rule {root} uses {after} (was {before})" for root, before, after in impact.rules]
+            parts += [f"script {root} {after} (was {before})" for root, before, after in impact.scripts]
+            lines.append(f"    {impact.name}: " + "; ".join(parts))
     if plan.descendant_problems:
         verdict = "they will stop at load until fixed" if accept_conflicts else "blocks the promotion"
-        out.append(f"  Live analyses that would stop on their rule overrides ({verdict}):")
-        for i in plan.descendant_problems:
-            out += [f"    {i.name}: {x}" for x in i.problems]
+        lines.append(f"  Live analyses that would stop on their rule overrides ({verdict}):")
+        for impact in plan.descendant_problems:
+            lines += [f"    {impact.name}: {problem}" for problem in impact.problems]
     if not changed and not plan.descendant_problems:
-        out.append("  No other live analysis changes.")
+        lines.append("  No other live analysis changes.")
     if plan.blocked:
-        out.append("  Cannot promote:")
-        out += [f"    {x}" for x in plan.blocked]
-    return "\n".join(out)
+        lines.append("  Cannot promote:")
+        lines += [f"    {problem}" for problem in plan.blocked]
+    return "\n".join(lines)
 
 
 # --- the command --------------------------------------------------------------------------
@@ -565,7 +635,7 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
     if not apply:
         plan = make_plan(project, analysis, accept_conflicts)
         return Outcome(render(project, plan, accept_conflicts) + "\n\n(preview: nothing was changed)")
-    with Transaction(project, f"promote {analysis}") as tx:  # recovers a crashed operation first
+    with Transaction(project, f"promote {analysis}") as transaction:  # recovers a crashed operation first
         plan = make_plan(project, analysis, accept_conflicts)
         text = render(project, plan, accept_conflicts)
         if plan.blocked:
@@ -574,48 +644,82 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
             raise SnakemoltError(
                 text + "\n\nResolve these first, or pass --accept-conflicts to go ahead anyway."
             )
-        P, C = plan.parent, plan.child
-        cres = resolve(project, C)
-        pres = resolve(project, P)
+        parent, child = plan.parent, plan.child
+        resolved_child = resolve(project, child)
+        resolved_parent = resolve(project, parent)
         # The affected analyses' files too: an uncommitted edit there could hide a problem that
         # the committed file brings back.
-        affected_inputs = [f for n in plan.affected for f in files_read_by(project, resolve(project, n))]
-        tx.require_clean(
-            files_read_by(project, cres)
-            + scripts.candidate_files(project, pres)
+        affected_inputs = [
+            input_path
+            for analysis_name in plan.affected
+            for input_path in files_read_by(project, resolve(project, analysis_name))
+        ]
+        transaction.require_clean(
+            files_read_by(project, resolved_child)
+            + scripts.candidate_files(project, resolved_parent)
             + affected_inputs
             + list(plan.clean_extra)
-            + [project.lineage_file(C), project.lineage_file(P)]
-            + [p for p in plan.writes if project.analysis_scripts_dir in p.parents],
+            + [project.lineage_file(child), project.lineage_file(parent)]
+            + [
+                script_path
+                for script_path in plan.writes
+                if project.analysis_scripts_dir in script_path.parents
+            ],
             why="the lineage records the commit these files come from",
         )
-        tx.require_not_running([C, P, *plan.affected])
-        for path, t in plan.writes.items():
-            tx.write(path, t, **plan.stats.get(path, {}))
+        transaction.require_not_running([child, parent, *plan.affected])
+        for path, content in plan.writes.items():
+            transaction.write(path, content, **plan.stats.get(path, {}))
         taken = plan.moves + (plan.conflicts if accept_conflicts else [])
-        fields = dict(keys=[m.pointer for m in taken], rules=dict(plan.renames),
-                      accepted_conflicts=[m.pointer for m in plan.conflicts] if accept_conflicts else [],
-                      **({"scripts": {r: dst for r, (_s, dst) in sorted(plan.script_moves.items())}}
-                         if plan.script_moves else {}))
-        cl = lineage.load(project, C) or lineage.empty(C)
-        cl.setdefault("events", []).append(lineage.event(project, "promote", into=P, **fields, **{
-            k: v for k, v in plan.child_event.items() if k in ("frozen_from", "copied")}))
-        tx.write(project.lineage_file(C), lineage.dumps(cl))
-        pl = lineage.load(project, P) or lineage.empty(P)
-        pl.setdefault("events", []).append(lineage.event(project, "promoted_into", **{"from": C}, **fields))
-        tx.write(project.lineage_file(P), lineage.dumps(pl))
-    link_notes = [n for who in (P, C) if (n := ensure_link(project, who))]
-    changed = [p for p in plan.writes] + [project.lineage_file(C), project.lineage_file(P)]
+        fields = dict(
+            keys=[key_move.pointer for key_move in taken],
+            rules=dict(plan.renames),
+            accepted_conflicts=[key_move.pointer for key_move in plan.conflicts] if accept_conflicts else [],
+            **(
+                {"scripts": {rule_name: dst for rule_name, (_s, dst) in sorted(plan.script_moves.items())}}
+                if plan.script_moves
+                else {}
+            ),
+        )
+        child_lineage = lineage.load(project, child) or lineage.empty(child)
+        child_lineage.setdefault("events", []).append(
+            lineage.event(
+                project,
+                "promote",
+                into=parent,
+                **fields,
+                **{
+                    field_name: field_value
+                    for field_name, field_value in plan.child_event.items()
+                    if field_name in ("frozen_from", "copied")
+                },
+            )
+        )
+        transaction.write(project.lineage_file(child), lineage.dumps(child_lineage))
+        parent_lineage = lineage.load(project, parent) or lineage.empty(parent)
+        parent_lineage.setdefault("events", []).append(
+            lineage.event(project, "promoted_into", **{"from": child}, **fields)
+        )
+        transaction.write(project.lineage_file(parent), lineage.dumps(parent_lineage))
+    link_notes = [link_note for who in (parent, child) if (link_note := ensure_link(project, who))]
+    changed = [changed_path for changed_path in plan.writes] + [
+        project.lineage_file(child),
+        project.lineage_file(parent),
+    ]
     notes = [text, *link_notes]
-    kids = live_children(project, C)
+    kids = live_children(project, child)
     if kids:
-        notes.append(f"{C}'s live children ({', '.join(kids)}) now start from {C}'s snapshot.")
-    rerun = [P] + [i.name for i in plan.impacts if i.keys or i.rules or i.scripts]
-    notes.append("To see what reruns: 'snakemake -n' in " + ", ".join(f"results/{n}" for n in rerun) + ".")
+        notes.append(f"{child}'s live children ({', '.join(kids)}) now start from {child}'s snapshot.")
+    rerun = [parent] + [impact.name for impact in plan.impacts if impact.keys or impact.rules or impact.scripts]
+    notes.append(
+        "To see what reruns: 'snakemake -n' in "
+        + ", ".join(f"results/{analysis_name}" for analysis_name in rerun)
+        + "."
+    )
     return Outcome(
-        f"Promoted {C} into {P}; {C} is now frozen.",
+        f"Promoted {child} into {parent}; {child} is now frozen.",
         changed=sorted(set(changed)),
-        commit_message=f"Promote {C} into {P}",
+        commit_message=f"Promote {child} into {parent}",
         notes=notes,
     )
 

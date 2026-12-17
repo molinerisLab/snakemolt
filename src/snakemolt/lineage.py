@@ -30,24 +30,24 @@ def today() -> str:
 
 
 def load(project: Project, name: str) -> dict | None:
-    f = project.lineage_file(name)
-    return yamlio.load(f) if f.is_file() else None
+    lineage_path = project.lineage_file(name)
+    return yamlio.load(lineage_path) if lineage_path.is_file() else None
 
 
 def empty(name: str) -> dict:
     return {"schema_version": SCHEMA_VERSION, "analysis": name, "derived": None, "events": []}
 
 
-def _content_blob(root, f):
+def _content_blob(root, input_path):
     """Git blob id of ``f``'s actual content (following file and directory symlinks in POSIX order)."""
     if gitutil.is_repo(root):
         top = gitutil.toplevel(root)
-        _entries, final, err = gitutil.resolve_chain(top, f)
+        _entries, final, err = gitutil.resolve_chain(top, input_path)
         if err is None and final is not None and gitutil.in_tree(top, final):
             owner = gitutil.owning_repo(top, final)
             return gitutil.blob_id(owner, final)
         return None
-    return gitutil.blob_id(root, f)
+    return gitutil.blob_id(root, input_path)
 
 
 def snapshot_ancestor_state(
@@ -63,8 +63,10 @@ def snapshot_ancestor_state(
     vblocks = overrides.version_blocks(plan, texts=texts)
     ablocks = overrides.added_blocks(plan, texts=texts)
     versions = {
-        root: [[v.name, v.analysis, overrides.fingerprint(txt)]
-               for v, (_vn, txt) in zip(plan.versions[root], vblocks[root])]
+        root: [
+            [version.name, version.analysis, overrides.fingerprint(rule_text)]
+            for version, (_vn, rule_text) in zip(plan.versions[root], vblocks[root])
+        ]
         for root in sorted(plan.versions)
     }
     added = {
@@ -72,12 +74,14 @@ def snapshot_ancestor_state(
         for name, analysis, _f in sorted(plan.new_rules, key=lambda x: x[0])
     }
     origins = {
-        pointer(k): v
-        for k, v in sorted(res.origins.items(), key=lambda kv: [str(x) for x in kv[0]])
+        pointer(config_path): origin
+        for config_path, origin in sorted(
+            res.origins.items(), key=lambda origin_entry: [str(segment) for segment in origin_entry[0]]
+        )
     }
     scripts_ev = {
-        root: {"owner": b.owner, "path": project.rel(b.abs_path), "sha256": b.sha256}
-        for root, b in sorted(bindings.items())
+        root: {"owner": binding.owner, "path": project.rel(binding.abs_path), "sha256": binding.sha256}
+        for root, binding in sorted(bindings.items())
     }
     entry: dict = {
         "frozen": res.frozen,
@@ -114,9 +118,7 @@ def baseline(project: Project, parent: Resolved) -> dict:
     return {
         "config": copy.deepcopy(parent.config),
         "chain": list(parent.chain),
-        "overrides": {
-            project.rel(f): _content_blob(root, f) for _, f in files
-        },
+        "overrides": {project.rel(source_path): _content_blob(root, source_path) for _, source_path in files},
         "evidence_version": EVIDENCE_VERSION,
         "evidence": _build_evidence(project, parent),
     }
@@ -143,10 +145,10 @@ def dumps(data: dict) -> str:
 
 def ancestor_config_from_evidence(base: dict, anc_entry: dict) -> dict | None:
     if anc_entry.get("config_ref") == "baseline.config":
-        cfg = base.get("config")
-        return cfg if isinstance(cfg, dict) else None
-    cfg = anc_entry.get("config")
-    return cfg if isinstance(cfg, dict) else None
+        config = base.get("config")
+        return config if isinstance(config, dict) else None
+    config = anc_entry.get("config")
+    return config if isinstance(config, dict) else None
 
 
 def reconstruct_commit_evidence(
@@ -173,25 +175,25 @@ def reconstruct_commit_evidence(
     if gitutil.git(top, "cat-file", "-t", commit, check=False).strip() != "commit":
         return None, f"recorded commit {commit[:12]} is not present in this repository"
     prefix = gitutil.project_prefix(project.root)
-    pfx = f"{prefix}/" if prefix else ""
+    path_prefix = f"{prefix}/" if prefix else ""
 
     args = ["ls-tree", "-r", "-z", commit]
     if prefix:
         args += ["--", gitutil._lit(prefix)]
     raw_tree = gitutil.git(top, *args, check=False)
     tree: dict[str, tuple[str, str]] = {}  # project-rel POSIX -> (mode, sha)
-    for rec in raw_tree.split("\0"):
-        if not rec or "\t" not in rec:
+    for tree_entry in raw_tree.split("\0"):
+        if not tree_entry or "\t" not in tree_entry:
             continue
-        meta, path = rec.split("\t", 1)
+        meta, path = tree_entry.split("\t", 1)
         parts = meta.split()
         if len(parts) < 3:
             continue
         mode, _otype, sha = parts[0], parts[1], parts[2]
-        if pfx:
-            if not path.startswith(pfx):
+        if path_prefix:
+            if not path.startswith(path_prefix):
                 continue
-            rel = path[len(pfx):]
+            rel = path[len(path_prefix):]
         else:
             rel = path
         tree[rel] = (mode, sha)
@@ -199,18 +201,18 @@ def reconstruct_commit_evidence(
     blob_cache: dict[str, bytes] = {}
 
     def has_submodule_or_symlink_prefix(rel: str) -> str | None:
-        p = Path(rel)
-        for anc in (*reversed(p.parents), p):
-            s = anc.as_posix()
-            if s == ".":
+        relative_path = Path(rel)
+        for ancestor in (*reversed(relative_path.parents), relative_path):
+            ancestor_path = ancestor.as_posix()
+            if ancestor_path == ".":
                 continue
-            entry = tree.get(s)
+            entry = tree.get(ancestor_path)
             if entry is not None:
                 mode, _ = entry
                 if mode == "120000":
-                    return f"{s} is a symlink at commit {commit[:12]} and cannot be verified statically"
+                    return f"{ancestor_path} is a symlink at commit {commit[:12]} and cannot be verified statically"
                 if mode == "160000":
-                    return f"{s} is a Git submodule at commit {commit[:12]} and cannot be verified statically"
+                    return f"{ancestor_path} is a Git submodule at commit {commit[:12]} and cannot be verified statically"
         return None
 
     def read_blob(rel: str) -> tuple[bytes | None, str | None]:
@@ -225,7 +227,7 @@ def reconstruct_commit_evidence(
             return None, f"{rel} has unsupported mode {mode} at commit {commit[:12]}"
         if rel not in blob_cache:
             try:
-                blob_cache[rel] = gitutil.show_bytes(top, commit, pfx + rel)
+                blob_cache[rel] = gitutil.show_bytes(top, commit, path_prefix + rel)
             except SnakemoltError as e:
                 return None, str(e)
         return blob_cache[rel], None
@@ -243,20 +245,20 @@ def reconstruct_commit_evidence(
 
     def loader(_proj, name: str):
         rel = f"config/{name}.yaml"
-        txt, err = read_text_req(rel)
+        file_text, err = read_text_req(rel)
         if err:
             raise SnakemoltError(err)
-        if txt is None:
+        if file_text is None:
             raise SnakemoltError(f"missing {rel} at commit {commit[:12]}")
-        return parse_analysis(name, yamlio.loads(txt, source=f"{commit[:12]}:{rel}"), rel)
+        return parse_analysis(name, yamlio.loads(file_text, source=f"{commit[:12]}:{rel}"), rel)
 
     def defaults_loader(_proj):
-        txt, err = read_text_req("config/defaults.yaml")
+        file_text, err = read_text_req("config/defaults.yaml")
         if err:
             raise SnakemoltError(err)
-        if txt is None:
+        if file_text is None:
             raise SnakemoltError(f"missing config/defaults.yaml at commit {commit[:12]}")
-        return yamlio.loads(txt, source=f"{commit[:12]}:config/defaults.yaml")
+        return yamlio.loads(file_text, source=f"{commit[:12]}:config/defaults.yaml")
 
     try:
         if expected_parent:
@@ -289,34 +291,34 @@ def reconstruct_commit_evidence(
 
     rule_texts: dict[Path, str | None] = {}
     overlay: dict[Path, str | bytes | None] = {}
-    for anc in scripts.chain_analyses(tres):
-        r_rel = f"workflow/rules/{anc}.smk"
-        txt, err = read_text_req(r_rel)
+    for ancestor in scripts.chain_analyses(tres):
+        r_rel = f"workflow/rules/{ancestor}.smk"
+        file_text, err = read_text_req(r_rel)
         if err:
             return None, err
-        rf = project.rules_file(anc)
-        rule_texts[rf] = txt
-        overlay[rf] = txt
+        rules_path = project.rules_file(ancestor)
+        rule_texts[rules_path] = file_text
+        overlay[rules_path] = file_text
 
-        m_rel = f"workflow/analysis_scripts/{anc}/manifest.yaml"
+        m_rel = f"workflow/analysis_scripts/{ancestor}/manifest.yaml"
         mtxt, err = read_text_req(m_rel)
         if err:
             return None, err
-        mf = project.scripts_manifest(anc)
-        overlay[mf] = mtxt
+        manifest_path = project.scripts_manifest(ancestor)
+        overlay[manifest_path] = mtxt
         if mtxt is not None:
             try:
-                mb = scripts.parse_manifest(mtxt, project, anc, f"{commit[:12]}:{m_rel}")
+                manifest_bindings = scripts.parse_manifest(mtxt, project, ancestor, f"{commit[:12]}:{m_rel}")
             except SnakemoltError as e:
                 return None, str(e)
-            for b in mb.values():
-                s_rel = f"workflow/analysis_scripts/{anc}/{b.rel_path}"
+            for binding in manifest_bindings.values():
+                s_rel = f"workflow/analysis_scripts/{ancestor}/{binding.rel_path}"
                 sdata, err = read_blob(s_rel)
                 if err:
                     return None, err
                 if sdata is None:
                     return None, f"missing managed script {s_rel} at commit {commit[:12]}"
-                overlay[b.abs_path] = sdata
+                overlay[binding.abs_path] = sdata
 
     tplan = overrides.plan(project, tres, texts=rule_texts)
     if tplan.problems:
@@ -344,18 +346,18 @@ def reconstruct_commit_evidence(
                 continue
             if not rel.startswith("workflow/"):
                 continue
-            p = Path(rel)
-            rel_wf = Path(*p.parts[1:])
+            relative_path = Path(rel)
+            rel_wf = Path(*relative_path.parts[1:])
             if any(part.startswith(".") for part in rel_wf.parts) or rel_wf.parts[0] in ("profiles", "analysis_scripts"):
                 continue
-            if rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and p.stem in analyses_at_commit:
+            if rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and relative_path.stem in analyses_at_commit:
                 continue
-            if p.name == "Snakefile" or p.suffix in (".smk", ".snakefile"):
-                txt, err = read_text_req(rel)
+            if relative_path.name == "Snakefile" or relative_path.suffix in (".smk", ".snakefile"):
+                file_text, err = read_text_req(rel)
                 if err:
                     return None, err
-                if txt is not None:
-                    files_map[rel] = txt
+                if file_text is not None:
+                    files_map[rel] = file_text
 
         def _bytes_reader(s_rel: str) -> bytes | None:
             data, err = read_blob(s_rel)

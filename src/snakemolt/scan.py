@@ -50,56 +50,65 @@ class ScanResult:
 def _doc_tags(block: list[str]) -> dict:
     tags = {}
     for line in block:
-        m = TAG_RE.match(line)
-        if m:
-            tags[m.group("tag")] = m.group("value").strip()
+        match = TAG_RE.match(line)
+        if match:
+            tags[match.group("tag")] = match.group("value").strip()
     return tags
 
 
 def scan_text(text: str, path: Path | str = "<string>") -> ScanResult:
-    res = ScanResult(Path(path))
+    scan_result = ScanResult(Path(path))
     block: list[str] = []
     in_triple: str | None = None
-    for i, raw in enumerate(text.splitlines(), start=1):
+    for line_number, raw in enumerate(text.splitlines(), start=1):
         line = raw
         # skip the inside of triple-quoted strings (docstrings, multi-line shell commands)
         if in_triple:
             if in_triple in line:
                 in_triple = None
             continue
-        for q in ('"""', "'''"):
-            if line.count(q) % 2 == 1:
-                in_triple = q
-        m = DOC_RE.match(line)
-        if m:
-            block.append(m.group("text"))
+        for quote_marker in ('"""', "'''"):
+            if line.count(quote_marker) % 2 == 1:
+                in_triple = quote_marker
+        match = DOC_RE.match(line)
+        if match:
+            block.append(match.group("text"))
             continue
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             if not stripped:
                 block = []
             continue
-        m = USE_RULE_RE.match(line)
-        if m:
-            bases = [b.strip() for b in m.group("base").split(",")]
-            if len(bases) > 1 and not m.group("module"):
-                res.errors.append(f"{path}:{i}: use one rule per 'use rule' statement")
-            for b in bases:
-                res.use_rules.append(
-                    UseRule(b, m.group("new"), m.group("module"), bool(m.group("with")), i, _doc_tags(block))
+        match = USE_RULE_RE.match(line)
+        if match:
+            bases = [base_rule.strip() for base_rule in match.group("base").split(",")]
+            if len(bases) > 1 and not match.group("module"):
+                scan_result.errors.append(f"{path}:{line_number}: use one rule per 'use rule' statement")
+            for base_rule in bases:
+                scan_result.use_rules.append(
+                    UseRule(
+                        base_rule,
+                        match.group("new"),
+                        match.group("module"),
+                        bool(match.group("with")),
+                        line_number,
+                        _doc_tags(block),
+                    )
                 )
             block = []
             continue
-        m = RULE_RE.match(line)
-        if m:
-            res.rules.append(RuleDef(m.group("name"), m.group("kind"), i, _doc_tags(block)))
+        match = RULE_RE.match(line)
+        if match:
+            scan_result.rules.append(
+                RuleDef(match.group("name"), match.group("kind"), line_number, _doc_tags(block))
+            )
             block = []
             continue
-        m = HANDLER_RE.match(line)
-        if m:
-            res.handlers.append((m.group("name"), i))
+        match = HANDLER_RE.match(line)
+        if match:
+            scan_result.handlers.append((match.group("name"), line_number))
         block = []
-    return res
+    return scan_result
 
 
 def scan_file(path: Path) -> ScanResult:

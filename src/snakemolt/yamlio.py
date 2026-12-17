@@ -72,13 +72,15 @@ def values_equal(a: Any, b: Any) -> bool:
     if isinstance(a, dict) and isinstance(b, dict):
         if len(a) != len(b):
             return False
-        ta = {(type(k), k): v for k, v in a.items()}
-        tb = {(type(k), k): v for k, v in b.items()}
-        return ta.keys() == tb.keys() and all(values_equal(ta[k], tb[k]) for k in ta)
+        left_by_typed_key = {(type(key), key): value for key, value in a.items()}
+        right_by_typed_key = {(type(key), key): value for key, value in b.items()}
+        return left_by_typed_key.keys() == right_by_typed_key.keys() and all(
+            values_equal(left_by_typed_key[key], right_by_typed_key[key]) for key in left_by_typed_key
+        )
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(values_equal(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(values_equal(left_item, right_item) for left_item, right_item in zip(a, b))
     if isinstance(a, tuple) and isinstance(b, tuple):
-        return len(a) == len(b) and all(values_equal(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(values_equal(left_item, right_item) for left_item, right_item in zip(a, b))
     return a == b
 
 
@@ -112,20 +114,20 @@ def _sync(node, new):
     from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
     if isinstance(new, dict) and isinstance(node, CommentedMap):
-        new_tags = {(type(k) is bool, k) for k in new}
-        for k in [k for k in node if (type(k) is bool, k) not in new_tags]:
-            del node[k]
-        existing = {(type(k) is bool, k): k for k in node}
-        for k, v in new.items():
-            tag = (type(k) is bool, k)
+        new_tags = {(type(key) is bool, key) for key in new}
+        for key in [key for key in node if (type(key) is bool, key) not in new_tags]:
+            del node[key]
+        existing = {(type(key) is bool, key): key for key in node}
+        for key, value in new.items():
+            tag = (type(key) is bool, key)
             if tag in existing:
-                node[existing[tag]] = _sync(node[existing[tag]], v)
+                node[existing[tag]] = _sync(node[existing[tag]], value)
             else:
-                node[k] = v
+                node[key] = value
         return node
     if isinstance(new, list) and isinstance(node, CommentedSeq) and len(new) == len(node):
-        for i, v in enumerate(new):
-            node[i] = _sync(node[i], v)
+        for index, value in enumerate(new):
+            node[index] = _sync(node[index], value)
         return node
     return new
 
@@ -135,20 +137,22 @@ def render_preserving(old_text: str, new_data: dict) -> str:
     try:
         from ruamel.yaml import YAML
 
-        rt = YAML()
-        rt.preserve_quotes = True
-        rt.width = 4096
-        node = rt.load(old_text) if old_text.strip() else None
-        if node is None and old_text.strip() and all(
-            not l.strip() or l.lstrip().startswith("#") for l in old_text.splitlines()
+        round_trip_yaml = YAML()
+        round_trip_yaml.preserve_quotes = True
+        round_trip_yaml.width = 4096
+        node = round_trip_yaml.load(old_text) if old_text.strip() else None
+        if (
+            node is None
+            and old_text.strip()
+            and all(not line.strip() or line.lstrip().startswith("#") for line in old_text.splitlines())
         ):  # comments only: keep them above the data
             return old_text.rstrip("\n") + "\n" + (dumps(new_data) if new_data else "")
         if node is None or not hasattr(node, "items"):
             return dumps(new_data)
         node = _sync(node, new_data)
-        buf = io.StringIO()
-        rt.dump(node, buf)
-        text = buf.getvalue()
+        buffer = io.StringIO()
+        round_trip_yaml.dump(node, buffer)
+        text = buffer.getvalue()
         if values_equal(loads(text), new_data):
             return text
     except Exception:  # any ruamel problem: fall back to a plain dump

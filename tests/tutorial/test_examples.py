@@ -10,17 +10,17 @@ import pytest
 
 import mdrun
 
-ROOT = Path(__file__).resolve().parents[2]
-TUTORIAL = ROOT / "docs" / "tutorial"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+TUTORIAL_DIR = REPOSITORY_ROOT / "docs" / "tutorial"
 
 
-def tutorial_runs() -> tuple[set[str], list[list[str]]]:
+def collect_tutorial_examples() -> tuple[set[str], list[list[str]]]:
     """Every command the tutorial runs, and every output it checks."""
     commands, outputs = set(), []
-    for path in mdrun.pages(TUTORIAL):
-        for step in mdrun.parse(path).steps:
-            if isinstance(step, mdrun.Commands):
-                commands.update(step.cmds)
+    for path in mdrun.tutorial_pages(TUTORIAL_DIR):
+        for step in mdrun.parse_page(path).steps:
+            if isinstance(step, mdrun.CommandBlock):
+                commands.update(step.commands)
                 if step.expected is not None:
                     outputs.append(step.expected)
     return commands, outputs
@@ -28,11 +28,19 @@ def tutorial_runs() -> tuple[set[str], list[list[str]]]:
 
 @pytest.mark.parametrize("name", ["README.md", "docs/index.md"])
 def test_examples_come_from_the_tutorial(name):
-    commands, outputs = tutorial_runs()
-    examples = [s for s in mdrun.parse(ROOT / name).steps if isinstance(s, mdrun.Commands)]
+    commands, outputs = collect_tutorial_examples()
+    examples = [
+        step
+        for step in mdrun.parse_page(REPOSITORY_ROOT / name).steps
+        if isinstance(step, mdrun.CommandBlock)
+    ]
     assert examples, f"{name} shows no example"
-    for ex in examples:
-        for cmd in ex.cmds:
-            assert cmd in commands, f"{name}:{ex.line}: {cmd!r} is not a command the tutorial runs"
-        if ex.expected is not None:
-            assert ex.expected in outputs, f"{name}:{ex.line}: this output is not one the tutorial checks"
+    for example_block in examples:
+        for command in example_block.commands:
+            assert command in commands, (
+                f"{name}:{example_block.line}: {command!r} is not a command the tutorial runs"
+            )
+        if example_block.expected is not None:
+            assert example_block.expected in outputs, (
+                f"{name}:{example_block.line}: this output is not one the tutorial checks"
+            )

@@ -12,18 +12,18 @@ import pytest
 
 pytestmark = pytest.mark.integration
 
-PAGES = Path(__file__).resolve().parents[2] / "docs" / "tutorial"
+TUTORIAL_DIR = Path(__file__).resolve().parents[2] / "docs" / "tutorial"
 
 
-@pytest.mark.parametrize("page", mdrun.pages(PAGES), ids=lambda p: p.stem)
+@pytest.mark.parametrize("page", mdrun.tutorial_pages(TUTORIAL_DIR), ids=lambda page_path: page_path.stem)
 def test_page(session, page):
-    parsed = mdrun.parse(page)
-    if not parsed.tested:
+    tutorial_page = mdrun.parse_page(page)
+    if not tutorial_page.tested:
         pytest.skip("page marked not-tested")
     if session.failed:
         pytest.skip(f"needs {session.failed}, which failed")
     try:
-        session.run_page(parsed)
+        session.run_page(tutorial_page)
     except BaseException:
         session.failed = page.name
         raise

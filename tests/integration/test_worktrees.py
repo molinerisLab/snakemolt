@@ -9,7 +9,7 @@ import pytest
 from snakemolt import lifecycle, yamlio
 from snakemolt.project import Project
 
-from .conftest import Proj, env, run
+from .conftest import WorkflowProject, command_environment, run_command
 
 pytestmark = pytest.mark.integration
 TOP_WORDS_OUTPUT = "results/stats/top_words.tsv"
@@ -17,7 +17,7 @@ TOP_WORDS_OUTPUT = "results/stats/top_words.tsv"
 
 @pytest.fixture
 def baseline(example):
-    example.sm("new", "base")
+    example.snakemolt("new", "base")
     example.commit()
     return example
 
@@ -28,7 +28,7 @@ def create_checkout(source_project, name="experiment", *, clone=False):
         source_project.git("clone", "-q", str(source_project.root), str(root))
     else:
         source_project.git("worktree", "add", "-q", "-b", name, str(root))
-    return Proj(root)
+    return WorkflowProject(root)
 
 
 def test_shared_envs_and_data_hint(baseline):
@@ -36,13 +36,13 @@ def test_shared_envs_and_data_hint(baseline):
     destination_project = create_checkout(source_project)
     destination_project.git("rm", "-qr", "data")
     destination_project.commit()
-    command_output = destination_project.sm("restore").stdout
+    command_output = destination_project.snakemolt("restore").stdout
     assert "not linked automatically" in command_output and "Linked .snakemolt/envs" in command_output
     assert not os.path.lexists(destination_project.root / "data")
     link = destination_project.root / ".snakemolt/envs"
     assert not os.path.isabs(os.readlink(link))
     assert link.samefile(source_project.root / ".snakemolt/envs")
-    assert "Linked" not in destination_project.sm("restore").stdout
+    assert "Linked" not in destination_project.snakemolt("restore").stdout
     assert not destination_project.git("status", "--porcelain")
     (link / "cached").touch()
     source_project.git("worktree", "remove", str(destination_project.root))
@@ -54,7 +54,7 @@ def test_preserves_local_envs_and_warns_on_readonly_main(baseline, monkeypatch):
     destination_project = create_checkout(source_project)
     local = destination_project.root / ".snakemolt/envs"
     local.mkdir(parents=True)
-    destination_project.sm("new", "local")
+    destination_project.snakemolt("new", "local")
     assert not local.is_symlink()
     local.rmdir()
     mkdir = Path.mkdir
@@ -81,13 +81,13 @@ def test_derive_from_uses_local_definition_and_inherits_verified_results(baselin
     destination_project.append("config/base.yaml", "stats: {top_n: 2}\n")
     destination_project.commit()
     args = ("derive", "base", "kid", "--from", str(source_project.root), flag)
-    preview = destination_project.sm(*args, "--dry-run").stdout
+    preview = destination_project.snakemolt(*args, "--dry-run").stdout
     assert str(source_project.root / "results/base") in preview
     assert (
         not (destination_project.root / "results").exists()
         and not (destination_project.root / ".snakemolt").exists()
     )
-    command_output = destination_project.sm(*args).stdout
+    command_output = destination_project.snakemolt(*args).stdout
     assert str(source_project.root) in command_output
     assert ("Warning:" in command_output) == (flag == "--hardlink")
     assert (destination_project.root / ".snakemolt/envs").is_symlink() == (not clone)
@@ -98,7 +98,7 @@ def test_derive_from_uses_local_definition_and_inherits_verified_results(baselin
     assert output.samefile(source_project.root / "results/base" / TOP_WORDS_OUTPUT) == (flag == "--hardlink")
     assert (
         "inherited: written in base"
-        in destination_project.sm("trace", f"results/kid/{TOP_WORDS_OUTPUT}").stdout
+        in destination_project.snakemolt("trace", f"results/kid/{TOP_WORDS_OUTPUT}").stdout
     )
     destination_project.commit()
     dry_run_output = destination_project.snakemake("kid", "-n").stdout
@@ -116,20 +116,20 @@ def test_restore_changed_older_input_rebuilds_only_affected_jobs(baseline):
     os.utime(destination_project.root / "data/s1.txt", (1, 1))
     destination_project.commit()
     args = ("restore", "base", "--from", str(source_project.root), "--copy")
-    preview = destination_project.sm(*args, "--dry-run").stdout
+    preview = destination_project.snakemolt(*args, "--dry-run").stdout
     assert "changed external input" in preview and "s1.counts.tsv" in preview
     assert "all.counts.tsv" in preview and "top_words.tsv" in preview
     assert (
         not (destination_project.root / "results").exists()
         and not (destination_project.root / ".snakemolt").exists()
     )
-    command_output = destination_project.sm(*args).stdout
+    command_output = destination_project.snakemolt(*args).stdout
     assert "changed external input" in command_output
     workdir = destination_project.root / "results/base"
     assert not (workdir / "results/count/s1.counts.tsv").exists()
     assert not (workdir / TOP_WORDS_OUTPUT).exists()
     assert (workdir / "results/count/s2.counts.tsv").exists()
-    assert "inherited" in destination_project.sm("trace", "results/base/results/count/s2.counts.tsv").stdout
+    assert "inherited" in destination_project.snakemolt("trace", "results/base/results/count/s2.counts.tsv").stdout
     destination_project.snakemake("base")
     assert "different\t100" in (workdir / TOP_WORDS_OUTPUT).read_text()
     assert not destination_project.git("status", "--porcelain")
@@ -139,7 +139,7 @@ def test_missing_checksum_leaves_outputs_behind(baseline):
     source_project = baseline
     source_project.snakemake("base", "--max-checksum-file-size", "0")
     destination_project = create_checkout(source_project)
-    command_output = destination_project.sm(
+    command_output = destination_project.snakemolt(
         "derive", "base", "kid", "--from", str(source_project.root), "--copy"
     ).stdout
     assert "unverifiable external input" in command_output
@@ -148,7 +148,7 @@ def test_missing_checksum_leaves_outputs_behind(baseline):
 
 def test_reuse_flags_and_preflight_are_atomic(baseline):
     source_project = baseline
-    source_project.sm("new", "other")
+    source_project.snakemolt("new", "other")
     source_project.commit()
     destination_project = create_checkout(source_project)
     source = ("--from", str(source_project.root))
@@ -158,29 +158,29 @@ def test_reuse_flags_and_preflight_are_atomic(baseline):
         ("derive", "base", "kid", *source), ("derive", "base", "kid", "--dry-run"),
         ("derive", "base", "kid", "--copy", "--from", "missing"),
     ]:
-        assert destination_project.sm(*args, check=False).returncode == 2
-    assert "--from" in destination_project.sm("derive", "base", "kid", "--copy", check=False).stderr
+        assert destination_project.snakemolt(*args, check=False).returncode == 2
+    assert "--from" in destination_project.snakemolt("derive", "base", "kid", "--copy", check=False).stderr
     args = ("restore", "base", "other", *source, "--copy")
     locks = source_project.root / "results/other/.snakemake/locks"
     locks.mkdir(parents=True)
     (locks / "0.input.lock").touch()
     for command_args in (args, ("derive", "other", "kid", *source, "--copy")):
-        error_message = destination_project.sm(*command_args, check=False).stderr
+        error_message = destination_project.snakemolt(*command_args, check=False).stderr
         assert "lock" in error_message and str(source_project.root / "results/other") in error_message
     assert not (destination_project.root / "results/base").exists()
     assert not os.path.lexists(destination_project.root / ".snakemolt/envs")
     (locks / "0.input.lock").unlink()
     (source_project.root / "results/other").rename(source_project.root / "results/moved")
-    assert str(source_project.root / "results/other") in destination_project.sm(*args, check=False).stderr
+    assert str(source_project.root / "results/other") in destination_project.snakemolt(*args, check=False).stderr
     (source_project.root / "results/moved").rename(source_project.root / "results/other")
     (destination_project.root / "results").mkdir(exist_ok=True)
     (destination_project.root / "results/other").symlink_to("missing")
-    assert "already exists" in destination_project.sm(*args, check=False).stderr
+    assert "already exists" in destination_project.snakemolt(*args, check=False).stderr
     assert not (destination_project.root / "results/base").exists()
     (destination_project.root / "results/other").unlink()
-    destination_project.sm(*args)
-    assert "already exists" in destination_project.sm(*args, check=False).stderr
-    destination_project.sm("derive", "base", "kid", "--from", ".", "--copy")
+    destination_project.snakemolt(*args)
+    assert "already exists" in destination_project.snakemolt(*args, check=False).stderr
+    destination_project.snakemolt("derive", "base", "kid", "--from", ".", "--copy")
 
 
 def test_concurrent_conda_creation_uses_permanent_prefix(baseline, tmp_path, monkeypatch):
@@ -218,10 +218,10 @@ esac
 """)
     conda.chmod(0o755)
     monkeypatch.setenv("FAKE", str(fake))
-    extra = {"PATH": str(fake / "bin") + os.pathsep + env()["PATH"]}
+    extra = {"PATH": str(fake / "bin") + os.pathsep + command_environment()["PATH"]}
     linked_projects = [create_checkout(source_project, name) for name in ("left", "right")]
     for destination_project in linked_projects:
-        destination_project.sm("restore", "base")
+        destination_project.snakemolt("restore", "base")
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(
             pool.map(
@@ -236,24 +236,24 @@ esac
     assert Path(created_prefixes[0]).parent == (source_project.root / ".snakemolt/envs").resolve()
     for destination_project in linked_projects:
         source_project.git("worktree", "remove", str(destination_project.root))
-    assert run([created_prefixes[0] + "/bin/count"], source_project.root).stdout.strip() == "ok"
-    source_project.sm("run", "base", "-c1", "--sdm", "conda", extra_env=extra)
+    assert run_command([created_prefixes[0] + "/bin/count"], source_project.root).stdout.strip() == "ok"
+    source_project.snakemolt("run", "base", "-c1", "--sdm", "conda", extra_env=extra)
     assert (fake / "created").read_text().splitlines() == created_prefixes
 
 
 def test_multi_restore_rolls_back_after_first_move(baseline):
     source_project = baseline
-    source_project.sm("new", "other")
+    source_project.snakemolt("new", "other")
     source_project.commit()
     source_project.snakemake("base")
     destination_project = create_checkout(source_project)
     args = ("restore", "base", "other", "--from", str(source_project.root), "--hardlink")
-    result = destination_project.sm(*args, check=False, extra_env={"SNAKEMOLT_FAULT_AT": "after-move:base"})
+    result = destination_project.snakemolt(*args, check=False, extra_env={"SNAKEMOLT_FAULT_AT": "after-move:base"})
     assert result.returncode and "injected fault" in result.stderr
     assert not list((destination_project.root / "results").iterdir())
     assert not os.path.lexists(destination_project.root / ".snakemolt/envs")
-    assert "in-place writes" in destination_project.sm(*args, "--dry-run").stdout
-    assert "Warning:" in destination_project.sm(*args).stdout
+    assert "in-place writes" in destination_project.snakemolt(*args, "--dry-run").stdout
+    assert "Warning:" in destination_project.snakemolt(*args).stdout
     assert (destination_project.root / "results/base" / TOP_WORDS_OUTPUT).samefile(
         source_project.root / "results/base" / TOP_WORDS_OUTPUT
     )
@@ -271,7 +271,7 @@ def test_restore_reflinks_after_workflow_change(baseline, reflinks):
         rule, destination_project.read(rule).replace("cat {input.counts}", "cat  {input.counts}")
     )
     destination_project.commit()
-    destination_project.sm("restore", "base", "--from", str(source_project.root), "--reuse-results")
+    destination_project.snakemolt("restore", "base", "--from", str(source_project.root), "--reuse-results")
     assert not (destination_project.root / "results/base" / TOP_WORDS_OUTPUT).samefile(
         source_project.root / "results/base" / TOP_WORDS_OUTPUT
     )

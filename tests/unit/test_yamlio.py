@@ -2,24 +2,24 @@ from snakemolt import yamlio
 
 
 def test_render_preserving_keeps_comments():
-    old = "# analysis airway\nDGE:\n  fdr: 0.05  # agreed with Ivan\n  tools: [edger]\nold: 1\n"
-    new = {"DGE": {"fdr": 0.01, "tools": ["edger"]}, "align": {"aligner": "star"}}
-    text = yamlio.render_preserving(old, new)
+    original_yaml = "# analysis airway\nDGE:\n  fdr: 0.05  # agreed with Ivan\n  tools: [edger]\nold: 1\n"
+    updated_config = {"DGE": {"fdr": 0.01, "tools": ["edger"]}, "align": {"aligner": "star"}}
+    text = yamlio.render_preserving(original_yaml, updated_config)
     assert "# analysis airway" in text and "# agreed with Ivan" in text
-    assert yamlio.loads(text) == new
+    assert yamlio.loads(text) == updated_config
 
 
 def test_render_preserving_falls_back_on_yaml11_mismatch():
     # "yes" is a string here; a YAML 1.2 writer would emit it bare, which PyYAML reads as True.
-    new = {"flag": "yes", "n": 1}
-    text = yamlio.render_preserving("flag: no\nn: 1\n", new)
-    assert yamlio.loads(text) == new
+    updated_config = {"flag": "yes", "n": 1}
+    text = yamlio.render_preserving("flag: no\nn: 1\n", updated_config)
+    assert yamlio.loads(text) == updated_config
 
 
 def test_empty_file_is_empty_mapping(tmp_path):
-    f = tmp_path / "a.yaml"
-    f.write_text("# only a comment\n")
-    assert yamlio.load(f) == {}
+    yaml_path = tmp_path / "a.yaml"
+    yaml_path.write_text("# only a comment\n")
+    assert yamlio.load(yaml_path) == {}
 
 
 def test_duplicate_keys_rejected_and_merge_preserved():
@@ -45,8 +45,8 @@ def test_duplicate_keys_rejected_and_merge_preserved():
     with pytest.raises(SnakemoltError, match=r"duplicate key 'k'"):
         yamlio.loads("stats:\n  <<:\n    inner: {k: 1, k: 2}\n", source="cfg.yaml")
     # sequence of merges where first mapping overrides second (no internal duplicates) is valid
-    seq = yamlio.loads("a: &a {x: 1}\nb: &b {x: 2, y: 3}\nc:\n  <<: [*a, *b]\n")
-    assert seq["c"] == {"x": 1, "y": 3}
+    merged_sequence = yamlio.loads("a: &a {x: 1}\nb: &b {x: 2, y: 3}\nc:\n  <<: [*a, *b]\n")
+    assert merged_sequence["c"] == {"x": 1, "y": 3}
     # valid chained merges (base -> tuned -> stats) must not false-positive after flattening
     chained = yamlio.loads(
         "baseline: &base {top_n: 5, keep: 1}\n"

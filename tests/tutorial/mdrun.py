@@ -26,20 +26,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ELLIPSIS = "..."
-SHELLS = ("bash", "sh", "shell")
-_FENCE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,})(?P<info>.*)$")
-_DIRECTIVE = re.compile(r"^\s*<!--\s*tutorial:\s*(?P<name>[\w-]+)\s*-->\s*$")
-_TITLE = re.compile(r'title="(?P<title>[^"]+)"')
+SHELL_LANGUAGES = ("bash", "sh", "shell")
+_CODE_FENCE_PATTERN = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,})(?P<info>.*)$")
+_TUTORIAL_DIRECTIVE_PATTERN = re.compile(r"^\s*<!--\s*tutorial:\s*(?P<name>[\w-]+)\s*-->\s*$")
+_FILE_TITLE_PATTERN = re.compile(r'title="(?P<title>[^"]+)"')
 
 
 @dataclass
-class Commands:
-    cmds: list[str]
+class CommandBlock:
+    commands: list[str]
     line: int  # 1-based line of the block's first command in the page
     fails: bool = False
     expected: list[str] | None = None  # None: output not checked
-    out_start: int = 0  # 0-based index of the first line of the output block's body
-    out_end: int = 0  # 0-based index one past its last line
+    output_start: int = 0  # 0-based index of the first line of the output block's body
+    output_end: int = 0  # 0-based index one past its last line
     indent: str = ""
 
 
@@ -51,66 +51,73 @@ class WriteFile:
 
 
 @dataclass
-class Page:
+class TutorialPage:
     path: Path
     steps: list = field(default_factory=list)
     tested: bool = True
 
 
-def pages(directory: Path) -> list[Path]:
+def tutorial_pages(directory: Path) -> list[Path]:
     """A directory's pages in reading order: index.md first, then by file name."""
-    return sorted(Path(directory).glob("*.md"), key=lambda p: (p.name != "index.md", p.name))
+    return sorted(
+        Path(directory).glob("*.md"), key=lambda page_path: (page_path.name != "index.md", page_path.name)
+    )
 
 
-def parse(path: Path) -> Page:
+def parse_page(path: Path) -> TutorialPage:
     lines = Path(path).read_text().splitlines()
-    page = Page(Path(path))
+    page = TutorialPage(Path(path))
     directive = None
-    last: Commands | None = None  # the bash block an output block would belong to
-    i = 0
-    while i < len(lines):
-        m = _DIRECTIVE.match(lines[i])
-        if m:
-            name = m["name"]
+    preceding_commands: CommandBlock | None = None  # the bash block an output block would belong to
+    line_index = 0
+    while line_index < len(lines):
+        match = _TUTORIAL_DIRECTIVE_PATTERN.match(lines[line_index])
+        if match:
+            name = match["name"]
             if name == "not-tested":
                 page.tested = False
             elif name in ("fails", "skip"):
                 directive = name
             else:
-                raise ValueError(f"{path}:{i + 1}: unknown tutorial directive {name!r}")
-            i += 1
+                raise ValueError(f"{path}:{line_index + 1}: unknown tutorial directive {name!r}")
+            line_index += 1
             continue
-        m = _FENCE.match(lines[i])
-        if not m:
-            i += 1
+        match = _CODE_FENCE_PATTERN.match(lines[line_index])
+        if not match:
+            line_index += 1
             continue
-        indent, fence, info = m["indent"], m["fence"], m["info"].strip()
-        start = i + 1
+        indent, fence, fence_info = match["indent"], match["fence"], match["info"].strip()
+        start = line_index + 1
         end = start
         while end < len(lines) and not (lines[end].strip() == fence and lines[end].startswith(indent)):
             end += 1
         if end == len(lines):
-            raise ValueError(f"{path}:{i + 1}: code block is never closed")
+            raise ValueError(f"{path}:{line_index + 1}: code block is never closed")
         body = [_dedent(line, indent) for line in lines[start:end]]
-        lang = info.split()[0] if info else ""
-        if lang == "output":
+        language = fence_info.split()[0] if fence_info else ""
+        if language == "output":
             if directive != "skip":
-                if last is None:
-                    raise ValueError(f"{path}:{i + 1}: output block without a bash block before it")
-                last.expected, last.out_start, last.out_end, last.indent = body, start, end, indent
-            last = None
+                if preceding_commands is None:
+                    raise ValueError(f"{path}:{line_index + 1}: output block without a bash block before it")
+                (
+                    preceding_commands.expected,
+                    preceding_commands.output_start,
+                    preceding_commands.output_end,
+                    preceding_commands.indent,
+                ) = body, start, end, indent
+            preceding_commands = None
         elif directive == "skip":
-            last = None
-        elif lang in SHELLS:
-            last = Commands(_command_lines(body), start + 1, fails=directive == "fails")
-            page.steps.append(last)
+            preceding_commands = None
+        elif language in SHELL_LANGUAGES:
+            preceding_commands = CommandBlock(_command_lines(body), start + 1, fails=directive == "fails")
+            page.steps.append(preceding_commands)
         else:
-            t = _TITLE.search(info)
-            if t:
-                page.steps.append(WriteFile(t["title"], "\n".join(body) + "\n", i + 1))
-            last = None
+            title_match = _FILE_TITLE_PATTERN.search(fence_info)
+            if title_match:
+                page.steps.append(WriteFile(title_match["title"], "\n".join(body) + "\n", line_index + 1))
+            preceding_commands = None
         directive = None
-        i = end + 1
+        line_index = end + 1
     return page
 
 
@@ -119,7 +126,7 @@ def _dedent(line: str, indent: str) -> str:
 
 
 def _command_lines(body: list[str]) -> list[str]:
-    cmds, pending = [], ""
+    commands, pending = [], ""
     for line in body:
         if line.rstrip().endswith("\\"):
             pending += line.rstrip()[:-1] + " "
@@ -127,52 +134,58 @@ def _command_lines(body: list[str]) -> list[str]:
         line = pending + line.lstrip() if pending else line
         pending = ""
         if line.strip() and not line.lstrip().startswith("#"):
-            cmds.append(line.strip())
-    return cmds
+            commands.append(line.strip())
+    return commands
 
 
 # --- matching ---------------------------------------------------------------------------
 
 
-def normalize(text: str) -> list[str]:
+def normalize_output(text: str) -> list[str]:
     """Lines without trailing spaces, with runs of inner blanks collapsed, minus blank ends."""
-    out = []
+    normalized_lines = []
     for line in text.splitlines():
         line = line.rstrip()
-        lead = line[: len(line) - len(line.lstrip())]
-        out.append(lead + re.sub(r"[ \t]+", " ", line.lstrip()))
-    while out and not out[0]:
-        out.pop(0)
-    while out and not out[-1]:
-        out.pop()
-    return out
+        indentation = line[: len(line) - len(line.lstrip())]
+        normalized_lines.append(indentation + re.sub(r"[ \t]+", " ", line.lstrip()))
+    while normalized_lines and not normalized_lines[0]:
+        normalized_lines.pop(0)
+    while normalized_lines and not normalized_lines[-1]:
+        normalized_lines.pop()
+    return normalized_lines
 
 
 def _line_matches(pattern: str, line: str) -> bool:
     if ELLIPSIS not in pattern:
         return pattern == line
-    rx = ".*".join(re.escape(p) for p in pattern.split(ELLIPSIS))
-    return re.fullmatch(rx, line, flags=re.S) is not None
+    line_pattern = ".*".join(re.escape(literal_part) for literal_part in pattern.split(ELLIPSIS))
+    return re.fullmatch(line_pattern, line, flags=re.S) is not None
 
 
-def matches(expected: list[str], actual: list[str]) -> bool:
+def output_matches(expected: list[str], actual: list[str]) -> bool:
     """True if every expected line matches, where a line of just '...' matches any lines."""
-    memo: dict[tuple[int, int], bool] = {}
+    match_cache: dict[tuple[int, int], bool] = {}
 
-    def m(i: int, j: int) -> bool:
-        key = (i, j)
-        if key in memo:
-            return memo[key]
-        if i == len(expected):
-            r = j == len(actual)
-        elif expected[i] == ELLIPSIS:
-            r = m(i + 1, j) or (j < len(actual) and m(i, j + 1))
+    def matches_from(expected_index: int, actual_index: int) -> bool:
+        key = (expected_index, actual_index)
+        if key in match_cache:
+            return match_cache[key]
+        if expected_index == len(expected):
+            is_match = actual_index == len(actual)
+        elif expected[expected_index] == ELLIPSIS:
+            is_match = matches_from(expected_index + 1, actual_index) or (
+                actual_index < len(actual) and matches_from(expected_index, actual_index + 1)
+            )
         else:
-            r = j < len(actual) and _line_matches(expected[i], actual[j]) and m(i + 1, j + 1)
-        memo[key] = r
-        return r
+            is_match = (
+                actual_index < len(actual)
+                and _line_matches(expected[expected_index], actual[actual_index])
+                and matches_from(expected_index + 1, actual_index + 1)
+            )
+        match_cache[key] = is_match
+        return is_match
 
-    return m(0, 0)
+    return matches_from(0, 0)
 
 
 # --- running ----------------------------------------------------------------------------
@@ -183,7 +196,7 @@ class StepFailed(AssertionError):
 
 
 @dataclass
-class Session:
+class TutorialSession:
     """The reader's terminal: a directory that persists across commands and pages."""
 
     cwd: Path
@@ -192,55 +205,65 @@ class Session:
     update: bool = False
     updates: dict = field(default_factory=dict)  # page path -> [(start, end, indent, lines)]
 
-    def run_page(self, page: Page) -> None:
+    def run_page(self, page: TutorialPage) -> None:
         for step in page.steps:
             if isinstance(step, WriteFile):
                 target = self.cwd / step.path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(step.content)
             else:
-                self._run(page, step)
+                self._run_command_block(page, step)
 
-    def _run(self, page: Page, block: Commands) -> None:
-        where = f"{page.path.name}:{block.line}"
+    def _run_command_block(self, page: TutorialPage, block: CommandBlock) -> None:
+        source_location = f"{page.path.name}:{block.line}"
         output = ""
-        for cmd in block.cmds:
-            words = shlex.split(cmd)
+        for command in block.commands:
+            words = shlex.split(command)
             if words and words[0] == "cd":
                 if len(words) != 2:
-                    raise StepFailed(f"{where}: write 'cd DIR' on a line of its own")
-                new = (self.cwd / words[1]).resolve()
-                if not new.is_dir():
-                    raise StepFailed(f"{where}: cd: no such directory {words[1]}")
-                self.cwd = new
+                    raise StepFailed(f"{source_location}: write 'cd DIR' on a line of its own")
+                destination_dir = (self.cwd / words[1]).resolve()
+                if not destination_dir.is_dir():
+                    raise StepFailed(f"{source_location}: cd: no such directory {words[1]}")
+                self.cwd = destination_dir
                 continue
-            r = subprocess.run(["bash", "-c", cmd], cwd=self.cwd, env=self.env,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            out = r.stdout.replace(str(self.root), ELLIPSIS)
-            if block.fails and r.returncode == 0:
-                raise StepFailed(f"{where}: `{cmd}` should fail but exited 0:\n{out}")
-            if not block.fails and r.returncode != 0:
-                raise StepFailed(f"{where}: `{cmd}` exited {r.returncode}:\n{out}")
-            output += out
+            command_result = subprocess.run(
+                ["bash", "-c", command],
+                cwd=self.cwd,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            command_output = command_result.stdout.replace(str(self.root), ELLIPSIS)
+            if block.fails and command_result.returncode == 0:
+                raise StepFailed(f"{source_location}: `{command}` should fail but exited 0:\n{command_output}")
+            if not block.fails and command_result.returncode != 0:
+                raise StepFailed(
+                    f"{source_location}: `{command}` exited {command_result.returncode}:\n{command_output}"
+                )
+            output += command_output
         if block.expected is None:
             return
-        expected = normalize("\n".join(block.expected))
-        actual = normalize(output)
-        if matches(expected, actual):
+        expected = normalize_output("\n".join(block.expected))
+        actual = normalize_output(output)
+        if output_matches(expected, actual):
             return
         if self.update:
             body = output.rstrip("\n").splitlines()
-            self.updates.setdefault(page.path, []).append((block.out_start, block.out_end, block.indent, body))
+            self.updates.setdefault(page.path, []).append(
+                (block.output_start, block.output_end, block.indent, body)
+            )
             return
-        shown = "; ".join(block.cmds)
+        displayed_commands = "; ".join(block.commands)
         diff = "\n".join(difflib.unified_diff(expected, actual, "page", "actual", lineterm=""))
-        raise StepFailed(f"{where}: output of `{shown}` differs from the page:\n{diff}")
+        raise StepFailed(f"{source_location}: output of `{displayed_commands}` differs from the page:\n{diff}")
 
     def write_updates(self) -> list[Path]:
         """Put the real output of every mismatched block back into its page."""
         for path, edits in self.updates.items():
             lines = path.read_text().splitlines()
             for start, end, indent, body in sorted(edits, reverse=True):
-                lines[start:end] = [(indent + b).rstrip() if b else "" for b in body]
+                lines[start:end] = [(indent + output_line).rstrip() if output_line else "" for output_line in body]
             path.write_text("\n".join(lines) + "\n")
         return sorted(self.updates)

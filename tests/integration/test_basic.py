@@ -5,135 +5,142 @@ pytestmark = pytest.mark.integration
 
 
 def test_new_run_inside_and_via_cli_give_same_records(example):
-    p = example
-    p.sm("new", "airway")
-    p.commit()
-    p.snakemake("airway")
-    assert "the\t5" in p.read("results/airway/results/stats/top_words.tsv")
+    project = example
+    project.snakemolt("new", "airway")
+    project.commit()
+    project.snakemake("airway")
+    assert "the\t5" in project.read("results/airway/results/stats/top_words.tsv")
     # plain snakemake from the root, with nothing to do: no new record
-    r = p.sm("run", "airway", "-c1")
-    assert "Nothing to be done" in r.stderr + r.stdout
-    recs = p.records("airway")
-    assert len(recs) == 1
-    rec = recs[0]
-    assert rec["outcome"] == "succeeded" and rec["mode"] == "normal" and not rec["divergent"]
-    assert rec["git"]["dirty"] is False and rec["git"]["commit"]
-    states = {w["path"]: w["state"] for w in rec["writers"]}
-    assert states["results/stats/top_words.tsv"] == "recorded"
-    assert states["results/count/s1.counts.tsv"] == "recorded"
+    command_result = project.snakemolt("run", "airway", "-c1")
+    assert "Nothing to be done" in command_result.stderr + command_result.stdout
+    run_records = project.run_records("airway")
+    assert len(run_records) == 1
+    run_record = run_records[0]
+    assert run_record["outcome"] == "succeeded" and run_record["mode"] == "normal" and not run_record["divergent"]
+    assert run_record["git"]["dirty"] is False and run_record["git"]["commit"]
+    writer_states = {writer["path"]: writer["state"] for writer in run_record["writers"]}
+    assert writer_states["results/stats/top_words.tsv"] == "recorded"
+    assert writer_states["results/count/s1.counts.tsv"] == "recorded"
 
     # the same run through the wrapper writes an equivalent record
-    p.sm("run", "airway", "-c1", "--forceall")
-    recs = p.records("airway")
-    a, b = recs
+    project.snakemolt("run", "airway", "-c1", "--forceall")
+    run_records = project.run_records("airway")
+    direct_run, cli_run = run_records
     for key in ("analysis", "lineage", "config", "versions", "cli_overrides", "divergent", "overrides", "software"):
-        assert a[key] == b[key], key
-    assert {w["path"] for w in a["writers"]} == {w["path"] for w in b["writers"]}
+        assert direct_run[key] == cli_run[key], key
+    assert {writer["path"] for writer in direct_run["writers"]} == {writer["path"] for writer in cli_run["writers"]}
 
 
 def test_derive_follows_parent(example):
-    p = example
-    p.sm("new", "airway")
-    p.commit()
-    p.sm("derive", "airway", "kid")
-    p.append("config/kid.yaml", "stats: {top_n: 2}\n")
-    p.commit()
-    out = p.sm("show-config", "kid").stdout
-    assert "top_n: 2  # this analysis" in out and "min_length: 1  # defaults" in out
+    project = example
+    project.snakemolt("new", "airway")
+    project.commit()
+    project.snakemolt("derive", "airway", "kid")
+    project.append("config/kid.yaml", "stats: {top_n: 2}\n")
+    project.commit()
+    config_output = project.snakemolt("show-config", "kid").stdout
+    assert "top_n: 2  # this analysis" in config_output and "min_length: 1  # defaults" in config_output
     # a later parent change reaches the live child
-    p.append("config/airway.yaml", "count: {min_length: 3}\n")
-    p.commit()
-    out = p.sm("show-config", "kid").stdout
-    assert "min_length: 3  # inherited from airway" in out
-    lin = p.read("config/lineage/kid.yaml")
-    assert "parent: airway" in lin and "project_commit:" in lin
-    p.snakemake("kid")
-    lines = p.read("results/kid/results/stats/top_words.tsv").splitlines()
+    project.append("config/airway.yaml", "count: {min_length: 3}\n")
+    project.commit()
+    config_output = project.snakemolt("show-config", "kid").stdout
+    assert "min_length: 3  # inherited from airway" in config_output
+    lineage_data = project.read("config/lineage/kid.yaml")
+    assert "parent: airway" in lineage_data and "project_commit:" in lineage_data
+    project.snakemake("kid")
+    lines = project.read("results/kid/results/stats/top_words.tsv").splitlines()
     assert len(lines) == 3  # header + 2
 
 
 def test_derive_refuses_dirty_parent(example):
-    p = example
-    p.sm("new", "airway")
-    r = p.sm("derive", "airway", "kid", check=False)  # config/airway.yaml not committed yet
-    assert r.returncode == 2 and "uncommitted" in r.stderr
-    assert not (p.root / "config/kid.yaml").exists() and not (p.root / "results/kid").exists()
+    project = example
+    project.snakemolt("new", "airway")
+    command_result = project.snakemolt(
+        "derive", "airway", "kid", check=False
+    )  # config/airway.yaml not committed yet
+    assert command_result.returncode == 2 and "uncommitted" in command_result.stderr
+    assert not (project.root / "config/kid.yaml").exists() and not (project.root / "results/kid").exists()
 
 
 def test_names_and_reuse_of_names(example):
-    p = example
-    assert p.sm("new", "1bad", check=False).returncode == 2
-    assert "already used" in p.sm("new", "count", check=False).stderr  # project rule file count.smk
-    p.sm("new", "a")
-    assert "already used" in p.sm("new", "a", check=False).stderr
+    project = example
+    assert project.snakemolt("new", "1bad", check=False).returncode == 2
+    assert "already used" in project.snakemolt("new", "count", check=False).stderr  # project rule file count.smk
+    project.snakemolt("new", "a")
+    assert "already used" in project.snakemolt("new", "a", check=False).stderr
 
 
 def test_wrong_directory_and_version_mismatch(example):
-    p = example
-    p.sm("new", "a")
-    p.commit()
-    p.write("results/stray/config.yaml", "")
-    (p.root / "results/stray/workflow").symlink_to("../../workflow")
-    r = p.snakemake("stray", "-n", check=False)
-    assert r.returncode != 0 and "no configuration file" in (r.stdout + r.stderr)
-    toml = p.read("snakemolt.toml").replace('version = "0.1', 'version = "9.9')
-    p.write("snakemolt.toml", toml)
-    r = p.snakemake("a", "-n", check=False)
-    assert "Version mismatch" in r.stdout + r.stderr
+    project = example
+    project.snakemolt("new", "a")
+    project.commit()
+    project.write("results/stray/config.yaml", "")
+    (project.root / "results/stray/workflow").symlink_to("../../workflow")
+    command_result = project.snakemake("stray", "-n", check=False)
+    assert command_result.returncode != 0 and "no configuration file" in (
+        command_result.stdout + command_result.stderr
+    )
+    project_settings = project.read("snakemolt.toml").replace('version = "0.1', 'version = "9.9')
+    project.write("snakemolt.toml", project_settings)
+    command_result = project.snakemake("a", "-n", check=False)
+    assert "Version mismatch" in command_result.stdout + command_result.stderr
 
 
 def test_divergent_run(example, tmp_path):
-    p = example
-    p.sm("new", "a")
-    p.commit()
-    extra = tmp_path / "extra.yaml"
-    extra.write_text("stats: {top_n: 2}\n")
-    p.snakemake("a", "--configfile", str(extra))
-    rec = p.records("a")[-1]
-    assert rec["divergent"] and rec["cli_overrides"] == {"stats": {"top_n": 2}}
-    assert rec["config"]["stats"]["top_n"] == 2
-    assert "divergent" in p.sm("tree").stdout
+    project = example
+    project.snakemolt("new", "a")
+    project.commit()
+    extra_config = tmp_path / "extra.yaml"
+    extra_config.write_text("stats: {top_n: 2}\n")
+    project.snakemake("a", "--configfile", str(extra_config))
+    run_record = project.run_records("a")[-1]
+    assert run_record["divergent"] and run_record["cli_overrides"] == {"stats": {"top_n": 2}}
+    assert run_record["config"]["stats"]["top_n"] == 2
+    assert "divergent" in project.snakemolt("tree").stdout
 
 
 def test_touch_run_marks_outputs_unknown(example):
-    p = example
-    p.sm("new", "a")
-    p.commit()
-    p.snakemake("a")
-    p.write("data/s1.txt", "something else entirely\n")
-    p.snakemake("a", "--touch")
-    rec = p.records("a")[-1]
-    assert rec["mode"] == "touch"
-    assert rec["writers"] and all(w["state"] == "unknown" for w in rec["writers"])
+    project = example
+    project.snakemolt("new", "a")
+    project.commit()
+    project.snakemake("a")
+    project.write("data/s1.txt", "something else entirely\n")
+    project.snakemake("a", "--touch")
+    run_record = project.run_records("a")[-1]
+    assert run_record["mode"] == "touch"
+    assert run_record["writers"] and all(writer["state"] == "unknown" for writer in run_record["writers"])
 
 
 def test_restore_after_a_clone(example, tmp_path):
     import subprocess
 
-    from .conftest import Proj
+    from .conftest import WorkflowProject
 
-    p = example
-    assert p.sm("restore").stdout.startswith("No analyses yet:")
-    p.sm("new", "a")
-    p.commit()
-    p.sm("derive", "a", "b")
-    p.sm("override", "b", "count_words")
-    p.commit()
+    project = example
+    assert project.snakemolt("restore").stdout.startswith("No analyses yet:")
+    project.snakemolt("new", "a")
+    project.commit()
+    project.snakemolt("derive", "a", "b")
+    project.snakemolt("override", "b", "count_words")
+    project.commit()
     clone = tmp_path / "clone"
-    subprocess.run(["git", "clone", "-q", str(p.root), str(clone)], check=True)
-    q = Proj(clone)
-    for r in (q.sm("run", "a", "-n", check=False), q.sm("new", "a", check=False)):
-        assert r.returncode == 2 and "snakemolt restore a" in r.stderr
-    assert q.sm("restore", "a").stdout.startswith("Created results/a/:")
-    out = q.sm("restore").stdout
-    assert out.startswith("Created results/b/:")
+    subprocess.run(["git", "clone", "-q", str(project.root), str(clone)], check=True)
+    cloned_project = WorkflowProject(clone)
+    for command_result in (
+        cloned_project.snakemolt("run", "a", "-n", check=False),
+        cloned_project.snakemolt("new", "a", check=False),
+    ):
+        assert command_result.returncode == 2 and "snakemolt restore a" in command_result.stderr
+    assert cloned_project.snakemolt("restore", "a").stdout.startswith("Created results/a/:")
+    restore_output = cloned_project.snakemolt("restore").stdout
+    assert restore_output.startswith("Created results/b/:")
     assert os.readlink(clone / "results/b/modifications.smk") == "../../workflow/rules/b.smk"
-    assert "count_words_b" in q.snakemake("b", "-n").stdout
+    assert "count_words_b" in cloned_project.snakemake("b", "-n").stdout
     (clone / "results/a/config.yaml").unlink()
-    assert "Added missing links in results/a/ (config.yaml)" in q.sm("restore").stdout
-    assert q.sm("restore").stdout.startswith("Every analysis already has")
-    assert q.sm("restore", "nope", check=False).returncode == 2
-    assert q.sm("check").returncode == 0
+    assert "Added missing links in results/a/ (config.yaml)" in cloned_project.snakemolt("restore").stdout
+    assert cloned_project.snakemolt("restore").stdout.startswith("Every analysis already has")
+    assert cloned_project.snakemolt("restore", "nope", check=False).returncode == 2
+    assert cloned_project.snakemolt("check").returncode == 0
 
 
 @pytest.mark.parametrize("bad_args", [
@@ -151,11 +158,11 @@ def test_restore_after_a_clone(example, tmp_path):
     ["-ns", "workflow/Snakefile"],
 ])
 def test_run_refuses_directory_and_snakefile_flags(example, bad_args):
-    p = example
-    p.sm("new", "a")
-    p.commit()
-    r = p.sm("run", "a", *bad_args, check=False)
-    assert r.returncode == 2 and "do not pass" in r.stderr
+    project = example
+    project.snakemolt("new", "a")
+    project.commit()
+    command_result = project.snakemolt("run", "a", *bad_args, check=False)
+    assert command_result.returncode == 2 and "do not pass" in command_result.stderr
 
 
 def test_check_run_args_allows_value_flags_T_and_q_before_d():

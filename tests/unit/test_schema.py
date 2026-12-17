@@ -34,48 +34,55 @@ required: [align]
 def test_compose_and_validate_defaults(make_project):
     from snakemolt import yamlio
 
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": PROJECT_SCHEMA,
-        "workflow/modules/align/workflow/schemas/config.schema.yaml": MODULE_SCHEMA,
-    })
-    s = compose(p)
-    assert set(s["properties"]) == {"snakemolt", "DGE", "align"}
-    assert s["required"] == ["DGE", "align"] and s["additionalProperties"] is False
-    validate(yamlio.load(p.defaults_file), s)
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": PROJECT_SCHEMA,
+            "workflow/modules/align/workflow/schemas/config.schema.yaml": MODULE_SCHEMA,
+        }
+    )
+    composed_schema = compose(project)
+    assert set(composed_schema["properties"]) == {"snakemolt", "DGE", "align"}
+    assert composed_schema["required"] == ["DGE", "align"] and composed_schema["additionalProperties"] is False
+    validate(yamlio.load(project.defaults_file), composed_schema)
 
 
 def test_problem_messages(make_project):
-    p = make_project({"workflow/schemas/config.schema.yaml": PROJECT_SCHEMA})
-    s = compose(p)
-    cfg = {"DGE": {"tools": ["x"], "fdrr": 0.1}, "extra": 1, "snakemolt": {"targets": ["a"]}}
-    found = problems(cfg, s, defaults={"DGE": {"fdr": 0.05}})
+    project = make_project({"workflow/schemas/config.schema.yaml": PROJECT_SCHEMA})
+    composed_schema = compose(project)
+    config = {"DGE": {"tools": ["x"], "fdrr": 0.1}, "extra": 1, "snakemolt": {"targets": ["a"]}}
+    found = problems(config, composed_schema, defaults={"DGE": {"fdr": 0.05}})
     assert "missing /DGE/fdr (defaults.yaml: 0.05)" in found
     assert "unknown /DGE/fdrr" in found
     assert "unknown /extra" in found
     with pytest.raises(SnakemoltError, match="does not match"):
-        validate(cfg, s)
+        validate(config, composed_schema)
 
 
 def test_conflicting_module_keys(make_project):
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": "properties: {align: {type: string}}\n",
-        "workflow/modules/align/workflow/schemas/config.schema.yaml": MODULE_SCHEMA,
-    })
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": "properties: {align: {type: string}}\n",
+            "workflow/modules/align/workflow/schemas/config.schema.yaml": MODULE_SCHEMA,
+        }
+    )
     with pytest.raises(SnakemoltError, match="defined differently"):
-        compose(p)
+        compose(project)
 
 
 def test_validation_never_injects_defaults(make_project):
-    p = make_project({"workflow/schemas/config.schema.yaml": "properties: {x: {type: integer, default: 3}}\n"})
-    cfg = {}
-    validate(cfg, compose(p))
-    assert cfg == {}
+    project = make_project(
+        {"workflow/schemas/config.schema.yaml": "properties: {x: {type: integer, default: 3}}\n"}
+    )
+    config = {}
+    validate(config, compose(project))
+    assert config == {}
 
 
 def test_draft7_definitions_refs_still_resolve(make_project):
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": PROJECT_SCHEMA,
-        "workflow/modules/align/workflow/schemas/config.schema.yaml": """
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": PROJECT_SCHEMA,
+            "workflow/modules/align/workflow/schemas/config.schema.yaml": """
 definitions:
   aligner: {enum: [star, bwa]}
 properties:
@@ -84,8 +91,9 @@ properties:
     properties:
       aligner: {$ref: "#/definitions/aligner"}
 """,
-    })
-    schema = compose(p)
+        }
+    )
+    schema = compose(project)
     assert "aligner" in schema["definitions"] and "$defs" not in schema
     assert problems({"DGE": {"fdr": 0.1, "tools": []}, "align": {"aligner": "star"}}, schema) == []
     assert problems({"DGE": {"fdr": 0.1, "tools": []}, "align": {"aligner": "x"}}, schema)[0].startswith("invalid /align/aligner")
@@ -101,8 +109,9 @@ def test_environment_pins_read_a_git_tag():
 
 
 def test_compose_preserves_top_level_constraints_and_rejects_unknown(make_project):
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": """
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": """
 properties:
   mode: {enum: [fast, strict]}
   threshold: {type: number}
@@ -115,23 +124,27 @@ then:
     threshold: {maximum: 0.05}
   required: [threshold]
 """,
-    })
-    s = compose(p)
-    assert problems({"mode": "fast", "threshold": 0.5}, s) == []
-    assert problems({"mode": "strict", "threshold": 0.01}, s) == []
-    assert problems({"mode": "strict", "threshold": 0.5}, s)
-    assert problems({"mode": "strict"}, s)
+        }
+    )
+    composed_schema = compose(project)
+    assert problems({"mode": "fast", "threshold": 0.5}, composed_schema) == []
+    assert problems({"mode": "strict", "threshold": 0.01}, composed_schema) == []
+    assert problems({"mode": "strict", "threshold": 0.5}, composed_schema)
+    assert problems({"mode": "strict"}, composed_schema)
 
-    p2 = make_project({
-        "workflow/schemas/config.schema.yaml": "properties: {a: {type: integer}}\nunevaluatedProperties: false\n",
-    })
+    unsupported_schema_project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": "properties: {a: {type: integer}}\nunevaluatedProperties: false\n",
+        }
+    )
     with pytest.raises(SnakemoltError, match=r"config\.schema\.yaml.*unsupported top-level.*unevaluatedProperties"):
-        compose(p2)
+        compose(unsupported_schema_project)
 
 
 def test_draft7_dependencies_translated_and_enforced(make_project):
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": """
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": """
 $schema: http://json-schema.org/draft-07/schema#
 type: object
 properties:
@@ -150,13 +163,19 @@ dependencies:
   mode:
     required: [extra]
 """,
-    })
-    s = compose(p)
-    assert problems({"samples": ["s1"], "threshold": 0.1}, s) == []
-    assert any("'threshold' is a dependency of 'samples'" in x for x in problems({"samples": ["s1"]}, s))
-    assert any("missing /extra" in x for x in problems({"mode": "strict"}, s))
-    assert any("'b' is a dependency of 'a'" in x for x in problems({"nested": {"a": 1}}, s))
-    assert problems({"dependencies": "a regular config key"}, s) == []
+        }
+    )
+    composed_schema = compose(project)
+    assert problems({"samples": ["s1"], "threshold": 0.1}, composed_schema) == []
+    assert any(
+        "'threshold' is a dependency of 'samples'" in problem
+        for problem in problems({"samples": ["s1"]}, composed_schema)
+    )
+    assert any("missing /extra" in problem for problem in problems({"mode": "strict"}, composed_schema))
+    assert any(
+        "'b' is a dependency of 'a'" in problem for problem in problems({"nested": {"a": 1}}, composed_schema)
+    )
+    assert problems({"dependencies": "a regular config key"}, composed_schema) == []
 
 
 @pytest.mark.parametrize("files", [
@@ -171,37 +190,49 @@ dependencies:
     {"workflow/schemas/config.schema.yaml": "patternProperties:\n  1: {type: string}\n"},
 ])
 def test_compose_rejects_malformed_json_and_schema_sections(make_project, files):
-    p = make_project(files)
+    project = make_project(files)
     with pytest.raises(SnakemoltError):
-        compose(p)
+        compose(project)
 
 
 def test_unresolved_ref_raises_snakemolt_error_and_top_level_object_counts_rejected(make_project):
-    p = make_project({
-        "workflow/schemas/config.schema.yaml": (
-            "properties: {samples: {type: array}}\n"
-            "allOf:\n  - properties:\n      samples: {$ref: '#/$defs/absent'}\n"
-        ),
-    })
-    s = compose(p)
-    with pytest.raises(SnakemoltError, match=r"unresolved \$ref.*absent") as exc:
-        problems({"samples": ["s1"]}, s)
-    assert '"$schema"' not in str(exc.value)
+    project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": (
+                "properties: {samples: {type: array}}\n"
+                "allOf:\n  - properties:\n      samples: {$ref: '#/$defs/absent'}\n"
+            ),
+        }
+    )
+    composed_schema = compose(project)
+    with pytest.raises(SnakemoltError, match=r"unresolved \$ref.*absent") as reference_error:
+        problems({"samples": ["s1"]}, composed_schema)
+    assert '"$schema"' not in str(reference_error.value)
 
-    for kw, val in (("minProperties", 1), ("maxProperties", 2), ("propertyNames", {"pattern": "^[a-z]+$"})):
-        pm = make_project({
-            "workflow/schemas/config.schema.yaml": f"properties: {{a: {{type: string}}}}\n{kw}: {val!r}\n".replace("'", '"'),
-        })
-        with pytest.raises(SnakemoltError, match=rf"unsupported top-level.*{kw}"):
-            compose(pm)
+    for keyword, keyword_value in (
+        ("minProperties", 1),
+        ("maxProperties", 2),
+        ("propertyNames", {"pattern": "^[a-z]+$"}),
+    ):
+        top_level_project = make_project(
+            {
+                "workflow/schemas/config.schema.yaml": f"properties: {{a: {{type: string}}}}\n{keyword}: {keyword_value!r}\n".replace(
+                    "'", '"'
+                ),
+            }
+        )
+        with pytest.raises(SnakemoltError, match=rf"unsupported top-level.*{keyword}"):
+            compose(top_level_project)
 
     # Nested minProperties/maxProperties/propertyNames remain valid
-    pn = make_project({
-        "workflow/schemas/config.schema.yaml": (
-            "properties:\n  box:\n    type: object\n    minProperties: 1\n    maxProperties: 2\n"
-            "    propertyNames: {pattern: '^[a-z]+$'}\n"
-        ),
-    })
-    sn = compose(pn)
-    assert problems({"box": {"ok": 1}}, sn) == []
-    assert problems({"box": {}}, sn)
+    nested_project = make_project(
+        {
+            "workflow/schemas/config.schema.yaml": (
+                "properties:\n  box:\n    type: object\n    minProperties: 1\n    maxProperties: 2\n"
+                "    propertyNames: {pattern: '^[a-z]+$'}\n"
+            ),
+        }
+    )
+    nested_schema = compose(nested_project)
+    assert problems({"box": {"ok": 1}}, nested_schema) == []
+    assert problems({"box": {}}, nested_schema)

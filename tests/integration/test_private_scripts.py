@@ -9,158 +9,162 @@ import pytest
 
 from snakemolt import yamlio
 
-from .conftest import Proj, build_reference_tree, hash_files
+from .conftest import WorkflowProject, build_reference_tree, hash_files
 
 pytestmark = pytest.mark.integration
 
-TOP = "results/stats/top_words.tsv"
+TOP_WORDS_OUTPUT = "results/stats/top_words.tsv"
 SHARED_SCRIPT = "workflow/modules/stats/workflow/scripts/top_words.py"
 
 
-def dir_hashes(root) -> dict[str, str]:
-    out = {}
+def directory_hashes(root) -> dict[str, str]:
+    file_hashes = {}
     if not root.exists():
-        return out
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return out
+        return file_hashes
+    for file_path in sorted(root.rglob("*")):
+        if file_path.is_file():
+            file_hashes[file_path.relative_to(root).as_posix()] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    return file_hashes
 
 
 def test_t10_private_script_lifecycle_and_selective_promotion(example):
-    p = build_reference_tree(example, c_child=True)
-    shared_orig = p.read(SHARED_SCRIPT)
+    project = build_reference_tree(example, c_child=True)
+    shared_orig = project.read(SHARED_SCRIPT)
 
     # B copies shared script and modifies it.
-    out_b = p.sm("override", "B", "stats_top_words", "--script").stdout
-    assert "workflow/analysis_scripts/B/stats_top_words/top_words.py" in out_b
-    assert "left unchanged" in out_b
+    parent_override_output = project.snakemolt("override", "B", "stats_top_words", "--script").stdout
+    assert "workflow/analysis_scripts/B/stats_top_words/top_words.py" in parent_override_output
+    assert "left unchanged" in parent_override_output
     b_script = "workflow/analysis_scripts/B/stats_top_words/top_words.py"
-    assert not (p.root / b_script).is_symlink()
-    assert (p.root / b_script).stat().st_nlink == 1
-    assert p.read(b_script) == shared_orig
+    assert not (project.root / b_script).is_symlink()
+    assert (project.root / b_script).stat().st_nlink == 1
+    assert project.read(b_script) == shared_orig
     # Refuses overwrite.
-    assert p.sm("override", "B", "stats_top_words", "--script", check=False).returncode == 2
-    p.write(b_script, 'open(snakemake.output.top, "w").write(f"B:{snakemake.params.n}\\n")\n')
+    assert project.snakemolt("override", "B", "stats_top_words", "--script", check=False).returncode == 2
+    project.write(b_script, 'open(snakemake.output.top, "w").write(f"B:{snakemake.params.n}\\n")\n')
     # Refuses C copy while B's script is dirty.
-    assert p.sm("override", "C", "stats_top_words", "--script", check=False).returncode == 2
-    p.commit("B private script")
+    assert project.snakemolt("override", "C", "stats_top_words", "--script", check=False).returncode == 2
+    project.commit("B private script")
 
     # C copies B's effective private script (not shared!) and modifies it.
     c_script = "workflow/analysis_scripts/C/stats_top_words/top_words.py"
-    out_c = p.sm("override", "C", "stats_top_words", "--script").stdout
-    assert "from B:" in out_c
-    assert p.read(c_script) == p.read(b_script)
-    p.write(c_script, 'open(snakemake.output.top, "w").write(f"C_FIX:{snakemake.params.n}\\n")\n')
-    p.commit("C private script fix")
+    child_override_output = project.snakemolt("override", "C", "stats_top_words", "--script").stdout
+    assert "from B:" in child_override_output
+    assert project.read(c_script) == project.read(b_script)
+    project.write(c_script, 'open(snakemake.output.top, "w").write(f"C_FIX:{snakemake.params.n}\\n")\n')
+    project.commit("C private script fix")
 
     # Intervening B binding blocks C -> A promotion.
-    r_mask = p.sm("promote", "C", "--to", "A", "--script", "stats_top_words", check=False)
-    assert r_mask.returncode == 2 and "B" in r_mask.stderr and "masked" in r_mask.stderr.lower()
+    masked_promotion = project.snakemolt("promote", "C", "--to", "A", "--script", "stats_top_words", check=False)
+    assert (
+        masked_promotion.returncode == 2
+        and "B" in masked_promotion.stderr
+        and "masked" in masked_promotion.stderr.lower()
+    )
 
     # Promote C -> B succeeds (note: B has not changed since C copied? Wait: C was derived before B added its script!).
     # So C's derivation baseline for B had shared script, whereas B now has B's private script -> conflict detected!
-    r_conf = p.sm("promote", "C", "--to", "B", "--script", "stats_top_words", check=False)
-    assert r_conf.returncode == 2 and "Conflict" in r_conf.stderr
+    conflict_result = project.snakemolt("promote", "C", "--to", "B", "--script", "stats_top_words", check=False)
+    assert conflict_result.returncode == 2 and "Conflict" in conflict_result.stderr
 
     # Now derive C2 AFTER B's private script (clean baseline!), copy and fix script, promote C2 -> B.
-    p.sm("derive", "B", "C2")
-    p.commit("derive C2")
-    p.sm("derive", "C2", "H2")
-    p.commit("derive C2 -> H2 after B script")
-    p.sm("override", "C2", "stats_top_words", "--script")
+    project.snakemolt("derive", "B", "C2")
+    project.commit("derive C2")
+    project.snakemolt("derive", "C2", "H2")
+    project.commit("derive C2 -> H2 after B script")
+    project.snakemolt("override", "C2", "stats_top_words", "--script")
     c2_script = "workflow/analysis_scripts/C2/stats_top_words/top_words.py"
     c2_body = 'open(snakemake.output.top, "w").write(f"C2_FIX:{snakemake.params.n}\\n")\n'
-    p.write(c2_script, c2_body)
-    p.commit("C2 private script fix")
+    project.write(c2_script, c2_body)
+    project.commit("C2 private script fix")
 
-    out_p = p.sm("promote", "C2", "--to", "B", "--script", "stats_top_words").stdout
-    assert "Selectively promoted 1 item(s) from C2 into B" in out_p
-    assert p.read(b_script) == c2_body
-    assert not (p.root / "workflow/analysis_scripts/C2").exists()
-    assert p.read(SHARED_SCRIPT) == shared_orig
-    assert yamlio.load(p.root / "config/C2.yaml")["parent"] == "B"
-    p.commit("promote C2 script -> B")
-    assert p.sm("check").returncode == 0
+    promotion_output = project.snakemolt("promote", "C2", "--to", "B", "--script", "stats_top_words").stdout
+    assert "Selectively promoted 1 item(s) from C2 into B" in promotion_output
+    assert project.read(b_script) == c2_body
+    assert not (project.root / "workflow/analysis_scripts/C2").exists()
+    assert project.read(SHARED_SCRIPT) == shared_orig
+    assert yamlio.load(project.root / "config/C2.yaml")["parent"] == "B"
+    project.commit("promote C2 script -> B")
+    assert project.snakemolt("check").returncode == 0
 
     for name in ("A", "B", "D", "E", "C2", "H2"):
-        p.snakemake(name)
-    assert p.read(f"results/B/{TOP}") == "C2_FIX:5\n"
-    assert p.read(f"results/D/{TOP}") == "C2_FIX:5\n"
-    assert p.read(f"results/C2/{TOP}") == "C2_FIX:5\n"
-    assert p.read(f"results/H2/{TOP}") == "C2_FIX:5\n"
-    assert p.read(f"results/A/{TOP}").startswith("word\tcount\n")
-    assert p.read(f"results/E/{TOP}") == p.read(f"results/A/{TOP}")
+        project.snakemake(name)
+    assert project.read(f"results/B/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
+    assert project.read(f"results/D/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
+    assert project.read(f"results/C2/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
+    assert project.read(f"results/H2/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
+    assert project.read(f"results/A/{TOP_WORDS_OUTPUT}").startswith("word\tcount\n")
+    assert project.read(f"results/E/{TOP_WORDS_OUTPUT}") == project.read(f"results/A/{TOP_WORDS_OUTPUT}")
 
     # Promoting E's script to root A never modifies the shared module script!
-    p.sm("override", "E", "stats_top_words", "--script")
+    project.snakemolt("override", "E", "stats_top_words", "--script")
     e_script = "workflow/analysis_scripts/E/stats_top_words/top_words.py"
-    p.write(e_script, 'open(snakemake.output.top, "w").write("ROOT_FIX\\n")\n')
-    p.commit("E script")
-    p.sm("promote", "E", "--to", "A", "--script", "stats_top_words")
-    assert p.read(SHARED_SCRIPT) == shared_orig
-    assert (p.root / "workflow/analysis_scripts/A/stats_top_words/top_words.py").is_file()
-    assert not (p.root / "workflow/analysis_scripts/E").exists()
-    p.commit("promote E script -> A")
-    p.snakemake("A")
-    p.snakemake("X")
-    assert p.read(f"results/A/{TOP}") == "ROOT_FIX\n"
-    assert p.read(f"results/X/{TOP}").startswith("word\tcount\n")  # independent root unaffected!
+    project.write(e_script, 'open(snakemake.output.top, "w").write("ROOT_FIX\\n")\n')
+    project.commit("E script")
+    project.snakemolt("promote", "E", "--to", "A", "--script", "stats_top_words")
+    assert project.read(SHARED_SCRIPT) == shared_orig
+    assert (project.root / "workflow/analysis_scripts/A/stats_top_words/top_words.py").is_file()
+    assert not (project.root / "workflow/analysis_scripts/E").exists()
+    project.commit("promote E script -> A")
+    project.snakemake("A")
+    project.snakemake("X")
+    assert project.read(f"results/A/{TOP_WORDS_OUTPUT}") == "ROOT_FIX\n"
+    assert project.read(f"results/X/{TOP_WORDS_OUTPUT}").startswith("word\tcount\n")  # independent root unaffected!
 
 
 def test_t11_freeze_materializes_inherited_script_and_delete_safety(example):
-    p = example
-    p.sm("new", "A")
-    p.commit()
-    p.sm("derive", "A", "B")
-    p.commit()
-    p.sm("override", "B", "stats_top_words", "--script")
+    project = example
+    project.snakemolt("new", "A")
+    project.commit()
+    project.snakemolt("derive", "A", "B")
+    project.commit()
+    project.snakemolt("override", "B", "stats_top_words", "--script")
     b_script = "workflow/analysis_scripts/B/stats_top_words/top_words.py"
-    p.write(b_script, 'open(snakemake.output.top, "w").write("SNAP_V1\\n")\n')
-    p.commit("B script v1")
+    project.write(b_script, 'open(snakemake.output.top, "w").write("SNAP_V1\\n")\n')
+    project.commit("B script v1")
 
-    p.sm("derive", "B", "F")
-    p.commit()
-    out = p.sm("freeze", "F").stdout
-    assert "copied private scripts" in out
+    project.snakemolt("derive", "B", "F")
+    project.commit()
+    command_output = project.snakemolt("freeze", "F").stdout
+    assert "copied private scripts" in command_output
     f_script = "workflow/analysis_scripts/F/stats_top_words/top_words.py"
-    assert p.read(f_script) == 'open(snakemake.output.top, "w").write("SNAP_V1\\n")\n'
-    assert not (p.root / f_script).is_symlink()
-    p.commit("freeze F")
+    assert project.read(f_script) == 'open(snakemake.output.top, "w").write("SNAP_V1\\n")\n'
+    assert not (project.root / f_script).is_symlink()
+    project.commit("freeze F")
 
     # Modify B's script and derive G from F.
-    p.write(b_script, 'open(snakemake.output.top, "w").write("B_V2\\n")\n')
-    p.sm("derive", "F", "G")
-    p.commit("B v2, derive G")
+    project.write(b_script, 'open(snakemake.output.top, "w").write("B_V2\\n")\n')
+    project.snakemolt("derive", "F", "G")
+    project.commit("B v2, derive G")
     for name in ("B", "F", "G"):
-        p.snakemake(name)
-    assert p.read(f"results/B/{TOP}") == "B_V2\n"
-    assert p.read(f"results/F/{TOP}") == "SNAP_V1\n"
-    assert p.read(f"results/G/{TOP}") == "SNAP_V1\n"
+        project.snakemake(name)
+    assert project.read(f"results/B/{TOP_WORDS_OUTPUT}") == "B_V2\n"
+    assert project.read(f"results/F/{TOP_WORDS_OUTPUT}") == "SNAP_V1\n"
+    assert project.read(f"results/G/{TOP_WORDS_OUTPUT}") == "SNAP_V1\n"
 
     # Unmanaged helper under B's managed dir blocks delete (never deletes arbitrary helpers).
-    extra = p.root / "workflow/analysis_scripts/B/notes.txt"
+    extra = project.root / "workflow/analysis_scripts/B/notes.txt"
     extra.write_text("keep me\n")
-    r_del = p.sm("delete", "B", check=False)
-    assert r_del.returncode == 2 and "unmanaged" in r_del.stderr.lower()
+    delete_result = project.snakemolt("delete", "B", check=False)
+    assert delete_result.returncode == 2 and "unmanaged" in delete_result.stderr.lower()
     assert extra.exists()
     extra.unlink()
 
     # Delete B (former owner of F's script); F and G keep working.
-    p.sm("delete", "B", "--workdir")
-    assert not (p.root / "workflow/analysis_scripts/B").exists()
-    p.commit("delete B")
-    assert p.sm("check").returncode == 0
-    assert "Nothing to be done" in p.snakemake("F", "-n").stdout
-    p.snakemake("G", "--forceall")
-    assert p.read(f"results/G/{TOP}") == "SNAP_V1\n"
+    project.snakemolt("delete", "B", "--workdir")
+    assert not (project.root / "workflow/analysis_scripts/B").exists()
+    project.commit("delete B")
+    assert project.snakemolt("check").returncode == 0
+    assert "Nothing to be done" in project.snakemake("F", "-n").stdout
+    project.snakemake("G", "--forceall")
+    assert project.read(f"results/G/{TOP_WORDS_OUTPUT}") == "SNAP_V1\n"
 
 
 def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
-    p = example
+    project = example
     # Add a downstream rule referencing rules.stats_top_words.output and params=rules.stats_top_words.output[0].
-    sf = p.read("workflow/Snakefile")
-    sf = sf.replace(
+    snakefile_text = project.read("workflow/Snakefile")
+    snakefile_text = snakefile_text.replace(
         'SM.targets(["results/stats/top_words.tsv"])',
         'SM.targets(["results/downstream/summary.txt"])',
     )
@@ -176,45 +180,45 @@ def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
         '    shell:\n'
         '        "printf \'%s::\' \'{params.src}\' > {output.summary} && cat {input.top} >> {output.summary}"\n'
     )
-    sf = sf.replace("SM.finalize()", downstream + "\nSM.finalize()")
-    p.write("workflow/Snakefile", sf)
-    p.sm("new", "par")
-    p.commit("setup with downstream")
+    snakefile_text = snakefile_text.replace("SM.finalize()", downstream + "\nSM.finalize()")
+    project.write("workflow/Snakefile", snakefile_text)
+    project.snakemolt("new", "par")
+    project.commit("setup with downstream")
 
-    p.sm("override", "par", "stats_top_words", "--script")
+    project.snakemolt("override", "par", "stats_top_words", "--script")
     par_script = "workflow/analysis_scripts/par/stats_top_words/top_words.py"
-    p.write(par_script, 'open(snakemake.output.top, "w").write("V1\\n")\n')
-    p.commit("par script v1")
-    p.snakemake("par")
+    project.write(par_script, 'open(snakemake.output.top, "w").write("V1\\n")\n')
+    project.commit("par script v1")
+    project.snakemake("par")
 
-    par_meta_before = dir_hashes(p.root / "results/par/.snakemake/metadata")
-    par_out_before = p.read("results/par/results/downstream/summary.txt")
+    par_meta_before = directory_hashes(project.root / "results/par/.snakemake/metadata")
+    par_out_before = project.read("results/par/results/downstream/summary.txt")
     assert par_out_before == "results/stats/top_words.tsv::V1\n"
 
     # Derive child with --copy (reuses parent outputs and metadata).
-    p.sm("derive", "par", "kid", "--copy")
-    p.commit("derive kid with copy")
-    assert "Nothing to be done" in p.snakemake("kid", "-n").stdout
+    project.snakemolt("derive", "par", "kid", "--copy")
+    project.commit("derive kid with copy")
+    assert "Nothing to be done" in project.snakemake("kid", "-n").stdout
 
     # Give kid a private script with identical bytes first -> still nothing to do.
-    p.sm("override", "kid", "stats_top_words", "--script")
-    kid_script = p.root / "workflow/analysis_scripts/kid/stats_top_words/top_words.py"
-    st = kid_script.stat()
+    project.snakemolt("override", "kid", "stats_top_words", "--script")
+    kid_script = project.root / "workflow/analysis_scripts/kid/stats_top_words/top_words.py"
+    script_stat = kid_script.stat()
     # Set mtime strictly older than the output so Snakemake's mtime check will NOT trigger!
-    old_ts = st.st_mtime - 3600
-    os.utime(kid_script, (old_ts, old_ts))
-    assert "Nothing to be done" in p.snakemake("kid", "-n").stdout
+    original_timestamp = script_stat.st_mtime - 3600
+    os.utime(kid_script, (original_timestamp, original_timestamp))
+    assert "Nothing to be done" in project.snakemake("kid", "-n").stdout
 
     # Edit kid's script at the same path AND restore the exact same old mtime!
     kid_script.write_text('open(snakemake.output.top, "w").write("V2\\n")\n')
-    os.utime(kid_script, (old_ts, old_ts))
+    os.utime(kid_script, (original_timestamp, original_timestamp))
     # Even though mtime is unchanged and older than output, Snakemolt invalidates affected job + downstream!
-    r_run = p.snakemake("kid")
-    assert "script content changed" in r_run.stderr
-    assert p.read("results/kid/results/downstream/summary.txt") == "results/stats/top_words.tsv::V2\n"
+    workflow_result = project.snakemake("kid")
+    assert "script content changed" in workflow_result.stderr
+    assert project.read("results/kid/results/downstream/summary.txt") == "results/stats/top_words.tsv::V2\n"
     # Parent bytes and metadata are completely untouched.
-    assert p.read("results/par/results/downstream/summary.txt") == par_out_before
-    assert dir_hashes(p.root / "results/par/.snakemake/metadata") == par_meta_before
+    assert project.read("results/par/results/downstream/summary.txt") == par_out_before
+    assert directory_hashes(project.root / "results/par/.snakemake/metadata") == par_meta_before
 
     # Live, recorded, and output-based diffs show script differences (owner, path, digest).
     for args in (
@@ -222,76 +226,92 @@ def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
         ("diff", "--recorded", "par", "kid"),
         ("diff", "results/par/results/downstream/summary.txt", "results/kid/results/downstream/summary.txt"),
     ):
-        out = p.sm(*args).stdout
-        assert "Scripts (" in out and "stats_top_words" in out and "par" in out and "kid" in out
+        command_output = project.snakemolt(*args).stdout
+        assert (
+            "Scripts (" in command_output
+            and "stats_top_words" in command_output
+            and "par" in command_output
+            and "kid" in command_output
+        )
 
     # Trace shows private script on the writer of top_words.tsv.
-    tr = p.sm("trace", f"results/kid/{TOP}").stdout
-    assert "script: workflow/analysis_scripts/kid/stats_top_words/top_words.py" in tr
+    trace_output = project.snakemolt("trace", f"results/kid/{TOP_WORDS_OUTPUT}").stdout
+    assert "script: workflow/analysis_scripts/kid/stats_top_words/top_words.py" in trace_output
 
     # Same-path edit visible between two runs of par (recorded diff vs frozen or same path).
-    p.commit("kid v2")
+    project.commit("kid v2")
     # Also test changed output path in an override + private script + downstream params reference.
-    p.sm("override", "kid", "stats_top_words")
-    p.append("workflow/rules/kid.smk", '    output:\n        top="results/stats/custom_top.tsv",\n')
-    p.commit("kid custom output path")
-    p.snakemake("kid")
-    assert p.read("results/kid/results/downstream/summary.txt") == "results/stats/custom_top.tsv::V2\n"
+    project.snakemolt("override", "kid", "stats_top_words")
+    project.append("workflow/rules/kid.smk", '    output:\n        top="results/stats/custom_top.tsv",\n')
+    project.commit("kid custom output path")
+    project.snakemake("kid")
+    assert project.read("results/kid/results/downstream/summary.txt") == "results/stats/custom_top.tsv::V2\n"
 
     # Legacy run record lacking `scripts` remains readable with an unknown note (no silent hash comparison).
-    rec_path = sorted((p.root / "results/par/.runs").glob("*.yaml"))[-1]
-    rec = yamlio.load(rec_path)
-    rec.pop("scripts", None)
-    rec.pop("script_fingerprint_version", None)
-    rec_path.write_text(yamlio.dumps(rec))
-    out_leg = p.sm("diff", "--recorded", "par", "kid").stdout
+    rec_path = sorted((project.root / "results/par/.runs").glob("*.yaml"))[-1]
+    run_record = yamlio.load(rec_path)
+    run_record.pop("scripts", None)
+    run_record.pop("script_fingerprint_version", None)
+    rec_path.write_text(yamlio.dumps(run_record))
+    out_leg = project.snakemolt("diff", "--recorded", "par", "kid").stdout
     assert "predates script identity records" in out_leg
 
 
 def test_t14_full_promotion_with_scripts_and_supersedes_check(example):
-    p = example
-    p.sm("new", "par")
-    p.commit()
-    p.sm("derive", "par", "kid")
-    p.commit()
-    p.sm("override", "kid", "stats_top_words", "--script")
-    p.write("workflow/analysis_scripts/kid/stats_top_words/top_words.py", 'open(snakemake.output.top, "w").write("K\\n")\n')
-    p.commit("kid script")
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.commit()
+    project.snakemolt("override", "kid", "stats_top_words", "--script")
+    project.write(
+        "workflow/analysis_scripts/kid/stats_top_words/top_words.py",
+        'open(snakemake.output.top, "w").write("K\\n")\n',
+    )
+    project.commit("kid script")
 
     # Full promotion moves script into par and freezes kid.
-    out = p.sm("promote", "kid").stdout
-    assert "Promoted kid into par; kid is now frozen." in out
-    assert "Private scripts copied:" in out
-    assert (p.root / "workflow/analysis_scripts/par/stats_top_words/top_words.py").is_file()
-    assert (p.root / "workflow/analysis_scripts/kid/stats_top_words/top_words.py").is_file()
-    assert yamlio.load(p.root / "config/kid.yaml")["frozen_from"] == "par"
-    p.commit("full promote with script")
-    assert p.sm("check").returncode == 0
+    command_output = project.snakemolt("promote", "kid").stdout
+    assert "Promoted kid into par; kid is now frozen." in command_output
+    assert "Private scripts copied:" in command_output
+    assert (project.root / "workflow/analysis_scripts/par/stats_top_words/top_words.py").is_file()
+    assert (project.root / "workflow/analysis_scripts/kid/stats_top_words/top_words.py").is_file()
+    assert yamlio.load(project.root / "config/kid.yaml")["frozen_from"] == "par"
+    project.commit("full promote with script")
+    assert project.snakemolt("check").returncode == 0
 
     # If both parent and child own conflicting scripts, full promotion refuses before modifying anything.
-    p.sm("derive", "par", "kid2")
-    p.commit()
-    p.sm("override", "kid2", "stats_top_words", "--script")
-    p.write("workflow/analysis_scripts/kid2/stats_top_words/top_words.py", 'open(snakemake.output.top, "w").write("K2\\n")\n')
-    p.commit("kid2 script")
-    before = p.read("workflow/analysis_scripts/par/stats_top_words/top_words.py")
-    r_bad = p.sm("promote", "kid2", check=False)
-    assert r_bad.returncode == 2 and "Both par and kid2 define private scripts" in r_bad.stderr
-    assert p.read("workflow/analysis_scripts/par/stats_top_words/top_words.py") == before
-    assert yamlio.load(p.root / "config/kid2.yaml")["parent"] == "par"
+    project.snakemolt("derive", "par", "kid2")
+    project.commit()
+    project.snakemolt("override", "kid2", "stats_top_words", "--script")
+    project.write(
+        "workflow/analysis_scripts/kid2/stats_top_words/top_words.py",
+        'open(snakemake.output.top, "w").write("K2\\n")\n',
+    )
+    project.commit("kid2 script")
+    before = project.read("workflow/analysis_scripts/par/stats_top_words/top_words.py")
+    rejected_promotion = project.snakemolt("promote", "kid2", check=False)
+    assert (
+        rejected_promotion.returncode == 2
+        and "Both par and kid2 define private scripts" in rejected_promotion.stderr
+    )
+    assert project.read("workflow/analysis_scripts/par/stats_top_words/top_words.py") == before
+    assert yamlio.load(project.root / "config/kid2.yaml")["parent"] == "par"
 
     # @supersedes bypassing an ancestor's version with a private script is flagged by check and runtime.
-    p.sm("override", "par", "stats_top_words")
-    p.append("workflow/rules/par.smk", "    params:\n        n=3,\n")
-    p.commit("par rule override")
-    p.sm("derive", "par", "sup")
-    p.write(
+    project.snakemolt("override", "par", "stats_top_words")
+    project.append("workflow/rules/par.smk", "    params:\n        n=3,\n")
+    project.commit("par rule override")
+    project.snakemolt("derive", "par", "sup")
+    project.write(
         "workflow/rules/sup.smk",
         "#: @module: sup\n\n#: @supersedes: stats_top_words_par\n"
         "use rule stats_top_words as stats_top_words_sup with:\n    params:\n        n=1,\n",
     )
-    p.commit("sup supersedes par")
-    r_chk = p.sm("check", check=False)
-    assert r_chk.returncode == 1 and "supersedes" in (r_chk.stdout + r_chk.stderr)
-    r_run = p.snakemake("sup", "-n", check=False)
-    assert r_run.returncode != 0 and "supersedes" in (r_run.stdout + r_run.stderr)
+    project.commit("sup supersedes par")
+    validation_result = project.snakemolt("check", check=False)
+    assert validation_result.returncode == 1 and "supersedes" in (
+        validation_result.stdout + validation_result.stderr
+    )
+    workflow_result = project.snakemake("sup", "-n", check=False)
+    assert workflow_result.returncode != 0 and "supersedes" in (workflow_result.stdout + workflow_result.stderr)

@@ -4,15 +4,15 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 
 
 def write_files(base: Path, files: dict) -> None:
-    for rel, content in files.items():
-        p = base / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(textwrap.dedent(content).lstrip("\n"))
+    for relative_path, content in files.items():
+        file_path = base / relative_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(textwrap.dedent(content).lstrip("\n"))
 
 
 @pytest.fixture
@@ -46,15 +46,15 @@ def reflinks(tmp_path):
 
     from snakemolt import reuse
 
-    src, dst = tmp_path / ".reflink-probe", tmp_path / ".reflink-probe-2"
-    src.write_text("p")
+    probe_source, probe_clone = tmp_path / ".reflink-probe", tmp_path / ".reflink-probe-2"
+    probe_source.write_text("p")
     try:
-        reuse.clone(src, dst)
+        reuse.clone(probe_source, probe_clone)
     except OSError as e:
         if os.environ.get("SNAKEMOLT_REQUIRE_REFLINK") == "1":
             raise
         pytest.skip(f"filesystem without reflinks: {e.strerror}")
     finally:
-        for p in (src, dst):
-            if p.exists():
-                p.unlink()
+        for file_path in (probe_source, probe_clone):
+            if file_path.exists():
+                file_path.unlink()

@@ -43,9 +43,9 @@ def fs_now(workdir: Path) -> float:
     so a run's start must be measured on the same clock: file times can differ from
     ``time.time()`` (coarse kernel clocks, a network filesystem's server clock).
     """
-    d = Path(workdir) / ".snakemake"
-    d.mkdir(exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".snakemolt-clock-", dir=d)
+    probe_dir = Path(workdir) / ".snakemake"
+    probe_dir.mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".snakemolt-clock-", dir=probe_dir)
     try:
         os.close(fd)
         return os.stat(name).st_mtime
@@ -53,15 +53,15 @@ def fs_now(workdir: Path) -> float:
         os.unlink(name)
 
 
-def _iso(t: float | None) -> str | None:
-    if t is None:
+def _utc_timestamp(epoch_seconds: float | None) -> str | None:
+    if epoch_seconds is None:
         return None
-    return dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="seconds")
+    return dt.datetime.fromtimestamp(epoch_seconds, dt.timezone.utc).isoformat(timespec="seconds")
 
 
 def decode_record_name(parts: list[str]) -> str:
     """Snakemake splits long base64 names into directories whose names start with '@'."""
-    joined = "".join(p[1:] if p.startswith("@") else p for p in parts)
+    joined = "".join(part[1:] if part.startswith("@") else part for part in parts)
     return base64.urlsafe_b64decode(joined.encode()).decode()
 
 
@@ -71,24 +71,24 @@ def metadata_entries(workdir: Path, since: float | None = None):
     if not root.is_dir():
         return
     for dirpath, _dirs, files in os.walk(root):
-        for f in files:
-            full = Path(dirpath) / f
+        for filename in files:
+            full = Path(dirpath) / filename
             if since is not None and full.stat().st_mtime < since:
                 continue
             parts = list(full.relative_to(root).parts)
             try:
-                out = decode_record_name(parts)
-                rec = json.loads(full.read_text())
+                output_path = decode_record_name(parts)
+                metadata = json.loads(full.read_text())
             except (ValueError, OSError):
                 continue
-            if isinstance(rec, dict):
-                yield full, out, rec
+            if isinstance(metadata, dict):
+                yield full, output_path, metadata
 
 
 def metadata_records(workdir: Path, since: float | None = None):
     """Yield (output path, record) from ``.snakemake/metadata``, newer than ``since`` if given."""
-    for _file, out, rec in metadata_entries(workdir, since):
-        yield out, rec
+    for _file, output_path, metadata in metadata_entries(workdir, since):
+        yield output_path, metadata
 
 
 def incomplete_outputs(workdir: Path) -> list[str]:
@@ -96,9 +96,9 @@ def incomplete_outputs(workdir: Path) -> list[str]:
     found = []
     if root.is_dir():
         for dirpath, _dirs, files in os.walk(root):
-            for f in files:
+            for filename in files:
                 try:
-                    found.append(decode_record_name(list((Path(dirpath) / f).relative_to(root).parts)))
+                    found.append(decode_record_name(list((Path(dirpath) / filename).relative_to(root).parts)))
                 except ValueError:
                     pass
     return sorted(found)
@@ -116,8 +116,8 @@ def output_stamp(path: Path) -> dict | None:
             return {"link_mtime_ns": path.lstat().st_mtime_ns}
         if path.is_dir():
             path = path / ".snakemake_timestamp"
-        st = path.stat()
-        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        file_stat = path.stat()
+        return {"size": file_stat.st_size, "mtime_ns": file_stat.st_mtime_ns}
     except OSError:
         return None
 
@@ -149,35 +149,37 @@ def writer_problem(path: Path, writer: dict, meta: dict | None) -> str | None:
 
 
 def writers_since(workdir: Path, start: float, end: float | None = None, touch: bool = False) -> list[dict]:
-    out = []
-    for path, rec in metadata_records(workdir, since=start):
-        st = rec.get("starttime") or rec.get("endtime")
-        if st is None or st < start or (end is not None and st > end):
+    writers = []
+    for path, metadata in metadata_records(workdir, since=start):
+        job_start = metadata.get("starttime") or metadata.get("endtime")
+        if job_start is None or job_start < start or (end is not None and job_start > end):
             continue
         if touch:
             state = "unknown"
-        elif rec.get("incomplete"):
+        elif metadata.get("incomplete"):
             state = "incomplete"
         else:
             state = "recorded"
-        out.append({
-            "path": path,
-            "rule": rec.get("rule"),
-            # Snakemake gives every output of one job the same job_hash: it groups the outputs
-            # (as a string: YAML would round a large integer in some readers)
-            "job": None if rec.get("job_hash") is None else str(rec["job_hash"]),
-            "state": state,
-            "metadata_sha256": metadata_digest(rec),
-            "output_stamp": output_stamp(workdir / path),
-            "start_epoch": st,
-            "starttime": _iso(rec.get("starttime")),
-            "endtime": _iso(rec.get("endtime")),
-        })
+        writers.append(
+            {
+                "path": path,
+                "rule": metadata.get("rule"),
+                # Snakemake gives every output of one job the same job_hash: it groups the outputs
+                # (as a string: YAML would round a large integer in some readers)
+                "job": None if metadata.get("job_hash") is None else str(metadata["job_hash"]),
+                "state": state,
+                "metadata_sha256": metadata_digest(metadata),
+                "output_stamp": output_stamp(workdir / path),
+                "start_epoch": job_start,
+                "starttime": _utc_timestamp(metadata.get("starttime")),
+                "endtime": _utc_timestamp(metadata.get("endtime")),
+            }
+        )
     incomplete = set(incomplete_outputs(workdir))
-    for w in out:
-        if w["path"] in incomplete:
-            w["state"] = "incomplete"
-    return sorted(out, key=lambda w: w["path"])
+    for writer in writers:
+        if writer["path"] in incomplete:
+            writer["state"] = "incomplete"
+    return sorted(writers, key=lambda writer: writer["path"])
 
 
 def runs_dir(workdir: Path) -> Path:
@@ -185,8 +187,8 @@ def runs_dir(workdir: Path) -> Path:
 
 
 def list_records(workdir: Path, inherited: bool = False) -> list[Path]:
-    d = runs_dir(workdir) / INHERITED_DIR if inherited else runs_dir(workdir)
-    files = sorted(d.glob("*.yaml")) if d.is_dir() else []
+    records_dir = runs_dir(workdir) / INHERITED_DIR if inherited else runs_dir(workdir)
+    files = sorted(records_dir.glob("*.yaml")) if records_dir.is_dir() else []
     # The random suffix has no chronological meaning within one second.
     ordered = []
     for _, group in groupby(files, key=lambda p: p.stem.split("_")[0]):
@@ -202,23 +204,23 @@ def latest_writers(workdir: Path):
     seen = set()
     for inherited in (False, True):
         for path in reversed(list_records(workdir, inherited=inherited)):
-            rec = load_record(path)
-            interrupted = rec.get("outcome") == "interrupted"
-            for writer in rec.get("writers") or []:
+            record = load_record(path)
+            interrupted = record.get("outcome") == "interrupted"
+            for writer in record.get("writers") or []:
                 if not isinstance(writer, dict) or not isinstance(writer.get("path"), str):
                     raise SnakemoltError(f"Malformed writer in {path}")
                 if writer["path"] not in seen:
                     seen.add(writer["path"])
                     if interrupted and writer.get("state") == "recorded":
                         writer = {**writer, "state": "unconfirmed"}
-                    yield path, rec, writer, inherited
+                    yield path, record, writer, inherited
 
 
 def load_record(path: Path) -> dict:
     return yamlio.load(path)
 
 
-def _write(path: Path, data: dict) -> None:
+def _write_run_record(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(yamlio.dumps(data))
     os.replace(tmp, path)
@@ -245,13 +247,13 @@ class RunRecorder:
 
     # registration ---------------------------------------------------------------------
     def register(self) -> None:
-        wf = self.workflow
-        es = getattr(wf, "execution_settings", None)
-        if getattr(es, "no_hooks", False):
+        workflow = self.workflow
+        execution_settings = getattr(workflow, "execution_settings", None)
+        if getattr(execution_settings, "no_hooks", False):
             print("Snakemolt: --no-hooks is set; this run will not be recorded in .runs/.", file=sys.stderr)
-        wf.onstart(self.onstart)
-        wf.onsuccess(self.onsuccess)
-        wf.onerror(self.onerror)
+        workflow.onstart(self.onstart)
+        workflow.onsuccess(self.onsuccess)
+        workflow.onerror(self.onerror)
 
     # helpers --------------------------------------------------------------------------
     def _workdir(self) -> Path:
@@ -262,21 +264,25 @@ class RunRecorder:
         for rule in getattr(self.workflow, "rules", []):
             env = getattr(rule, "conda_env", None)
             if env is not None and not callable(env):
-                p = env.get_path_or_uri(secret_free=True) if hasattr(env, "get_path_or_uri") else str(env)
-                if str(p).endswith((".yaml", ".yml")) and not str(p).startswith(("http:", "https:")):
-                    if not Path(p).is_absolute():
-                        p = rule.basedir.join(p).get_path_or_uri(secret_free=True)
-                    path = Path(p).resolve()
+                environment_path = (
+                    env.get_path_or_uri(secret_free=True) if hasattr(env, "get_path_or_uri") else str(env)
+                )
+                if str(environment_path).endswith((".yaml", ".yml")) and not str(environment_path).startswith(
+                    ("http:", "https:")
+                ):
+                    if not Path(environment_path).is_absolute():
+                        environment_path = rule.basedir.join(environment_path).get_path_or_uri(secret_free=True)
+                    path = Path(environment_path).resolve()
                     envs[self.ctx.project.rel(path)] = _sha256(path)
-            img = getattr(rule, "container_img", None)
-            if isinstance(img, str):
-                containers.add(img)
+            container_image = getattr(rule, "container_img", None)
+            if isinstance(container_image, str):
+                containers.add(container_image)
         return {"conda_envs": dict(sorted(envs.items())), "containers": sorted(containers)}
 
     def _targets(self) -> dict:
         dag = getattr(self.workflow, "dag", None) or getattr(self.workflow, "_dag", None)
-        files = sorted(str(f) for f in getattr(dag, "targetfiles", []) or [])
-        rules = sorted(getattr(r, "name", str(r)) for r in getattr(dag, "targetrules", []) or [])
+        files = sorted(str(output_file) for output_file in getattr(dag, "targetfiles", []) or [])
+        rules = sorted(getattr(rule, "name", str(rule)) for rule in getattr(dag, "targetrules", []) or [])
         return {"files": files, "rules": rules}
 
     def _planned_outputs(self) -> set[str] | None:
@@ -294,18 +300,18 @@ class RunRecorder:
         try:
             planned = list(dag.needrun_jobs(exclude_finished=False))
             planned.extend(getattr(dag, "_finished", ()) or ())
-            return {str(f) for job in planned for f in job.output}
+            return {str(output_file) for job in planned for output_file in job.output}
         except Exception:
             return None
 
     def _foreign_locks(self) -> bool:
         """Whether ``.snakemake/locks`` holds a lock that is not this run's own."""
-        d = self._workdir() / ".snakemake" / "locks"
-        if not d.is_dir():
+        locks_dir = self._workdir() / ".snakemake" / "locks"
+        if not locks_dir.is_dir():
             return False
         own = getattr(getattr(self.workflow, "persistence", None), "_lockfile", None)
-        own = {os.path.abspath(f) for f in own.values()} if isinstance(own, dict) else set()
-        return any(os.path.abspath(f) not in own for f in d.iterdir())
+        own = {os.path.abspath(lock_file) for lock_file in own.values()} if isinstance(own, dict) else set()
+        return any(os.path.abspath(lock_file) not in own for lock_file in locks_dir.iterdir())
 
     def _still_running(self, rec: dict) -> bool:
         """A record left 'running' belongs to a live run if its process exists. On another
@@ -330,29 +336,31 @@ class RunRecorder:
         with --no-hooks (or --rerun-incomplete after an --unlock) in that window leaves the same
         traces, so trace, diff and reuse do not take them as evidence.
         """
-        for p in list_records(self._workdir()):
-            if self.path is not None and p == self.path:
+        for record_path in list_records(self._workdir()):
+            if self.path is not None and record_path == self.path:
                 continue
             try:
-                rec = load_record(p)
+                record = load_record(record_path)
             except Exception:
                 continue
-            if rec.get("outcome") != "running" or self._still_running(rec):
+            if record.get("outcome") != "running" or self._still_running(record):
                 continue
-            start = rec.get("start_fs", rec.get("start_epoch"))
-            planned = rec.pop("planned_outputs", None)
+            start = record.get("start_fs", record.get("start_epoch"))
+            planned = record.pop("planned_outputs", None)
             if start is not None:
-                writers = writers_since(self._workdir(), start, end=self._start_fs, touch=rec.get("mode") == "touch")
+                writers = writers_since(
+                    self._workdir(), start, end=self._start_fs, touch=record.get("mode") == "touch"
+                )
                 writers = writers if not isinstance(planned, list) else [
-                    w for w in writers if w["path"] in set(planned)]
-                for w in writers:
-                    if w["state"] == "recorded":
-                        w["state"] = "unconfirmed"
-                rec["writers"] = writers
-            rec["outcome"] = "interrupted"
-            rec["closed_by"] = self.record.get("id") if self.record else None
-            rec["end"] = None
-            _write(p, rec)
+                    writer for writer in writers if writer["path"] in set(planned)]
+                for writer in writers:
+                    if writer["state"] == "recorded":
+                        writer["state"] = "unconfirmed"
+                record["writers"] = writers
+            record["outcome"] = "interrupted"
+            record["closed_by"] = self.record.get("id") if self.record else None
+            record["end"] = None
+            _write_run_record(record_path, record)
 
     # handlers -------------------------------------------------------------------------
     def onstart(self, log=None) -> None:
@@ -362,65 +370,77 @@ class RunRecorder:
             print(f"Snakemolt: could not write the run record: {e}", file=sys.stderr)
 
     def _onstart(self, log) -> None:
-        ctx, wf = self.ctx, self.workflow
+        context, workflow = self.ctx, self.workflow
         self._start = _now()
-        wd = self._workdir()
-        self._start_fs = fs_now(wd)  # writers are jobs whose marker is newer than this (see fs_now)
-        runs_dir(wd).mkdir(exist_ok=True)
+        workdir = self._workdir()
+        self._start_fs = fs_now(workdir)  # writers are jobs whose marker is newer than this (see fs_now)
+        runs_dir(workdir).mkdir(exist_ok=True)
         stamp = dt.datetime.fromtimestamp(self._start, dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        rid = f"{stamp}_{secrets.token_hex(3)}"
-        self.path = runs_dir(wd) / f"{rid}.yaml"
-        es = getattr(wf, "execution_settings", None)
-        root = ctx.project.root
+        run_id = f"{stamp}_{secrets.token_hex(3)}"
+        self.path = runs_dir(workdir) / f"{run_id}.yaml"
+        execution_settings = getattr(workflow, "execution_settings", None)
+        root = context.project.root
         repo = gitutil.is_repo(root)
         modules = gitutil.submodules(root) if repo else []
         ignored = self._ignored_inputs() if repo else []
         outside = self._outside_inputs() if repo else []
         ext_untracked = self._external_untracked_inputs() if repo else []
         prefix = gitutil.project_prefix(root) if repo else None
-        r = ctx.resolved
+        resolved = context.resolved
         self.record = {
             "schema_version": 1,
-            "id": rid,
-            "analysis": ctx.name,
+            "id": run_id,
+            "analysis": context.name,
             "outcome": "running",
             "pid": os.getpid(),
             "host": socket.gethostname(),
-            "start": _iso(self._start),
+            "start": _utc_timestamp(self._start),
             "start_epoch": self._start,
             "start_fs": self._start_fs,
             "end": None,
-            "mode": "touch" if getattr(wf, "touch", False) else "normal",
-            "nolock": not getattr(es, "lock", True),
+            "mode": "touch" if getattr(workflow, "touch", False) else "normal",
+            "nolock": not getattr(execution_settings, "lock", True),
             "lineage": {
-                "state": "frozen" if r.frozen else "live",
-                "parent": r.parent,
-                "frozen_from": r.frozen_from,
-                "chain": r.chain,
-                "base": r.base,
+                "state": "frozen" if resolved.frozen else "live",
+                "parent": resolved.parent,
+                "frozen_from": resolved.frozen_from,
+                "chain": resolved.chain,
+                "base": resolved.base,
             },
             "targets": self._targets(),
             "versions": {
-                "snakemake": ctx.versions["installed"]["snakemake"],
+                "snakemake": context.versions["installed"]["snakemake"],
                 "snakemolt": __version__,
-                "checked": ctx.versions["checked"],
+                "checked": context.versions["checked"],
             },
-            "rerun_triggers": sorted(str(getattr(t, "name", t)).lower() for t in (getattr(wf, "rerun_triggers", None) or [])),
-            "cli_overrides": _jsonable(r.cli),
-            "divergent": r.divergent,
+            "rerun_triggers": sorted(
+                str(getattr(trigger, "name", trigger)).lower()
+                for trigger in (getattr(workflow, "rerun_triggers", None) or [])
+            ),
+            "cli_overrides": _jsonable(resolved.cli),
+            "divergent": resolved.divergent,
             "config": _jsonable(self.ctx.config),
-            "overrides": [ctx.project.rel(f) for _, f in ctx.override_plan.files],
+            "overrides": [context.project.rel(source_path) for _, source_path in context.override_plan.files],
             "fingerprint_version": FINGERPRINT_VERSION,
             "rule_versions": {
-                root: [[name, fingerprint(text)] for name, text in vs]
-                for root, vs in version_blocks(ctx.override_plan).items()
+                root: [[name, fingerprint(text)] for name, text in versions]
+                for root, versions in version_blocks(context.override_plan).items()
             },
-            "added_rules": {name: fingerprint(text) for name, text in added_blocks(ctx.override_plan).items()},
+            "added_rules": {
+                name: fingerprint(text) for name, text in added_blocks(context.override_plan).items()
+            },
             "script_fingerprint_version": scripts.SCRIPT_FINGERPRINT_VERSION,
-            "scripts": {k: dict(v) for k, v in sorted((getattr(ctx, "effective_scripts", None) or {}).items())},
+            "scripts": {
+                rule_name: dict(script_info)
+                for rule_name, script_info in sorted(
+                    (getattr(context, "effective_scripts", None) or {}).items()
+                )
+            },
             "git": {
                 "commit": gitutil.head(root) if repo else None,
-                "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(ext_untracked)) if repo else None,
+                "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(ext_untracked))
+                if repo
+                else None,
                 "modules": modules,
                 **({"project_prefix": prefix} if prefix else {}),
                 # analysis files Git ignores: no commit has them, so the patch carries them
@@ -428,8 +448,13 @@ class RunRecorder:
                 **({"outside_inputs": [path for path, _target in outside]} if outside else {}),
             },
             "software": self._software(),
-            "input_manifest": _jsonable(ctx.input_manifest(ctx.config)) if ctx.input_manifest else None,
-            "snakemake_log": [str(x) for x in (log if isinstance(log, (list, tuple)) else [log] if log else [])],
+            "input_manifest": _jsonable(context.input_manifest(context.config))
+            if context.input_manifest
+            else None,
+            "snakemake_log": [
+                str(log_path)
+                for log_path in (log if isinstance(log, (list, tuple)) else [log] if log else [])
+            ],
             "writers": [],
         }
         self._planned_start = self._planned_outputs()
@@ -449,16 +474,18 @@ class RunRecorder:
         for i, module in enumerate(modules):
             if module["dirty"]:
                 self._save_patch(root / module["path"], module, self.path.with_suffix(f".module-{i}.patch"))
-        _write(self.path, self.record)
+        _write_run_record(self.path, self.record)
         self.close_interrupted()
 
     def _read_inputs(self) -> list[Path]:
-        ctx = self.ctx
-        project, r = ctx.project, ctx.resolved
-        files = [project.analysis_file(n) for n in r.chain] + [f for _, f in ctx.override_plan.files]
-        files += scripts.candidate_files(project, r)
+        context = self.ctx
+        project, resolved = context.project, context.resolved
+        files = [project.analysis_file(analysis_name) for analysis_name in resolved.chain] + [
+            source_path for _, source_path in context.override_plan.files
+        ]
+        files += scripts.candidate_files(project, resolved)
         files += [project.defaults_file, project.settings_file]
-        return [f for f in files if f.exists() or f.is_symlink()]
+        return [source_path for source_path in files if source_path.exists() or source_path.is_symlink()]
 
     def _ignored_inputs(self) -> list[tuple[str, Path, str]]:
         """(display_path, abs_path, ignore rule) for analysis files/symlink chains this run reads that Git ignores."""
@@ -492,12 +519,15 @@ class RunRecorder:
             if patch:
                 info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
                 base = None
-                for u in patch["untracked"]:
-                    if u.get("repository"):
+                for untracked_file in patch["untracked"]:
+                    if untracked_file.get("repository"):
                         if base is None:
                             base = gitutil.toplevel(root) if gitutil.is_repo(root) else root
-                        print(f"Snakemolt: {base}/{u['path']} is an untracked Git repository; "
-                              "its files are not in the run's patch.", file=sys.stderr)
+                        print(
+                            f"Snakemolt: {base}/{untracked_file['path']} is an untracked Git repository; "
+                            "its files are not in the run's patch.",
+                            file=sys.stderr,
+                        )
                 if patch["truncated"]:
                     print(f"Snakemolt: patch for {root} exceeds 5 MiB. Changes cannot be restored.", file=sys.stderr)
                 elif patch["data"]:
@@ -512,23 +542,23 @@ class RunRecorder:
             return
         end = _now()
         self.record["outcome"] = outcome
-        self.record["end"] = _iso(end)
+        self.record["end"] = _utc_timestamp(end)
         writers = writers_since(
             self._workdir(), self.record["start_fs"], end=fs_now(self._workdir()), touch=self.record["mode"] == "touch"
         )
         start, end_ = getattr(self, "_planned_start", None), self._planned_outputs()
         planned = None if start is None and end_ is None else (start or set()) | (end_ or set())
         self.record.pop("planned_outputs", None)
-        kept = writers if planned is None else [w for w in writers if w["path"] in planned]
+        kept = writers if planned is None else [writer for writer in writers if writer["path"] in planned]
         rec_scripts = self.record.get("scripts") or {}
-        for w in kept:
-            rname = w.get("rule")
+        for writer in kept:
+            rname = writer.get("rule")
             if rname:
                 sinfo = rec_scripts.get(self.ctx.override_plan.root_of(rname))
                 if sinfo is not None:
-                    w["script"] = dict(sinfo)
+                    writer["script"] = dict(sinfo)
         self.record["writers"] = kept
-        _write(self.path, self.record)
+        _write_run_record(self.path, self.record)
 
     def onsuccess(self, log=None) -> None:
         try:

@@ -58,7 +58,7 @@ def _validate_rel_script_path(rel_path: str, where: str, rule: str) -> Path:
     if rel_path.startswith("/") or _REMOTE_RE.match(rel_path):
         raise SnakemoltError(f"{where}: binding for {rule!r} must use a relative path inside its managed directory, not {rel_path!r}.")
     parts = rel_path.split("/")
-    if any(p in ("", ".", "..") for p in parts):
+    if any(part in ("", ".", "..") for part in parts):
         raise SnakemoltError(f"{where}: binding for {rule!r} cannot escape or normalize its managed directory ({rel_path!r}).")
     return Path(*parts)
 
@@ -71,11 +71,11 @@ def _check_no_symlinks_under(base: Path, target: Path, where: str) -> None:
         rel = target.relative_to(base)
     except ValueError:
         raise SnakemoltError(f"{where}: path {target} escapes managed directory {base}.") from None
-    cur = base
+    current_path = base
     for part in rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise SnakemoltError(f"{where}: managed script path {cur} must not be a symlink.")
+        current_path = current_path / part
+        if current_path.is_symlink():
+            raise SnakemoltError(f"{where}: managed script path {current_path} must not be a symlink.")
 
 
 def _check_contained_regular(project: Project, analysis: str, abs_path: Path, where: str) -> None:
@@ -130,9 +130,11 @@ def parse_manifest(text: str, project: Project, analysis: str, where: str) -> di
     raw = yamlio.loads(text, source=where)
     if not raw:
         return {}
-    ver = raw.get("schema_version")
-    if ver != MANIFEST_SCHEMA_VERSION:
-        raise SnakemoltError(f"{where}: unsupported script manifest schema_version {ver!r} (expected {MANIFEST_SCHEMA_VERSION}).")
+    schema_version = raw.get("schema_version")
+    if schema_version != MANIFEST_SCHEMA_VERSION:
+        raise SnakemoltError(
+            f"{where}: unsupported script manifest schema_version {schema_version!r} (expected {MANIFEST_SCHEMA_VERSION})."
+        )
     if raw.get("analysis") != analysis:
         raise SnakemoltError(f"{where}: manifest is for analysis {raw.get('analysis')!r}, not {analysis!r}.")
     raw_bindings = raw.get("bindings")
@@ -141,7 +143,7 @@ def parse_manifest(text: str, project: Project, analysis: str, where: str) -> di
     if not isinstance(raw_bindings, dict):
         raise SnakemoltError(f"{where}: 'bindings' must be a mapping.")
     allowed_keys = {"path", "source_owner", "source_path", "base_sha256", "base_rule"}
-    out: dict[str, Binding] = {}
+    bindings: dict[str, Binding] = {}
     base_dir = project.scripts_dir(analysis)
     for rule, entry in raw_bindings.items():
         if not isinstance(rule, str):
@@ -165,7 +167,7 @@ def parse_manifest(text: str, project: Project, analysis: str, where: str) -> di
         base_rule = entry.get("base_rule")
         if base_rule is not None and not isinstance(base_rule, str):
             raise SnakemoltError(f"{where}: binding for {rule!r} has non-string 'base_rule'.")
-        out[rule] = Binding(
+        bindings[rule] = Binding(
             rule=rule,
             owner=analysis,
             rel_path=rel_obj.as_posix(),
@@ -175,37 +177,37 @@ def parse_manifest(text: str, project: Project, analysis: str, where: str) -> di
             base_sha256=base_sha,
             base_rule=base_rule,
         )
-    return out
+    return bindings
 
 
 def load_manifest(project: Project, analysis: str, *,
                   overlay: dict[Path, str | bytes | None] | None = None) -> dict[str, Binding]:
-    mf = project.scripts_manifest(analysis)
-    where = project.rel(mf)
-    if overlay is not None and mf in overlay:
-        val = overlay[mf]
-        if val is None:
+    manifest_path = project.scripts_manifest(analysis)
+    where = project.rel(manifest_path)
+    if overlay is not None and manifest_path in overlay:
+        overlay_value = overlay[manifest_path]
+        if overlay_value is None:
             return {}
-        text = val.decode("utf-8") if isinstance(val, bytes) else val
+        text = overlay_value.decode("utf-8") if isinstance(overlay_value, bytes) else overlay_value
         return parse_manifest(text, project, analysis, where)
-    if not os.path.lexists(mf):
+    if not os.path.lexists(manifest_path):
         return {}
-    _check_no_symlinks_under(project.analysis_scripts_dir, mf, where)
-    if not project.exact_exists(mf):
+    _check_no_symlinks_under(project.analysis_scripts_dir, manifest_path, where)
+    if not project.exact_exists(manifest_path):
         raise SnakemoltError(f"{where}: filename spelling differs from {analysis!r}.")
-    if not mf.is_file():
+    if not manifest_path.is_file():
         raise SnakemoltError(f"{where}: manifest must be a regular file.")
-    return parse_manifest(mf.read_text(), project, analysis, where)
+    return parse_manifest(manifest_path.read_text(), project, analysis, where)
 
 
 def read_binding_bytes(project: Project, binding: Binding, *,
                        overlay: dict[Path, str | bytes | None] | None = None) -> bytes:
     where = project.rel(project.scripts_manifest(binding.owner))
     if overlay is not None and binding.abs_path in overlay:
-        val = overlay[binding.abs_path]
-        if val is None:
+        overlay_value = overlay[binding.abs_path]
+        if overlay_value is None:
             raise SnakemoltError(f"{where}: managed script {project.rel(binding.abs_path)} does not exist.")
-        return val if isinstance(val, bytes) else val.encode("utf-8")
+        return overlay_value if isinstance(overlay_value, bytes) else overlay_value.encode("utf-8")
     _check_contained_regular(project, binding.owner, binding.abs_path, where)
     return binding.abs_path.read_bytes()
 
@@ -232,29 +234,37 @@ def check_supersedes_compat(override_plan: overrides.OverridePlan, bindings: dic
     """Report when an effective managed script comes from an ancestor bypassed by ``@supersedes``."""
     problems: list[str] = []
     chain = chain_analyses(resolved)
-    pos = {name: i for i, name in enumerate(chain)}
+    chain_positions = {name: index for index, name in enumerate(chain)}
     for root, binding in sorted(bindings.items()):
-        vs = override_plan.versions.get(root)
-        if not vs:
+        versions = override_plan.versions.get(root)
+        if not versions:
             continue
-        owner_pos = pos.get(binding.owner, -1)
-        by_name = {v.name: v for v in vs}
-        for v in vs:
-            if not v.supersedes or v.analysis not in pos:
+        owner_pos = chain_positions.get(binding.owner, -1)
+        by_name = {version.name: version for version in versions}
+        for version in versions:
+            if not version.supersedes or version.analysis not in chain_positions:
                 continue
-            v_pos = pos[v.analysis]
+            v_pos = chain_positions[version.analysis]
             if v_pos <= owner_pos:
                 continue  # binding was defined at or after the superseding rule
-            sup = by_name.get(v.supersedes)
-            if sup is not None and sup.analysis in pos and pos[sup.analysis] >= owner_pos:
+            superseded_version = by_name.get(version.supersedes)
+            if (
+                superseded_version is not None
+                and superseded_version.analysis in chain_positions
+                and chain_positions[superseded_version.analysis] >= owner_pos
+            ):
                 # Check whether the binding's owner is strictly above the base v extends from.
-                base_v = by_name.get(v.extends)
-                base_pos = pos[base_v.analysis] if (base_v and base_v.analysis in pos) else -1
+                base_v = by_name.get(version.extends)
+                base_pos = (
+                    chain_positions[base_v.analysis]
+                    if (base_v and base_v.analysis in chain_positions)
+                    else -1
+                )
                 if owner_pos > base_pos:
                     problems.append(
-                        f"Rule {v.name!r} supersedes {v.supersedes!r}, bypassing {binding.owner}'s "
+                        f"Rule {version.name!r} supersedes {version.supersedes!r}, bypassing {binding.owner}'s "
                         f"version of {root!r}, while still inheriting {binding.owner}'s private script "
-                        f"binding ({binding.rel_path}). Add an explicit private script in {v.analysis} "
+                        f"binding ({binding.rel_path}). Add an explicit private script in {version.analysis} "
                         f"or reconcile the override."
                     )
     return problems
@@ -264,49 +274,51 @@ def candidate_files(project: Project, resolved: Resolved) -> list[Path]:
     """Tracked manifest and managed script paths read along ``resolved``'s chain (missing included)."""
     out: list[Path] = []
     for analysis in chain_analyses(resolved):
-        mf = project.scripts_manifest(analysis)
-        out.append(mf)
-        if os.path.lexists(mf) and mf.is_file() and not mf.is_symlink():
+        manifest_path = project.scripts_manifest(analysis)
+        out.append(manifest_path)
+        if os.path.lexists(manifest_path) and manifest_path.is_file() and not manifest_path.is_symlink():
             try:
                 bindings = load_manifest(project, analysis)
             except SnakemoltError:
                 continue
-            for b in bindings.values():
-                out.append(b.abs_path)
+            for binding in bindings.values():
+                out.append(binding.abs_path)
     return out
 
 
 def managed_files_of(project: Project, analysis: str) -> tuple[list[Path], list[Path]]:
     """Return ``(managed_files, unmanaged_files)`` under ``workflow/analysis_scripts/<analysis>/``."""
-    d = project.scripts_dir(analysis)
-    if not os.path.lexists(d):
+    scripts_dir = project.scripts_dir(analysis)
+    if not os.path.lexists(scripts_dir):
         return [], []
-    if d.is_symlink():
-        raise SnakemoltError(f"{project.rel(d)} is a symlink; managed script directories must be real directories.")
-    mf = project.scripts_manifest(analysis)
+    if scripts_dir.is_symlink():
+        raise SnakemoltError(
+            f"{project.rel(scripts_dir)} is a symlink; managed script directories must be real directories."
+        )
+    manifest_path = project.scripts_manifest(analysis)
     expected: set[Path] = set()
     managed: list[Path] = []
-    if os.path.lexists(mf):
-        expected.add(mf)
-        managed.append(mf)
+    if os.path.lexists(manifest_path):
+        expected.add(manifest_path)
+        managed.append(manifest_path)
         bindings = load_manifest(project, analysis)
-        for b in bindings.values():
-            expected.add(b.abs_path)
-            if os.path.lexists(b.abs_path):
-                managed.append(b.abs_path)
+        for binding in bindings.values():
+            expected.add(binding.abs_path)
+            if os.path.lexists(binding.abs_path):
+                managed.append(binding.abs_path)
     unmanaged: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(d):
+    for dirpath, dirnames, filenames in os.walk(scripts_dir):
         base = Path(dirpath)
-        for dn in sorted(dirnames):
-            dp = base / dn
-            if dp.is_symlink():
-                unmanaged.append(dp)
-        for fn in sorted(filenames):
-            fp = base / fn
-            if fn == ".DS_Store":
+        for directory_name in sorted(dirnames):
+            directory_path = base / directory_name
+            if directory_path.is_symlink():
+                unmanaged.append(directory_path)
+        for filename in sorted(filenames):
+            file_path = base / filename
+            if filename == ".DS_Store":
                 continue
-            if fp not in expected:
-                unmanaged.append(fp)
+            if file_path not in expected:
+                unmanaged.append(file_path)
     return sorted(set(managed)), sorted(set(unmanaged))
 
 
@@ -360,21 +372,21 @@ def check_supported_script(path: Path, *, sibling_dir: Path | None = None) -> No
                     "companion files in its original directory; only standalone local scripts can be copied privately."
                 )
     elif ext == ".R":
-        for i, line in enumerate(text.splitlines(), 1):
+        for line_number, line in enumerate(text.splitlines(), 1):
             code = line.split("#", 1)[0]
             if _R_SOURCE_RE.search(code):
                 raise SnakemoltError(
-                    f"Script {path.name!r}:{i} calls source()/box::use() on a local file; "
+                    f"Script {path.name!r}:{line_number} calls source()/box::use() on a local file; "
                     "only standalone local scripts can be copied privately."
                 )
     elif ext == ".sh":
-        for i, line in enumerate(text.splitlines(), 1):
+        for line_number, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
             if _SH_SOURCE_RE.search(line):
                 raise SnakemoltError(
-                    f"Script {path.name!r}:{i} sources a helper or inspects its own directory; "
+                    f"Script {path.name!r}:{line_number} sources a helper or inspects its own directory; "
                     "only standalone local scripts can be copied privately."
                 )
 
@@ -394,7 +406,7 @@ def script_config_paths(data: bytes, ext: str) -> list[tuple[tuple[str, ...], in
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return []
-    out: list[tuple[tuple[str, ...], int]] = []
+    config_reads: list[tuple[tuple[str, ...], int]] = []
     if ext == ".py":
         try:
             tree = ast.parse(text)
@@ -409,37 +421,50 @@ def script_config_paths(data: bytes, ext: str) -> list[tuple[tuple[str, ...], in
                     and isinstance(node.value, ast.Name) and node.value.id == "snakemake"):
                 continue
             path: list[str] = []
-            cur: ast.AST = node
+            current_node: ast.AST = node
             while True:
-                par = parents.get(id(cur))
-                if (isinstance(par, ast.Subscript) and par.value is cur
-                        and isinstance(par.slice, ast.Constant) and isinstance(par.slice.value, str)):
-                    path.append(par.slice.value)
-                    cur = par
+                parent_node = parents.get(id(current_node))
+                if (
+                    isinstance(parent_node, ast.Subscript)
+                    and parent_node.value is current_node
+                    and isinstance(parent_node.slice, ast.Constant)
+                    and isinstance(parent_node.slice.value, str)
+                ):
+                    path.append(parent_node.slice.value)
+                    current_node = parent_node
                     continue
-                if isinstance(par, ast.Attribute) and par.attr == "get" and par.value is cur:
-                    call = parents.get(id(par))
-                    if (isinstance(call, ast.Call) and call.func is par and len(call.args) == 1
-                            and not call.keywords and isinstance(call.args[0], ast.Constant)
-                            and isinstance(call.args[0].value, str)):
+                if (
+                    isinstance(parent_node, ast.Attribute)
+                    and parent_node.attr == "get"
+                    and parent_node.value is current_node
+                ):
+                    call = parents.get(id(parent_node))
+                    if (
+                        isinstance(call, ast.Call)
+                        and call.func is parent_node
+                        and len(call.args) == 1
+                        and not call.keywords
+                        and isinstance(call.args[0], ast.Constant)
+                        and isinstance(call.args[0].value, str)
+                    ):
                         path.append(call.args[0].value)
                 break
             if path:
-                out.append((tuple(path), node.lineno))
+                config_reads.append((tuple(path), node.lineno))
     elif ext == ".R":
-        for i, line in enumerate(text.splitlines(), 1):
+        for line_number, line in enumerate(text.splitlines(), 1):
             code = line.split("#", 1)[0]
-            for m in _R_CONFIG_RE.finditer(code):
-                segs = [a or b for a, b in _R_CONFIG_SEG_RE.findall(m.group(1))]
+            for match in _R_CONFIG_RE.finditer(code):
+                segs = [a or b for a, b in _R_CONFIG_SEG_RE.findall(match.group(1))]
                 if segs:
-                    out.append((tuple(segs), i))
+                    config_reads.append((tuple(segs), line_number))
     elif ext == ".sh":
-        for i, line in enumerate(text.splitlines(), 1):
+        for line_number, line in enumerate(text.splitlines(), 1):
             if line.strip().startswith("#"):
                 continue
-            for m in _SH_CONFIG_RE.finditer(line):
-                out.append(((m.group(1),), i))
-    return out
+            for match in _SH_CONFIG_RE.finditer(line):
+                config_reads.append(((match.group(1),), line_number))
+    return config_reads
 
 
 # --- static shared workflow script catalog ------------------------------------------------
@@ -467,56 +492,56 @@ def _extract_exec_directive(block: str) -> tuple[str | None, str | None, str | N
     found: list[tuple[str, str, int, int]] = []
     # Find the rule body indentation (first non-empty, non-comment directive line).
     body_indent: int | None = None
-    i = 1
+    line_index = 1
     in_triple: str | None = None
-    while i < len(lines):
-        raw = lines[i]
+    while line_index < len(lines):
+        raw = lines[line_index]
         if in_triple:
             if in_triple in raw:
                 in_triple = None
-            i += 1
+            line_index += 1
             continue
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
-            i += 1
+            line_index += 1
             continue
-        ind = len(raw) - len(raw.lstrip())
-        if ind <= header_indent:
+        indent = len(raw) - len(raw.lstrip())
+        if indent <= header_indent:
             break
         if body_indent is None:
-            body_indent = ind
-        m = _EXEC_DIRECTIVE_RE.match(raw)
-        if m:
-            kind = m.group("kind")
-            rest = m.group("rest")
+            body_indent = indent
+        directive_match = _EXEC_DIRECTIVE_RE.match(raw)
+        if directive_match:
+            kind = directive_match.group("kind")
+            rest = directive_match.group("rest")
             # Strip trailing inline comment outside quotes for single-line expr.
             expr_lines = [rest.strip()] if rest.strip() else []
-            j = i + 1
-            while j < len(lines):
-                nxt = lines[j]
-                ns = nxt.strip()
-                if not ns or ns.startswith("#"):
-                    j += 1
+            next_index = line_index + 1
+            while next_index < len(lines):
+                next_line = lines[next_index]
+                stripped_next_line = next_line.strip()
+                if not stripped_next_line or stripped_next_line.startswith("#"):
+                    next_index += 1
                     continue
-                if len(nxt) - len(nxt.lstrip()) <= ind:
+                if len(next_line) - len(next_line.lstrip()) <= indent:
                     break
-                expr_lines.append(ns)
-                j += 1
-            found.append((kind, "\n".join(expr_lines), ind, i + 1))
-            i = j
+                expr_lines.append(stripped_next_line)
+                next_index += 1
+            found.append((kind, "\n".join(expr_lines), indent, line_index + 1))
+            line_index = next_index
             continue
-        for q in ('"""', "'''"):
-            if raw.count(q) % 2 == 1:
-                in_triple = q
-        i += 1
+        for quote_marker in ('"""', "'''"):
+            if raw.count(quote_marker) % 2 == 1:
+                in_triple = quote_marker
+        line_index += 1
     if not found:
         return None, None, None
-    scripts_found = [f for f in found if f[0] == "script"]
+    scripts_found = [directive for directive in found if directive[0] == "script"]
     if len(scripts_found) > 1:
         return "script", None, "defines multiple 'script:' directives"
     if scripts_found:
-        kind, expr, ind, _ = scripts_found[0]
-        if body_indent is not None and ind != body_indent:
+        kind, expr, indent, _ = scripts_found[0]
+        if body_indent is not None and indent != body_indent:
             return "script", None, "has a conditional or nested 'script:' directive"
         return kind, expr, None
     return found[0][0], found[0][1], None
@@ -563,27 +588,27 @@ def _parse_static_script_expr(expr: str, defining_rel: str) -> tuple[str | None,
 
 def _module_files_in(text: str) -> dict[str, str]:
     """Map module name -> snakefile path (relative to workflow/) from a Snakefile."""
-    out: dict[str, str] = {}
-    cur: str | None = None
+    module_files: dict[str, str] = {}
+    current_module: str | None = None
     cur_indent = 0
     for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
+        stripped_line = line.strip()
+        if not stripped_line or stripped_line.startswith("#"):
             continue
-        ind = len(line) - len(line.lstrip())
-        m = _MODULE_RE.match(line)
-        if m:
-            cur = m.group("name")
-            cur_indent = ind
+        indent = len(line) - len(line.lstrip())
+        module_match = _MODULE_RE.match(line)
+        if module_match:
+            current_module = module_match.group("name")
+            cur_indent = indent
             continue
-        if cur is not None:
-            if ind <= cur_indent:
-                cur = None
+        if current_module is not None:
+            if indent <= cur_indent:
+                current_module = None
             else:
-                sm = _SNAKEFILE_RE.search(line)
-                if sm:
-                    out[cur] = sm.group("path")
-    return out
+                snakefile_match = _SNAKEFILE_RE.search(line)
+                if snakefile_match:
+                    module_files[current_module] = snakefile_match.group("path")
+    return module_files
 
 
 def shared_rules_catalog(
@@ -602,17 +627,20 @@ def shared_rules_catalog(
     if files_map is not None:
         sources = dict(files_map)
     else:
-        wf = project.workflow_dir
-        if wf.is_dir():
-            for p in sorted(wf.rglob("*")):
-                rel_wf = p.relative_to(wf)
-                if (not p.is_file() or any(part.startswith(".") for part in rel_wf.parts)
-                        or rel_wf.parts[0] in ("profiles", "analysis_scripts")):
+        workflow_dir = project.workflow_dir
+        if workflow_dir.is_dir():
+            for source_path in sorted(workflow_dir.rglob("*")):
+                rel_wf = source_path.relative_to(workflow_dir)
+                if (
+                    not source_path.is_file()
+                    or any(part.startswith(".") for part in rel_wf.parts)
+                    or rel_wf.parts[0] in ("profiles", "analysis_scripts")
+                ):
                     continue
-                if rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and p.stem in analyses:
+                if rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and source_path.stem in analyses:
                     continue
-                if p.name == "Snakefile" or p.suffix in (".smk", ".snakefile"):
-                    sources[p.relative_to(project.root).as_posix()] = p.read_text()
+                if source_path.name == "Snakefile" or source_path.suffix in (".smk", ".snakefile"):
+                    sources[source_path.relative_to(project.root).as_posix()] = source_path.read_text()
 
     imports: list[tuple[str, str, str | None]] = []  # (module_name, base_pattern, new_pattern)
     alias: dict[str, list[str]] = {}  # module_dir_name -> module names (one directory may back several)
@@ -635,22 +663,22 @@ def shared_rules_catalog(
                         names.append(mname)
         scanned = scan_text(text, rel)
         if not is_mod:
-            for u in scanned.use_rules:
-                if u.module:
-                    imports.append((u.module, u.base, u.new))
-        for r in scanned.rules:
-            blk = overrides.block_text(text, r.line)
-            exec_kind, expr, err = _extract_exec_directive(blk)
+            for use_rule in scanned.use_rules:
+                if use_rule.module:
+                    imports.append((use_rule.module, use_rule.base, use_rule.new))
+        for rule in scanned.rules:
+            rule_block = overrides.block_text(text, rule.line)
+            exec_kind, expr, err = _extract_exec_directive(rule_block)
             s_rel, s_err = (None, err)
             if exec_kind == "script" and err is None:
                 s_rel, s_err = _parse_static_script_expr(expr or "", rel)
             info = RuleScriptInfo(
-                name=r.name,
-                local_name=r.name,
+                name=rule.name,
+                local_name=rule.name,
                 rel=rel,
-                line=r.line,
-                kind=r.kind,
-                fingerprint=overrides.fingerprint(blk),
+                line=rule.line,
+                kind=rule.kind,
+                fingerprint=overrides.fingerprint(rule_block),
                 exec_kind=exec_kind,
                 script_rel=s_rel,
                 script_error=s_err,
@@ -688,24 +716,24 @@ def shared_rules_catalog(
             mod_imports = [(b, n) for m, b, n in imports if m == mod_name]
             if not mod_imports:
                 continue
-            for r in rlist:
+            for rule in rlist:
                 for base_pat, new_pat in mod_imports:
                     if base_pat == "*":
                         if not new_pat:
-                            mapped = r.local_name
+                            mapped = rule.local_name
                         elif "*" in new_pat:
-                            mapped = new_pat.replace("*", r.local_name)
+                            mapped = new_pat.replace("*", rule.local_name)
                         else:
-                            mapped = new_pat + r.local_name
-                        register(mapped, r)
-                    elif base_pat == r.local_name:
+                            mapped = new_pat + rule.local_name
+                        register(mapped, rule)
+                    elif base_pat == rule.local_name:
                         if not new_pat:
-                            mapped = r.local_name
+                            mapped = rule.local_name
                         elif "*" in new_pat:
-                            mapped = new_pat.replace("*", r.local_name)
+                            mapped = new_pat.replace("*", rule.local_name)
                         else:
                             mapped = new_pat
-                        register(mapped, r)
+                        register(mapped, rule)
     return catalog, ambiguous
 
 
@@ -725,20 +753,26 @@ def resolve_rule_script_info(
     if root in catalog:
         return catalog[root]
     if override_plan is not None:
-        for rname, _analysis, f in override_plan.new_rules:
-            if rname == root and f.is_file():
-                text = f.read_text()
+        for rname, _analysis, rules_path in override_plan.new_rules:
+            if rname == root and rules_path.is_file():
+                text = rules_path.read_text()
                 line = override_plan.lines[rname]
-                blk = overrides.block_text(text, line)
-                exec_kind, expr, err = _extract_exec_directive(blk)
-                rel = project.rel(f)
+                rule_block = overrides.block_text(text, line)
+                exec_kind, expr, err = _extract_exec_directive(rule_block)
+                rel = project.rel(rules_path)
                 s_rel, s_err = (None, err)
                 if exec_kind == "script" and err is None:
                     s_rel, s_err = _parse_static_script_expr(expr or "", rel)
                 return RuleScriptInfo(
-                    name=rname, local_name=rname, rel=rel, line=line, kind="rule",
-                    fingerprint=overrides.fingerprint(blk), exec_kind=exec_kind,
-                    script_rel=s_rel, script_error=s_err,
+                    name=rname,
+                    local_name=rname,
+                    rel=rel,
+                    line=line,
+                    kind="rule",
+                    fingerprint=overrides.fingerprint(rule_block),
+                    exec_kind=exec_kind,
+                    script_rel=s_rel,
+                    script_error=s_err,
                 )
     raise SnakemoltError(
         f"No rule {root!r} found in the project's Snakefiles or modules "
@@ -787,18 +821,18 @@ def effective_summary(
         if info.exec_kind == "script" and info.script_rel:
             abs_p = project.root / info.script_rel
             if overlay is not None and abs_p in overlay:
-                val = overlay[abs_p]
-                if val is not None:
-                    data = val if isinstance(val, bytes) else val.encode("utf-8")
+                overlay_value = overlay[abs_p]
+                if overlay_value is not None:
+                    data = overlay_value if isinstance(overlay_value, bytes) else overlay_value.encode("utf-8")
                     out[root] = {"path": info.script_rel, "owner": "shared", "sha256": sha256_bytes(data)}
             elif abs_p.is_file() and gitutil.in_tree(project.root, abs_p):
                 out[root] = {"path": info.script_rel, "owner": "shared", "sha256": sha256_bytes(abs_p.read_bytes())}
     bindings = resolve_bindings(project, resolved, overlay=overlay)
-    for root, b in bindings.items():
+    for root, binding in bindings.items():
         out[root] = {
-            "path": project.rel(b.abs_path),
-            "owner": b.owner,
-            "sha256": b.sha256,
+            "path": project.rel(binding.abs_path),
+            "owner": binding.owner,
+            "sha256": binding.sha256,
         }
     return dict(sorted(out.items()))
 
@@ -835,8 +869,8 @@ def shared_rules_evidence(project: Project, *, files_map: dict[str, str] | None 
 
 def file_stat(path: Path) -> dict:
     """``{"mode", "mtime_ns"}`` of ``path``, so a copy keeps both (Snakemake reruns on newer script mtimes)."""
-    st = path.stat()
-    return {"mode": st.st_mode & 0o777, "mtime_ns": st.st_mtime_ns}
+    file_stat = path.stat()
+    return {"mode": file_stat.st_mode & 0o777, "mtime_ns": file_stat.st_mtime_ns}
 
 
 def freeze_script_changes(
@@ -849,35 +883,35 @@ def freeze_script_changes(
     effective = resolve_bindings(project, resolved)
     if not effective:
         return {}, [], {}
-    inherited = [b for b in effective.values() if b.owner != name]
+    inherited = [binding for binding in effective.values() if binding.owner != name]
     if not inherited:
         return {}, [], {}
     own = load_manifest(project, name)
-    entries = {r: binding_to_entry(b) for r, b in own.items()}
+    entries = {r: binding_to_entry(binding) for r, binding in own.items()}
     writes: dict[Path, str | bytes] = {}
     copied: list[str] = []
     stats: dict[Path, dict] = {}
-    for root, b in sorted(effective.items()):
-        if b.owner == name:
+    for root, binding in sorted(effective.items()):
+        if binding.owner == name:
             continue
-        data = read_binding_bytes(project, b)
-        fname = Path(b.rel_path).name
+        data = read_binding_bytes(project, binding)
+        fname = Path(binding.rel_path).name
         rel_in_dir = f"{root}/{fname}"
-        dst = project.scripts_dir(name) / rel_in_dir
-        if os.path.lexists(dst) and dst not in writes:
+        destination_path = project.scripts_dir(name) / rel_in_dir
+        if os.path.lexists(destination_path) and destination_path not in writes:
             raise SnakemoltError(
-                f"Cannot freeze {name}: destination {project.rel(dst)} already exists."
+                f"Cannot freeze {name}: destination {project.rel(destination_path)} already exists."
             )
-        writes[dst] = data
-        stats[dst] = file_stat(b.abs_path)
+        writes[destination_path] = data
+        stats[destination_path] = file_stat(binding.abs_path)
         entries[root] = {
             "path": rel_in_dir,
-            "source_owner": b.owner,
-            "source_path": project.rel(b.abs_path),
+            "source_owner": binding.owner,
+            "source_path": project.rel(binding.abs_path),
             "base_sha256": sha256_bytes(data),
-            **({"base_rule": b.base_rule} if b.base_rule else {}),
+            **({"base_rule": binding.base_rule} if binding.base_rule else {}),
         }
-        copied.append(project.rel(b.abs_path))
+        copied.append(project.rel(binding.abs_path))
     writes[project.scripts_manifest(name)] = dump_manifest(name, entries)
     return writes, copied, stats
 
@@ -891,8 +925,8 @@ def check_analysis_scripts(project: Project, name: str, resolved: Resolved,
     except SnakemoltError as e:
         return [str(e)]
     errors.extend(check_supersedes_compat(override_plan, effective, resolved))
-    for root, b in sorted(effective.items()):
-        if b.owner != name:
+    for root, binding in sorted(effective.items()):
+        if binding.owner != name:
             continue
         try:
             info = resolve_rule_script_info(project, root, override_plan=override_plan)
@@ -903,18 +937,18 @@ def check_analysis_scripts(project: Project, name: str, resolved: Resolved,
             errors.append(f"script binding for {root!r}: rule uses {info.exec_kind or 'no directive'!r}, not 'script:'.")
         elif info.script_error or not info.script_rel:
             errors.append(f"script binding for {root!r}: {info.script_error}.")
-        elif Path(info.script_rel).suffix != b.abs_path.suffix:
+        elif Path(info.script_rel).suffix != binding.abs_path.suffix:
             errors.append(
-                f"script binding for {root!r}: extension {b.abs_path.suffix!r} does not match "
+                f"script binding for {root!r}: extension {binding.abs_path.suffix!r} does not match "
                 f"rule script extension {Path(info.script_rel).suffix!r}."
             )
         else:
             # The copy runs from its private directory: dependencies on files next to the
             # original script (added while editing the copy) would break at run time.
             try:
-                check_supported_script(b.abs_path, sibling_dir=(project.root / info.script_rel).parent)
+                check_supported_script(binding.abs_path, sibling_dir=(project.root / info.script_rel).parent)
             except SnakemoltError as e:
-                errors.append(f"script binding for {root!r} ({project.rel(b.abs_path)}): {e}")
+                errors.append(f"script binding for {root!r} ({project.rel(binding.abs_path)}): {e}")
     return errors
 
 
@@ -957,22 +991,22 @@ def apply_to_workflow(ctx) -> tuple[dict[str, Binding], dict[str, dict]]:
     project: Project = ctx.project
     resolved: Resolved = ctx.resolved
     oplan: overrides.OverridePlan = ctx.override_plan
-    wf = ctx.workflow
+    workflow = ctx.workflow
 
     bindings = resolve_bindings(project, resolved)
     compat_errs = check_supersedes_compat(oplan, bindings, resolved)
     if compat_errs:
         raise SnakemoltError("\n".join(["Private script bindings cannot be used:", *("  " + e for e in compat_errs)]))
 
-    registry = getattr(wf, "_rules", None)
+    registry = getattr(workflow, "_rules", None)
     if bindings and registry is None:
         raise SnakemoltError("This Snakemake version does not expose '_rules', required for private script bindings.")
 
     effective: dict[str, dict] = {}
     for root, binding in sorted(bindings.items()):
-        vs = oplan.versions.get(root, [])
-        candidates = [v.name for v in reversed(vs)] + [root]
-        active_name = next((n for n in candidates if n in registry), None)
+        versions = oplan.versions.get(root, [])
+        candidates = [version.name for version in reversed(versions)] + [root]
+        active_name = next((rule_name for rule_name in candidates if rule_name in registry), None)
         if active_name is None:
             raise SnakemoltError(
                 f"Private script binding for rule {root!r} (owned by {binding.owner}) does not match "
@@ -997,14 +1031,16 @@ def apply_to_workflow(ctx) -> tuple[dict[str, Binding], dict[str, dict]]:
             )
         bound_abs = str(binding.abs_path.resolve())
         orig_fn = getattr(rule, "run_func", None)
-        cfg = (getattr(orig_fn, "__globals__", None) or getattr(rule, "module_globals", None) or {}).get("config", ctx.config)
-        runner = _make_script_runner(bound_abs, cfg)
+        rule_config = (
+            getattr(orig_fn, "__globals__", None) or getattr(rule, "module_globals", None) or {}
+        ).get("config", ctx.config)
+        runner = _make_script_runner(bound_abs, rule_config)
         rule.script = bound_abs
         rule.run_func = runner
-        ri = getattr(rule, "ruleinfo", None)
-        if ri is not None:
-            ri.script = bound_abs
-            ri.func = runner
+        rule_info = getattr(rule, "ruleinfo", None)
+        if rule_info is not None:
+            rule_info.script = bound_abs
+            rule_info.func = runner
         effective[root] = {
             "path": project.rel(binding.abs_path),
             "owner": binding.owner,
@@ -1012,7 +1048,7 @@ def apply_to_workflow(ctx) -> tuple[dict[str, Binding], dict[str, dict]]:
         }
 
     # Also capture static local shared scripts for active rules without a managed binding.
-    for rule in getattr(wf, "rules", ()) or ():
+    for rule in getattr(workflow, "rules", ()) or ():
         root = oplan.root_of(rule.name)
         if root in effective:
             continue

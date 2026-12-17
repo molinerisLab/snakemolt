@@ -32,44 +32,48 @@ def _pins_in_environment(text: str) -> dict[str, str]:
     snakemolt installed from Git at a version tag: ``snakemolt @ git+<url>@vX``."""
     found = {}
     for name, key in (("snakemake-minimal", "snakemake"), ("snakemake", "snakemake"), ("snakemolt", "snakemolt")):
-        m = re.search(rf"^\s*-\s*{re.escape(name)}\s*==\s*([^\s#]+)", text, re.M)
-        if m and key not in found:
-            found[key] = m.group(1)
-    m = re.search(r"""^\s*-\s*["']?snakemolt\s*@\s*git\+\S+?@v?([0-9][^\s"'#@]*)""", text, re.M)
-    if m and "snakemolt" not in found:
-        found["snakemolt"] = m.group(1)
+        match = re.search(rf"^\s*-\s*{re.escape(name)}\s*==\s*([^\s#]+)", text, re.M)
+        if match and key not in found:
+            found[key] = match.group(1)
+    match = re.search(r"""^\s*-\s*["']?snakemolt\s*@\s*git\+\S+?@v?([0-9][^\s"'#@]*)""", text, re.M)
+    if match and "snakemolt" not in found:
+        found["snakemolt"] = match.group(1)
     return found
 
 
 def check_settings(project: Project) -> list[Problem]:
-    out: list[Problem] = []
+    problems_found: list[Problem] = []
     where = project.rel(project.settings_file)
     try:
         settings = project.settings()
     except Exception as e:  # tomllib error
         return [Problem(where, f"cannot be read: {e}")]
-    pins = {k: (settings.get(k) or {}).get("version") for k in ("snakemolt", "snakemake")}
-    for k, v in pins.items():
-        if not v:
-            out.append(Problem(where, f"[{k}] version is not set."))
-    env = project.root / "environment.yaml"
-    if not env.is_file():
-        out.append(Problem("environment.yaml", "is missing; it pins the versions that run the project.", "warning"))
+    pins = {package: (settings.get(package) or {}).get("version") for package in ("snakemolt", "snakemake")}
+    for package, pinned_version in pins.items():
+        if not pinned_version:
+            problems_found.append(Problem(where, f"[{package}] version is not set."))
+    environment_file = project.root / "environment.yaml"
+    if not environment_file.is_file():
+        problems_found.append(
+            Problem("environment.yaml", "is missing; it pins the versions that run the project.", "warning")
+        )
     else:
-        env_pins = _pins_in_environment(env.read_text())
-        for k, v in pins.items():
-            if v and env_pins.get(k) != v:
-                out.append(Problem(
-                    "environment.yaml",
-                    f"pins {k} {env_pins.get(k) or '(nothing)'} but {where} pins {v}; keep them equal.",
-                ))
+        env_pins = _pins_in_environment(environment_file.read_text())
+        for package, pinned_version in pins.items():
+            if pinned_version and env_pins.get(package) != pinned_version:
+                problems_found.append(
+                    Problem(
+                        "environment.yaml",
+                        f"pins {package} {env_pins.get(package) or '(nothing)'} but {where} pins {pinned_version}; keep them equal.",
+                    )
+                )
     from .layer import check_versions
 
     try:
         check_versions(project)
     except SnakemoltError as e:
-        out.append(Problem("environment", str(e)))
-    return out
+        problems_found.append(Problem("environment", str(e)))
+    return problems_found
 
 
 def check_defaults(project: Project, composed: dict) -> list[Problem]:
@@ -80,7 +84,7 @@ def check_defaults(project: Project, composed: dict) -> list[Problem]:
     try:
         defaults = yamlio.load(project.defaults_file)
         validate_config_values(defaults, where)
-        return [Problem(where, p) for p in schema.problems(defaults, composed)]
+        return [Problem(where, message) for message in schema.problems(defaults, composed)]
     except SnakemoltError as e:
         return [Problem(where, str(e))]
 
@@ -89,36 +93,38 @@ def check_analysis(project: Project, name: str, composed: dict | None, defaults:
     where = f"analysis {name}"
     try:
         check_name(name)
-        own = read_analysis(project, name)
-        res = resolve(project, name)
+        analysis_file = read_analysis(project, name)
+        resolved = resolve(project, name)
     except SnakemoltError as e:
         return [Problem(where, str(e))]
-    out: list[Problem] = []
+    problems_found: list[Problem] = []
     if composed is not None:
         try:
-            out += [Problem(where, p) for p in schema.problems(res.config, composed, defaults)]
+            problems_found += [
+                Problem(where, message) for message in schema.problems(resolved.config, composed, defaults)
+            ]
         except SnakemoltError as e:
-            out.append(Problem("schema", str(e)))
+            problems_found.append(Problem("schema", str(e)))
     # Check links once per path in check_ignored, even when resolution fails.
-    plan = overrides.analyze(overrides.chain_files(project, res), project=project)
-    out += [Problem(where, p) for p in plan.problems]
+    plan = overrides.analyze(overrides.chain_files(project, resolved), project=project)
+    problems_found += [Problem(where, message) for message in plan.problems]
     rules = project.rules_file(name)
     if rules.is_file():
         text = rules.read_text()
-        starts = sum(l.startswith(overrides.FROZEN_BLOCK_START) for l in text.splitlines())
-        ends = sum(l.startswith(overrides.FROZEN_BLOCK_END) for l in text.splitlines())
+        starts = sum(line.startswith(overrides.FROZEN_BLOCK_START) for line in text.splitlines())
+        ends = sum(line.startswith(overrides.FROZEN_BLOCK_END) for line in text.splitlines())
         if starts != ends:
-            out.append(Problem(project.rel(rules), f"{starts} copied-block start(s) but {ends} end(s)."))
-    out += check_lineage(project, name, own)
-    out += [Problem(where, e) for e in scripts.check_analysis_scripts(project, name, res, plan)]
-    return out
+            problems_found.append(Problem(project.rel(rules), f"{starts} copied-block start(s) but {ends} end(s)."))
+    problems_found += check_lineage(project, name, analysis_file)
+    problems_found += [Problem(where, e) for e in scripts.check_analysis_scripts(project, name, resolved, plan)]
+    return problems_found
 
 
 def check_lineage(project: Project, name: str, own) -> list[Problem]:
     from . import lineage
 
-    lf = project.lineage_file(name)
-    where = project.rel(lf)
+    lineage_path = project.lineage_file(name)
+    where = project.rel(lineage_path)
     try:
         data = lineage.load(project, name)
     except SnakemoltError as e:
@@ -132,24 +138,28 @@ def check_lineage(project: Project, name: str, own) -> list[Problem]:
                 "warning",
             )]
         return []
-    out = []
+    problems_found = []
     if data.get("analysis") != name:
-        out.append(Problem(where, f"is about analysis {data.get('analysis')!r}, not {name!r}."))
+        problems_found.append(Problem(where, f"is about analysis {data.get('analysis')!r}, not {name!r}."))
     derived_from = (data.get("derived") or {}).get("parent")
     if own.frozen:
         if derived_from and own.frozen_from != derived_from:
-            out.append(Problem(
-                f"analysis {name}",
-                f"is frozen from {own.frozen_from!r}, but {where} says it was derived from {derived_from!r}.",
-            ))
+            problems_found.append(
+                Problem(
+                    f"analysis {name}",
+                    f"is frozen from {own.frozen_from!r}, but {where} says it was derived from {derived_from!r}.",
+                )
+            )
     elif own.parent != derived_from:
         now = f"parent {own.parent!r}" if own.parent else "no parent"
-        out.append(Problem(
-            f"analysis {name}",
-            f"has {now}, but {where} says it was derived from {derived_from!r} "
-            "(re-parenting is not supported; restore 'parent:').",
-        ))
-    return out
+        problems_found.append(
+            Problem(
+                f"analysis {name}",
+                f"has {now}, but {where} says it was derived from {derived_from!r} "
+                "(re-parenting is not supported; restore 'parent:').",
+            )
+        )
+    return problems_found
 
 
 def check_workdirs(project: Project, analyses: list[str]) -> list[Problem]:
@@ -199,9 +209,13 @@ def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]
     if not project.lineage_dir.is_dir():
         return []
     return [
-        Problem(project.rel(f), f"belongs to no analysis (config/{f.stem}.yaml does not exist).", "warning")
-        for f in sorted(project.lineage_dir.glob("*.yaml"))
-        if f.stem not in analyses
+        Problem(
+            project.rel(lineage_path),
+            f"belongs to no analysis (config/{lineage_path.stem}.yaml does not exist).",
+            "warning",
+        )
+        for lineage_path in sorted(project.lineage_dir.glob("*.yaml"))
+        if lineage_path.stem not in analyses
     ]
 
 
@@ -213,21 +227,33 @@ def check_orphan_scripts(project: Project, analyses: list[str]) -> list[Problem]
         return [Problem(project.rel(base), "is a symlink; workflow/analysis_scripts must be a real directory.")]
     if not base.is_dir():
         return []
-    out: list[Problem] = []
-    for d in sorted(base.iterdir()):
-        if d.name.startswith("."):
+    problems_found: list[Problem] = []
+    for scripts_dir in sorted(base.iterdir()):
+        if scripts_dir.name.startswith("."):
             continue
-        if d.name not in analyses:
-            out.append(Problem(project.rel(d), f"belongs to no analysis (config/{d.name}.yaml does not exist).", "warning"))
+        if scripts_dir.name not in analyses:
+            problems_found.append(
+                Problem(
+                    project.rel(scripts_dir),
+                    f"belongs to no analysis (config/{scripts_dir.name}.yaml does not exist).",
+                    "warning",
+                )
+            )
             continue
         try:
-            _managed, unmanaged = scripts.managed_files_of(project, d.name)
+            _managed, unmanaged = scripts.managed_files_of(project, scripts_dir.name)
         except SnakemoltError as e:
-            out.append(Problem(project.rel(d), str(e)))
+            problems_found.append(Problem(project.rel(scripts_dir), str(e)))
             continue
-        for u in unmanaged:
-            out.append(Problem(project.rel(u), "is not listed in manifest.yaml (unmanaged file under analysis_scripts).", "warning"))
-    return out
+        for unmanaged_path in unmanaged:
+            problems_found.append(
+                Problem(
+                    project.rel(unmanaged_path),
+                    "is not listed in manifest.yaml (unmanaged file under analysis_scripts).",
+                    "warning",
+                )
+            )
+    return problems_found
 
 
 def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
@@ -241,71 +267,83 @@ def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
             managed, _unmanaged = scripts.managed_files_of(project, name)
             files += managed
         except SnakemoltError:
-            mf = project.scripts_manifest(name)
-            if os.path.lexists(mf):
-                files.append(mf)
-    present = [f for f in files if f.exists() or f.is_symlink()]
-    out: list[Problem] = []
+            manifest_path = project.scripts_manifest(name)
+            if os.path.lexists(manifest_path):
+                files.append(manifest_path)
+    present = [tracked_path for tracked_path in files if tracked_path.exists() or tracked_path.is_symlink()]
+    problems_found: list[Problem] = []
     if not gitutil.is_repo(project.root):
-        for f in present:
-            if f.is_symlink() and not f.exists():
-                rel = project.rel(f)
-                out.append(Problem(
-                    rel,
-                    f"is a broken symlink (points to {os.readlink(f)!r}, which does not exist).",
-                ))
-        return out
+        for tracked_path in present:
+            if tracked_path.is_symlink() and not tracked_path.exists():
+                rel = project.rel(tracked_path)
+                problems_found.append(
+                    Problem(
+                        rel,
+                        f"is a broken symlink (points to {os.readlink(tracked_path)!r}, which does not exist).",
+                    )
+                )
+        return problems_found
     try:
         for path, kind, detail in gitutil.link_problems(project.root, present):
             if kind == "broken":
-                out.append(Problem(
-                    path,
-                    f"is a broken symlink (points to {detail!r}, which does not exist)."
-                    if detail else "is a broken symlink.",
-                ))
+                problems_found.append(
+                    Problem(
+                        path,
+                        f"is a broken symlink (points to {detail!r}, which does not exist)."
+                        if detail
+                        else "is a broken symlink.",
+                    )
+                )
             elif kind == "loop":
-                out.append(Problem(path, "is a symlink loop."))
+                problems_found.append(Problem(path, "is a symlink loop."))
             elif kind == "outside":
-                out.append(Problem(
-                    path,
-                    f"is a symlink pointing outside the Git repository ({detail}), so a clone of the "
-                    "project cannot read it.",
-                ))
+                problems_found.append(
+                    Problem(
+                        path,
+                        f"is a symlink pointing outside the Git repository ({detail}), so a clone of the "
+                        "project cannot read it.",
+                    )
+                )
         hidden = gitutil.ignored(project.root, present, follow_links=True)
     except SnakemoltError as e:
-        out.append(Problem("git", f"could not ask Git which files it ignores: {e}", "warning"))
-        return out
-    out += [Problem(path, f"is ignored by Git ({rule}), so no commit contains it: a clone of the "
-                    "project runs differently. Change the ignore rule and commit the file.")
-            for path, rule in hidden]
-    return out
+        problems_found.append(Problem("git", f"could not ask Git which files it ignores: {e}", "warning"))
+        return problems_found
+    problems_found += [
+        Problem(
+            path,
+            f"is ignored by Git ({rule}), so no commit contains it: a clone of the "
+            "project runs differently. Change the ignore rule and commit the file.",
+        )
+        for path, rule in hidden
+    ]
+    return problems_found
 
 
 def check(project: Project) -> list[Problem]:
-    out = check_settings(project)
+    problems_found = check_settings(project)
     composed = None
     try:
         composed = schema.compose(project)
     except SnakemoltError as e:
-        out.append(Problem("schema", str(e)))
+        problems_found.append(Problem("schema", str(e)))
     if composed is not None:
-        out += check_defaults(project, composed)
+        problems_found += check_defaults(project, composed)
     try:
         defaults = yamlio.load(project.defaults_file) if project.defaults_file.is_file() else {}
     except SnakemoltError:
         defaults = {}
     analyses = project.analyses()
     for name in analyses:
-        out += check_analysis(project, name, composed, defaults)
-    out += check_orphan_lineage(project, analyses)
-    out += check_orphan_scripts(project, analyses)
-    out += check_workdirs(project, analyses)
-    out += check_ignored(project, analyses)
-    return out
+        problems_found += check_analysis(project, name, composed, defaults)
+    problems_found += check_orphan_lineage(project, analyses)
+    problems_found += check_orphan_scripts(project, analyses)
+    problems_found += check_workdirs(project, analyses)
+    problems_found += check_ignored(project, analyses)
+    return problems_found
 
 
 def errors(problems: list[Problem]) -> list[Problem]:
-    return [p for p in problems if p.level == "error"]
+    return [problem for problem in problems if problem.level == "error"]
 
 
 __all__ = ["Problem", "check", "errors"]

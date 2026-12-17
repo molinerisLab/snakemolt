@@ -64,24 +64,24 @@ def rmtree(path: Path) -> None:
 
 def running_analyses(project: Project, names) -> list[str]:
     busy = []
-    for n in names:
-        locks = project.workdir(n) / ".snakemake" / "locks"
+    for analysis_name in names:
+        locks = project.workdir(analysis_name) / ".snakemake" / "locks"
         if locks.is_dir() and any(locks.iterdir()):
-            busy.append(n)
+            busy.append(analysis_name)
     return busy
 
 
 def file_digest(path: Path) -> str | None:
     """Stable identity of ``path`` on disk, or None when absent (without following a final symlink)."""
-    p = Path(path)
-    if not os.path.lexists(p):
+    file_path = Path(path)
+    if not os.path.lexists(file_path):
         return None
-    if p.is_symlink():
-        return "symlink:" + hashlib.sha256(os.fsencode(os.readlink(p))).hexdigest()
-    if p.is_dir():
+    if file_path.is_symlink():
+        return "symlink:" + hashlib.sha256(os.fsencode(os.readlink(file_path))).hexdigest()
+    if file_path.is_dir():
         return "dir"
-    with p.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    with file_path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class Transaction:
@@ -117,10 +117,10 @@ class Transaction:
         except BlockingIOError:
             self._lock_fd.close()
             raise SnakemoltError("Another snakemolt command is running in this project.") from None
-        for op in recover(self.project):
+        for operation in recover(self.project):
             import sys
 
-            print(f"snakemolt: rolled back the unfinished operation '{op}'.", file=sys.stderr)
+            print(f"snakemolt: rolled back the unfinished operation '{operation}'.", file=sys.stderr)
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -153,7 +153,7 @@ class Transaction:
         # missing paths too: an uncommitted deletion of a tracked file is a change
         dirty = gitutil.dirty_paths(self.project.root, list(paths), follow_links=follow_links)
         if dirty:
-            listing = "\n".join(f"  {d}" for d in dirty)
+            listing = "\n".join(f"  {dirty_path}" for dirty_path in dirty)
             raise SnakemoltError(
                 f"'{self.operation}' reads or writes files with uncommitted changes:\n{listing}\n"
                 f"Commit them first ({why})."
@@ -162,9 +162,13 @@ class Transaction:
     def require_committed(self, paths, why: str) -> None:
         """Every path is in the last commit with exactly its current content."""
         self.require_repo()
-        missing = [self.project.rel(p) for p in paths if not gitutil.is_committed(self.project.root, p)]
+        missing = [
+            self.project.rel(file_path)
+            for file_path in paths
+            if not gitutil.is_committed(self.project.root, file_path)
+        ]
         if missing:
-            listing = "\n".join(f"  {m}" for m in missing)
+            listing = "\n".join(f"  {missing_path}" for missing_path in missing)
             raise SnakemoltError(
                 f"'{self.operation}' needs files whose current content is not committed (Git may "
                 f"ignore them, or be told to overlook their changes):\n{listing}\nCommit them first ({why})."
@@ -175,7 +179,7 @@ class Transaction:
         if busy:
             raise SnakemoltError(
                 "Snakemake holds a lock in "
-                + ", ".join(f"results/{b}" for b in busy)
+                + ", ".join(f"results/{analysis_name}" for analysis_name in busy)
                 + ": a run is in progress or was killed. If no run is active, run "
                 "'snakemake --unlock' in that directory, then retry."
             )
@@ -184,17 +188,17 @@ class Transaction:
     def write(self, path: Path, text: str | bytes, *, mode: int | None = None,
               mtime_ns: int | None = None) -> None:
         """Plan a write; ``mtime_ns`` keeps a copied file's timestamp (Snakemake compares script mtimes)."""
-        p = Path(path)
-        self.writes[p] = text
+        target_path = Path(path)
+        self.writes[target_path] = text
         if mode is not None:
-            self.modes[p] = mode
+            self.modes[target_path] = mode
         if mtime_ns is not None:
-            self.mtimes[p] = mtime_ns
+            self.mtimes[target_path] = mtime_ns
 
     def delete(self, path: Path) -> None:
-        p = Path(path)
-        if p not in self.deletes:
-            self.deletes.append(p)
+        target_path = Path(path)
+        if target_path not in self.deletes:
+            self.deletes.append(target_path)
 
     def prune_empty_dirs(self, start: Path, stop_at: Path) -> None:
         """Remove empty directories from ``start`` upward, stopping at (and including) ``stop_at``."""
@@ -219,17 +223,17 @@ class Transaction:
     # --- journal ----------------------------------------------------------------------
     def _plan(self, state: str, created_dirs: list[str] | None = None) -> dict:
         root = self.project.root
-        rel = lambda p: str(Path(p).relative_to(root))  # noqa: E731
+        rel = lambda file_path: str(Path(file_path).relative_to(root))  # noqa: E731
         return {
             "id": self.id,
             "operation": self.operation,
             "state": state,
-            "create": [rel(p) for p in self.writes if not os.path.lexists(p)],
-            "modify": [rel(p) for p in self.writes if os.path.lexists(p)],
-            "delete": [rel(p) for p in self.deletes if os.path.lexists(p)],
+            "create": [rel(file_path) for file_path in self.writes if not os.path.lexists(file_path)],
+            "modify": [rel(file_path) for file_path in self.writes if os.path.lexists(file_path)],
+            "delete": [rel(file_path) for file_path in self.deletes if os.path.lexists(file_path)],
             "created_dirs": list(created_dirs or []),
-            "stages": [[rel(s), rel(f)] for s, f in self.stages],
-            "trash": [[rel(o), rel(t)] for o, t in self.trash],
+            "stages": [[rel(stage_path), rel(final_path)] for stage_path, final_path in self.stages],
+            "trash": [[rel(original_path), rel(trash_path)] for original_path, trash_path in self.trash],
         }
 
     def _write_journal(self, state: str, plan: dict | None = None) -> dict:
@@ -244,7 +248,7 @@ class Transaction:
     # --- apply / rollback -------------------------------------------------------------
     def _refuse_ignored(self) -> None:
         """Snakemolt's files belong in Git: refuse to create one that Git would ignore."""
-        new = [p for p in self.writes if not os.path.lexists(p)]
+        new = [file_path for file_path in self.writes if not os.path.lexists(file_path)]
         hidden = gitutil.ignored(self.project.root, new)
         if hidden:
             listing = "\n".join(f"  {path} (ignored by {rule})" for path, rule in hidden)
@@ -267,10 +271,10 @@ class Transaction:
             )
 
     def _verify_expected(self) -> None:
-        for p, expected in self.expected_digests.items():
-            if file_digest(p) != expected:
+        for file_path, expected in self.expected_digests.items():
+            if file_digest(file_path) != expected:
                 raise SnakemoltError(
-                    f"'{self.operation}' aborted because {self.project.rel(p)} changed after planning; retry."
+                    f"'{self.operation}' aborted because {self.project.rel(file_path)} changed after planning; retry."
                 )
 
     def _apply(self) -> None:
@@ -279,7 +283,7 @@ class Transaction:
         if overlap:
             raise SnakemoltError(
                 f"'{self.operation}' scheduled both write and delete for "
-                + ", ".join(self.project.rel(p) for p in sorted(overlap))
+                + ", ".join(self.project.rel(file_path) for file_path in sorted(overlap))
             )
         self._refuse_ignored()
         self._refuse_flagged()
@@ -288,14 +292,14 @@ class Transaction:
         seen_dirs: set[Path] = set()
         for path in self.writes:
             missing: list[Path] = []
-            cur = path.parent
-            while cur != root and root in cur.parents and not os.path.lexists(cur):
-                if cur not in seen_dirs:
-                    missing.append(cur)
-                    seen_dirs.add(cur)
-                cur = cur.parent
-            for d in reversed(missing):
-                created_dirs.append(str(d.relative_to(root)))
+            current_dir = path.parent
+            while current_dir != root and root in current_dir.parents and not os.path.lexists(current_dir):
+                if current_dir not in seen_dirs:
+                    missing.append(current_dir)
+                    seen_dirs.add(current_dir)
+                current_dir = current_dir.parent
+            for directory in reversed(missing):
+                created_dirs.append(str(directory.relative_to(root)))
         plan = self._write_journal("preparing", self._plan("preparing", created_dirs))
         backup = self.journal / "backup"
         for rel in plan["modify"] + plan["delete"]:
@@ -333,20 +337,20 @@ class Transaction:
                 self.touched.append(path)
                 fault(f"after-delete:{path.relative_to(root)}")
         for start, stop in self.prune_roots:
-            cur = start
-            while cur == stop or stop in cur.parents:
-                if cur.is_dir() and not cur.is_symlink():
+            current_dir = start
+            while current_dir == stop or stop in current_dir.parents:
+                if current_dir.is_dir() and not current_dir.is_symlink():
                     try:
-                        if any(cur.iterdir()):
+                        if any(current_dir.iterdir()):
                             break
-                        cur.rmdir()
+                        current_dir.rmdir()
                     except OSError:
                         break
                 else:
                     break
-                if cur == stop:
+                if current_dir == stop:
                     break
-                cur = cur.parent
+                current_dir = current_dir.parent
         fault("before-move")
         for orig, trash in self.trash:
             os.rename(orig, trash)
@@ -385,12 +389,12 @@ def rollback(project: Project, journal: Path) -> None:
         shutil.rmtree(journal, ignore_errors=True)
         return
     for rel in plan.get("create", []):
-        p = root / rel
-        if os.path.lexists(p):
-            p.unlink()
+        file_path = root / rel
+        if os.path.lexists(file_path):
+            file_path.unlink()
     for rel in plan.get("create", []) + plan.get("modify", []):  # a write interrupted before its rename
-        p = root / rel
-        for tmp in p.parent.glob(p.name + ".snakemolt-*.tmp") if p.parent.exists() else []:
+        file_path = root / rel
+        for tmp in file_path.parent.glob(file_path.name + ".snakemolt-*.tmp") if file_path.parent.exists() else []:
             tmp.unlink()
     backup = journal / "backup"
     for rel in plan.get("modify", []) + plan.get("delete", []):
@@ -407,19 +411,19 @@ def rollback(project: Project, journal: Path) -> None:
                 shutil.copy2(src, tmp)
             os.replace(tmp, dst)
     for stage, final in plan.get("stages", []):
-        s, f = root / stage, root / final
-        if f.exists() and not s.exists():
-            os.rename(f, s)
-        rmtree(s)
+        stage_path, final_path = root / stage, root / final
+        if final_path.exists() and not stage_path.exists():
+            os.rename(final_path, stage_path)
+        rmtree(stage_path)
     for orig, trash in plan.get("trash", []):
-        o, t = root / orig, root / trash
-        if t.exists() and not o.exists():
-            os.rename(t, o)
+        original_path, trash_path = root / orig, root / trash
+        if trash_path.exists() and not original_path.exists():
+            os.rename(trash_path, original_path)
     for rel in reversed(plan.get("created_dirs", [])):
-        d = root / rel
-        if d.is_dir() and not d.is_symlink():
+        directory = root / rel
+        if directory.is_dir() and not directory.is_symlink():
             try:
-                d.rmdir()
+                directory.rmdir()
             except OSError:
                 pass
     shutil.rmtree(journal, ignore_errors=True)
@@ -427,14 +431,14 @@ def rollback(project: Project, journal: Path) -> None:
 
 def recover(project: Project) -> list[str]:
     """Roll back operations left unfinished by a crash. Returns their descriptions."""
-    jr = project.state_dir / "journal"
+    journal_root = project.state_dir / "journal"
     done = []
-    if jr.is_dir():
-        for j in sorted(jr.iterdir()):
-            if (j / "plan.json").is_file():
-                op = json.loads((j / "plan.json").read_text()).get("operation", "?")
-                rollback(project, j)
-                done.append(op)
+    if journal_root.is_dir():
+        for journal in sorted(journal_root.iterdir()):
+            if (journal / "plan.json").is_file():
+                operation = json.loads((journal / "plan.json").read_text()).get("operation", "?")
+                rollback(project, journal)
+                done.append(operation)
             else:
-                shutil.rmtree(j, ignore_errors=True)
+                shutil.rmtree(journal, ignore_errors=True)
     return done

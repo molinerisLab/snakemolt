@@ -13,15 +13,15 @@ from .errors import SnakemoltError
 from .project import Project
 
 
-def _project(args) -> Project:
+def _find_project(args) -> Project:
     return Project.find(getattr(args, "project", None))
 
 
-def _report(project: Project | None, outcome) -> None:
+def _print_outcome(project: Project | None, outcome) -> None:
     print(outcome.message)
-    for n in outcome.notes:
-        print(n)
-    if project is not None and any(Path(c).suffix == ".smk" for c in outcome.changed):
+    for note in outcome.notes:
+        print(note)
+    if project is not None and any(Path(changed_path).suffix == ".smk" for changed_path in outcome.changed):
         from .docs import check as docs_check
 
         try:
@@ -31,9 +31,9 @@ def _report(project: Project | None, outcome) -> None:
         except Exception:
             pass
     if project is not None:
-        s = outcome.suggestion(project)
-        if s:
-            print(f"\nSuggested commit (snakemolt never commits):\n  {s}")
+        commit_suggestion = outcome.suggestion(project)
+        if commit_suggestion:
+            print(f"\nSuggested commit (snakemolt never commits):\n  {commit_suggestion}")
 
 
 # --- commands --------------------------------------------------------------------------
@@ -42,10 +42,10 @@ def _report(project: Project | None, outcome) -> None:
 def cmd_init(args):
     from .lifecycle import init
 
-    out = init(Path(args.directory), example=args.example, name=args.name)
-    print(out.message)
-    for n in out.notes:
-        print(n)
+    outcome = init(Path(args.directory), example=args.example, name=args.name)
+    print(outcome.message)
+    for note in outcome.notes:
+        print(note)
     print(f"\nNext:\n  cd {args.directory}\n  git add -A && git commit -m 'Snakemolt project skeleton'")
     print("  snakemolt new <analysis>")
 
@@ -53,8 +53,8 @@ def cmd_init(args):
 def cmd_new(args):
     from .lifecycle import new
 
-    p = _project(args)
-    _report(p, new(p, args.name))
+    project = _find_project(args)
+    _print_outcome(project, new(project, args.name))
 
 
 def _resolve_reuse_source(args, project: Project) -> Project | None:
@@ -81,9 +81,9 @@ def _resolve_reuse_source(args, project: Project) -> Project | None:
 def cmd_restore(args):
     from .lifecycle import restore
 
-    project = _project(args)
+    project = _find_project(args)
     source = _resolve_reuse_source(args, project)
-    _report(
+    _print_outcome(
         project,
         restore(
             project, args.analyses or None, method=args.method, source_project=source, dry_run=args.dry_run
@@ -96,14 +96,14 @@ def cmd_derive(args):
     from .naming import check_name
     from .reuse import make_reuse, report
 
-    project = _project(args)
+    project = _find_project(args)
     if args.worktree:
         from .variants import derive_worktree
 
         if args.source is not None or args.method == "hardlink":
             raise SnakemoltError("--worktree seeds from the parent using --reuse-results or --copy only.")
         destination, outcome = derive_worktree(project, args.parent, args.child, args.method, args.dry_run)
-        _report(destination, outcome)
+        _print_outcome(destination, outcome)
         return
     source = _resolve_reuse_source(args, project)
     if args.dry_run:
@@ -112,10 +112,10 @@ def cmd_derive(args):
         print(report(project, args.parent, args.method, source, args.child))
         return
     reuse = make_reuse(args.method, source) if args.method else None
-    _report(project, derive(project, args.parent, args.child, reuse=reuse))
+    _print_outcome(project, derive(project, args.parent, args.child, reuse=reuse))
 
 
-_SHORT_BOOL_FLAGS = frozenset("fFklnptaDSv")
+_SNAKEMAKE_SHORT_BOOLEAN_FLAGS = frozenset("fFklnptaDSv")
 
 
 def _check_run_args(extra: list[str]) -> None:
@@ -123,29 +123,29 @@ def _check_run_args(extra: list[str]) -> None:
     for arg in extra:
         if arg == "--":
             break
-        bad = None
+        blocked_option = None
         if arg in ("-d", "--directory", "-s", "--snakefile"):
-            bad = arg
+            blocked_option = arg
         elif arg.startswith("--"):
-            opt = arg.split("=", 1)[0]
-            if len(opt) >= 4 and ("--directory".startswith(opt) or "--snakefile".startswith(opt)):
-                bad = opt
+            option = arg.split("=", 1)[0]
+            if len(option) >= 4 and ("--directory".startswith(option) or "--snakefile".startswith(option)):
+                blocked_option = option
         elif arg.startswith("-") and len(arg) > 1:
-            for ch in arg[1:]:
-                if ch in ("d", "s"):
-                    bad = f"-{ch}"
+            for flag in arg[1:]:
+                if flag in ("d", "s"):
+                    blocked_option = f"-{flag}"
                     break
-                if ch not in _SHORT_BOOL_FLAGS:
+                if flag not in _SNAKEMAKE_SHORT_BOOLEAN_FLAGS:
                     break
-        if bad is not None:
+        if blocked_option is not None:
             raise SnakemoltError(
                 f"'snakemolt run' sets --snakefile and --directory for the chosen analysis; "
-                f"do not pass {bad!r}."
+                f"do not pass {blocked_option!r}."
             )
 
 
 def cmd_run(args):
-    project = _project(args)
+    project = _find_project(args)
     from .variants import checkout_for
 
     project = checkout_for(project, args.analysis)
@@ -172,27 +172,27 @@ def cmd_run(args):
 def cmd_show_config(args):
     from .inspection import show_config
 
-    p = _project(args)
-    sys.stdout.write(show_config(p, args.analysis, origins=not args.plain))
+    project = _find_project(args)
+    sys.stdout.write(show_config(project, args.analysis, origins=not args.plain))
 
 
 def cmd_tree(args):
     from .inspection import tree
 
-    sys.stdout.write(tree(_project(args)))
+    sys.stdout.write(tree(_find_project(args)))
 
 
 def cmd_freeze(args):
     from .lifecycle import freeze
 
-    p = _project(args)
-    _report(p, freeze(p, args.analysis))
+    project = _find_project(args)
+    _print_outcome(project, freeze(project, args.analysis))
 
 
 def cmd_promote(args):
     from .promote import promote
 
-    p = _project(args)
+    project = _find_project(args)
     has_selectors = bool(args.config or args.rule or args.script)
     if args.to is not None and not has_selectors:
         raise SnakemoltError(
@@ -206,32 +206,32 @@ def cmd_promote(args):
             )
         from .selective import build_request, promote_selective
 
-        req = build_request(
+        promotion_request = build_request(
             args.analysis,
             target=args.to,
             configs=args.config or (),
             rules=args.rule or (),
             scripts=args.script or (),
         )
-        out, rc = promote_selective(p, req, apply=not args.preview)
-        _report(p, out)
-        return rc
-    out = promote(p, args.analysis, apply=not args.preview, accept_conflicts=args.accept_conflicts)
-    _report(p, out)
+        outcome, exit_code = promote_selective(project, promotion_request, apply=not args.preview)
+        _print_outcome(project, outcome)
+        return exit_code
+    outcome = promote(project, args.analysis, apply=not args.preview, accept_conflicts=args.accept_conflicts)
+    _print_outcome(project, outcome)
 
 
 def cmd_delete(args):
     from .lifecycle import delete
 
-    p = _project(args)
-    _report(p, delete(p, args.analysis, workdir=args.workdir))
+    project = _find_project(args)
+    _print_outcome(project, delete(project, args.analysis, workdir=args.workdir))
 
 
 def cmd_override(args):
     from .lifecycle import override
 
-    p = _project(args)
-    _report(p, override(p, args.analysis, args.rule, script=args.script))
+    project = _find_project(args)
+    _print_outcome(project, override(project, args.analysis, args.rule, script=args.script))
 
 
 def cmd_check(args):
@@ -239,13 +239,13 @@ def cmd_check(args):
 
     from .checks import errors
 
-    p = _project(args)
-    problems = check(p)
-    for pr in problems:
-        print(pr)
-    bad = errors(problems)
-    if bad:
-        print(f"\n{len(bad)} error(s), {len(problems) - len(bad)} warning(s).")
+    project = _find_project(args)
+    problems = check(project)
+    for problem in problems:
+        print(problem)
+    validation_errors = errors(problems)
+    if validation_errors:
+        print(f"\n{len(validation_errors)} error(s), {len(problems) - len(validation_errors)} warning(s).")
         return 1
     if problems:
         print(f"\n{len(problems)} warning(s).")
@@ -256,34 +256,34 @@ def cmd_check(args):
 def cmd_diff(args):
     from .diff import diff
 
-    p = _project(args)
-    sys.stdout.write(diff(p, args.a, args.b, recorded=args.recorded))
+    project = _find_project(args)
+    sys.stdout.write(diff(project, args.a, args.b, recorded=args.recorded))
 
 
 def cmd_trace(args):
     from .diff import trace
 
-    p = _project(args)
-    sys.stdout.write(trace(p, args.path))
+    project = _find_project(args)
+    sys.stdout.write(trace(project, args.path))
 
 
 def cmd_docs(args):
     from .docs import REFERENCE, build, check as docs_check
 
-    p = _project(args)
-    rep = build(p) if args.docs_command == "build" else docs_check(p)
-    for f in rep.findings:
-        print(f)
+    project = _find_project(args)
+    docs_report = build(project) if args.docs_command == "build" else docs_check(project)
+    for finding in docs_report.findings:
+        print(finding)
     if args.docs_command == "build":
-        changed = len(rep.written) + len(rep.removed)
-        print(f"{REFERENCE}: {len(rep.pages)} pages, {changed} written or removed.")
+        changed = len(docs_report.written) + len(docs_report.removed)
+        print(f"{REFERENCE}: {len(docs_report.pages)} pages, {changed} written or removed.")
     else:
-        for s in rep.stale:
-            print(f"stale: {s}")
-        if rep.stale:
+        for stale_page in docs_report.stale:
+            print(f"stale: {stale_page}")
+        if docs_report.stale:
             print("Run 'snakemolt docs build' and commit docs/reference/.")
-    bad = len(rep.errors) + len(rep.stale)
-    if bad:
+    issue_count = len(docs_report.errors) + len(docs_report.stale)
+    if issue_count:
         return 1
     if args.docs_command == "check":
         print("The generated reference is up to date.")
@@ -327,51 +327,57 @@ def _add_reuse_options(command: argparse.ArgumentParser) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="snakemolt", description="Manage the analyses of a Snakemolt project.")
-    ap.add_argument("--version", action="version", version=f"snakemolt {__version__}")
-    ap.add_argument("-C", "--project", metavar="DIR", help="project directory (default: search upwards from here)")
-    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    root_parser = argparse.ArgumentParser(
+        prog="snakemolt", description="Manage the analyses of a Snakemolt project."
+    )
+    root_parser.add_argument("--version", action="version", version=f"snakemolt {__version__}")
+    root_parser.add_argument(
+        "-C", "--project", metavar="DIR", help="project directory (default: search upwards from here)"
+    )
+    commands = root_parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    s = sub.add_parser("init", help="create a project skeleton")
-    s.add_argument("directory")
-    s.add_argument("--example", action="store_true", help="include a small example workflow")
-    s.add_argument("--name", help="project name (default: the directory name)")
-    s.set_defaults(func=cmd_init)
+    command = commands.add_parser("init", help="create a project skeleton")
+    command.add_argument("directory")
+    command.add_argument("--example", action="store_true", help="include a small example workflow")
+    command.add_argument("--name", help="project name (default: the directory name)")
+    command.set_defaults(func=cmd_init)
 
-    s = sub.add_parser("new", help="create an analysis over config/defaults.yaml")
-    s.add_argument("name")
-    s.set_defaults(func=cmd_new)
+    command = commands.add_parser("new", help="create an analysis over config/defaults.yaml")
+    command.add_argument("name")
+    command.set_defaults(func=cmd_new)
 
-    s = sub.add_parser("restore", help="create missing working directories of tracked analyses (e.g. after a clone)")
-    s.add_argument("analyses", nargs="*", help="default: every analysis")
-    _add_reuse_options(s)
-    s.set_defaults(func=cmd_restore)
+    command = commands.add_parser(
+        "restore", help="create missing working directories of tracked analyses (e.g. after a clone)"
+    )
+    command.add_argument("analyses", nargs="*", help="default: every analysis")
+    _add_reuse_options(command)
+    command.set_defaults(func=cmd_restore)
 
-    s = sub.add_parser("derive", help="create a live child analysis")
-    s.add_argument("parent")
-    s.add_argument("child")
-    s.add_argument("--worktree", action="store_true", help="isolate the child on a new Git branch")
-    _add_reuse_options(s)
-    s.set_defaults(func=cmd_derive)
+    command = commands.add_parser("derive", help="create a live child analysis")
+    command.add_argument("parent")
+    command.add_argument("child")
+    command.add_argument("--worktree", action="store_true", help="isolate the child on a new Git branch")
+    _add_reuse_options(command)
+    command.set_defaults(func=cmd_derive)
 
-    s = sub.add_parser("run", help="run Snakemake for an analysis (extra arguments go to Snakemake)")
-    s.add_argument("analysis")
-    s.add_argument("snakemake_args", nargs=argparse.REMAINDER)
-    s.set_defaults(func=cmd_run)
+    command = commands.add_parser("run", help="run Snakemake for an analysis (extra arguments go to Snakemake)")
+    command.add_argument("analysis")
+    command.add_argument("snakemake_args", nargs=argparse.REMAINDER)
+    command.set_defaults(func=cmd_run)
 
-    s = sub.add_parser("show-config", help="effective configuration and the origin of each value")
-    s.add_argument("analysis")
-    s.add_argument("--plain", action="store_true", help="omit origins")
-    s.set_defaults(func=cmd_show_config)
+    command = commands.add_parser("show-config", help="effective configuration and the origin of each value")
+    command.add_argument("analysis")
+    command.add_argument("--plain", action="store_true", help="omit origins")
+    command.set_defaults(func=cmd_show_config)
 
-    s = sub.add_parser("tree", help="lineage of all analyses")
-    s.set_defaults(func=cmd_tree)
+    command = commands.add_parser("tree", help="lineage of all analyses")
+    command.set_defaults(func=cmd_tree)
 
-    s = sub.add_parser("freeze", help="detach an analysis from live inheritance")
-    s.add_argument("analysis")
-    s.set_defaults(func=cmd_freeze)
+    command = commands.add_parser("freeze", help="detach an analysis from live inheritance")
+    command.add_argument("analysis")
+    command.set_defaults(func=cmd_freeze)
 
-    s = sub.add_parser(
+    command = commands.add_parser(
         "promote",
         help="promote changes into an ancestor (full: immediate parent and freezes child; selective: --config/--rule/--script keeps source live)",
         description=(
@@ -383,64 +389,90 @@ def parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    s.add_argument("analysis")
-    s.add_argument("--to", metavar="ANCESTOR",
-                   help="target strict live ancestor (selective mode only; default: immediate parent)")
-    s.add_argument("--config", action="append", metavar="POINTER",
-                   help="select one owned config value by JSON Pointer (repeatable; scalar, null, or whole list)")
-    s.add_argument("--rule", action="append", metavar="RULE",
-                   help="select one whole owned rule override (canonical root) or added rule (repeatable)")
-    s.add_argument("--script", action="append", metavar="RULE",
-                   help="select one owned private managed script by canonical rule name (repeatable)")
-    s.add_argument("--preview", action="store_true",
-                   help="show what would change without writing files (exits nonzero for blocked selective plans)")
-    s.add_argument("--accept-conflicts", action="store_true",
-                   help="full promotion only: take the child's value where the parent also changed a key since "
-                        "derivation, and proceed despite competing overrides in descendants")
-    s.set_defaults(func=cmd_promote)
+    command.add_argument("analysis")
+    command.add_argument(
+        "--to",
+        metavar="ANCESTOR",
+        help="target strict live ancestor (selective mode only; default: immediate parent)",
+    )
+    command.add_argument(
+        "--config",
+        action="append",
+        metavar="POINTER",
+        help="select one owned config value by JSON Pointer (repeatable; scalar, null, or whole list)",
+    )
+    command.add_argument(
+        "--rule",
+        action="append",
+        metavar="RULE",
+        help="select one whole owned rule override (canonical root) or added rule (repeatable)",
+    )
+    command.add_argument(
+        "--script",
+        action="append",
+        metavar="RULE",
+        help="select one owned private managed script by canonical rule name (repeatable)",
+    )
+    command.add_argument(
+        "--preview",
+        action="store_true",
+        help="show what would change without writing files (exits nonzero for blocked selective plans)",
+    )
+    command.add_argument(
+        "--accept-conflicts",
+        action="store_true",
+        help="full promotion only: take the child's value where the parent also changed a key since "
+        "derivation, and proceed despite competing overrides in descendants",
+    )
+    command.set_defaults(func=cmd_promote)
 
-    s = sub.add_parser("delete", help="delete an analysis that has no live children")
-    s.add_argument("analysis")
-    s.add_argument("--workdir", action="store_true", help="also remove results/<analysis>/")
-    s.set_defaults(func=cmd_delete)
+    command = commands.add_parser("delete", help="delete an analysis that has no live children")
+    command.add_argument("analysis")
+    command.add_argument("--workdir", action="store_true", help="also remove results/<analysis>/")
+    command.set_defaults(func=cmd_delete)
 
-    s = sub.add_parser("override", help="add a private rule override stub or copy a rule's script privately")
-    s.add_argument("analysis")
-    s.add_argument("rule")
-    s.add_argument("--script", action="store_true",
-                   help="copy the rule's effective local script into workflow/analysis_scripts/<analysis>/ "
-                        "without modifying the shared script")
-    s.set_defaults(func=cmd_override)
+    command = commands.add_parser(
+        "override", help="add a private rule override stub or copy a rule's script privately"
+    )
+    command.add_argument("analysis")
+    command.add_argument("rule")
+    command.add_argument(
+        "--script",
+        action="store_true",
+        help="copy the rule's effective local script into workflow/analysis_scripts/<analysis>/ "
+        "without modifying the shared script",
+    )
+    command.set_defaults(func=cmd_override)
 
-    s = sub.add_parser("check", help="resolve, validate and lint every analysis")
-    s.set_defaults(func=cmd_check)
+    command = commands.add_parser("check", help="resolve, validate and lint every analysis")
+    command.set_defaults(func=cmd_check)
 
-    s = sub.add_parser("diff", help="compare two analyses, or the runs that produced two outputs")
-    s.add_argument("a")
-    s.add_argument("b")
-    s.add_argument("--recorded", action="store_true", help="compare the last recorded runs")
-    s.set_defaults(func=cmd_diff)
+    command = commands.add_parser("diff", help="compare two analyses, or the runs that produced two outputs")
+    command.add_argument("a")
+    command.add_argument("b")
+    command.add_argument("--recorded", action="store_true", help="compare the last recorded runs")
+    command.set_defaults(func=cmd_diff)
 
-    s = sub.add_parser("trace", help="which run wrote an output")
-    s.add_argument("path")
-    s.set_defaults(func=cmd_trace)
+    command = commands.add_parser("trace", help="which run wrote an output")
+    command.add_argument("path")
+    command.set_defaults(func=cmd_trace)
 
-    s = sub.add_parser("docs", help="generated reference documentation")
-    s.add_argument("docs_command", choices=["build", "check"])
-    s.set_defaults(func=cmd_docs)
-    return ap
+    command = commands.add_parser("docs", help="generated reference documentation")
+    command.add_argument("docs_command", choices=["build", "check"])
+    command.set_defaults(func=cmd_docs)
+    return root_parser
 
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
-        rc = args.func(args)
+        exit_code = args.func(args)
     except SnakemoltError as e:
         print(f"snakemolt: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130
-    return int(rc or 0)
+    return int(exit_code or 0)
 
 
 if __name__ == "__main__":

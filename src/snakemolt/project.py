@@ -20,9 +20,9 @@ class Project:
     @classmethod
     def find(cls, start: Path | str | None = None) -> "Project":
         start = Path(start or Path.cwd()).resolve()
-        for d in (start, *start.parents):
-            if (d / SETTINGS_FILE).is_file():
-                return cls(d)
+        for candidate_root in (start, *start.parents):
+            if (candidate_root / SETTINGS_FILE).is_file():
+                return cls(candidate_root)
         raise SnakemoltError(
             f"No {SETTINGS_FILE} found in {start} or its parents: not inside a Snakemolt project."
         )
@@ -92,7 +92,6 @@ class Project:
             return store / name
         return self.results_dir / name
 
-
     def workdir_links(self, name: str) -> dict[str, str]:
         directory = self.workdir(name).resolve()
         targets = {"workflow": self.workflow_dir, "config.yaml": self.analysis_file(name)}
@@ -107,8 +106,8 @@ class Project:
     # --- queries -------------------------------------------------------------------------
     def settings(self) -> dict:
         try:
-            with open(self.settings_file, "rb") as f:
-                return tomllib.load(f)
+            with open(self.settings_file, "rb") as settings_stream:
+                return tomllib.load(settings_stream)
         except tomllib.TOMLDecodeError as e:
             raise SnakemoltError(f"Cannot parse {self.settings_file}: {e}") from None
 
@@ -116,39 +115,39 @@ class Project:
         if not self.config_dir.is_dir():
             return []
         names = []
-        for p in sorted(self.config_dir.glob("*.yaml")):
-            if p.stem in RESERVED_NAMES or not NAME_RE.match(p.stem):
+        for config_path in sorted(self.config_dir.glob("*.yaml")):
+            if config_path.stem in RESERVED_NAMES or not NAME_RE.match(config_path.stem):
                 continue
-            names.append(p.stem)
+            names.append(config_path.stem)
         return names
 
     def exact_exists(self, path: Path) -> bool:
         """Whether ``path`` exists with exact case spelling for every component under ``self.root``."""
-        p = Path(path)
-        if not os.path.lexists(p):
+        candidate_path = Path(path)
+        if not os.path.lexists(candidate_path):
             return False
         try:
-            rel = p.relative_to(self.root)
+            relative_path = candidate_path.relative_to(self.root)
         except ValueError:
             try:
-                rel = Path(os.path.abspath(p)).relative_to(Path(os.path.abspath(self.root)))
+                relative_path = Path(os.path.abspath(candidate_path)).relative_to(Path(os.path.abspath(self.root)))
             except ValueError:
                 return True
-        cur = self.root
-        for part in rel.parts:
+        current_dir = self.root
+        for part in relative_path.parts:
             try:
-                if not any(entry.name == part for entry in cur.iterdir()):
+                if not any(entry.name == part for entry in current_dir.iterdir()):
                     return False
             except OSError:
                 return False
-            cur = cur / part
+            current_dir = current_dir / part
         return True
 
     def exists(self, name: str) -> bool:
         # A case-insensitive filesystem can resolve BASE.yaml to base.yaml.
         # Lineage and rule names, however, always use exact spelling.
         path = self.analysis_file(name)
-        return path.is_file() and any(p.name == path.name for p in self.config_dir.iterdir())
+        return path.is_file() and any(config_path.name == path.name for config_path in self.config_dir.iterdir())
 
     def rel(self, path: Path) -> str:
         try:

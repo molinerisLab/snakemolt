@@ -4,13 +4,13 @@ from snakemolt.overrides import analyze
 from snakemolt.scan import scan_text
 
 
-def files(tmp_path, spec):
-    out = []
+def write_rule_files(tmp_path, spec):
+    rule_files = []
     for name, text in spec:
-        f = tmp_path / f"{name}.smk"
-        f.write_text(text)
-        out.append((name, f))
-    return out
+        rules_path = tmp_path / f"{name}.smk"
+        rules_path.write_text(text)
+        rule_files.append((name, rules_path))
+    return rule_files
 
 
 def test_scan_finds_use_rules_rules_handlers_and_doc_tags():
@@ -31,48 +31,73 @@ use rule * from m as m_*
 onstart:
     pass
 '''
-    r = scan_text(text)
-    assert [(u.base, u.new, u.with_, u.module) for u in r.use_rules] == [("R_P", "R_C", True, None), ("*", "m_*", False, "m")]
-    assert r.use_rules[0].doc == {"summary": "x", "supersedes": "R_P"}
-    assert [x.name for x in r.rules] == ["extra_C"]  # the one inside the triple-quoted string is skipped
-    assert r.handlers == [("onstart", 15)]
+    scan_result = scan_text(text)
+    assert [
+        (use_rule.base, use_rule.new, use_rule.with_, use_rule.module) for use_rule in scan_result.use_rules
+    ] == [("R_P", "R_C", True, None), ("*", "m_*", False, "m")]
+    assert scan_result.use_rules[0].doc == {"summary": "x", "supersedes": "R_P"}
+    assert [rule.name for rule in scan_result.rules] == [
+        "extra_C"
+    ]  # the one inside the triple-quoted string is skipped
+    assert scan_result.handlers == [("onstart", 15)]
 
 
 def test_chain_versions_and_ruleorder(tmp_path):
-    fs = files(tmp_path, [
-        ("P", "use rule R as R_P with:\n    params: t=1\n"),
-        ("C", "use rule R_P as R_C with:\n    params: t=2\n"),
-    ])
-    p = analyze(fs)
-    assert not p.problems
-    assert p.ruleorder_groups() == [["R_C", "R_P", "R"]]
-    assert p.newest("R") == "R_C"
+    rule_files = write_rule_files(
+        tmp_path,
+        [
+            ("P", "use rule R as R_P with:\n    params: t=1\n"),
+            ("C", "use rule R_P as R_C with:\n    params: t=2\n"),
+        ],
+    )
+    override_plan = analyze(rule_files)
+    assert not override_plan.problems
+    assert override_plan.ruleorder_groups() == [["R_C", "R_P", "R"]]
+    assert override_plan.newest("R") == "R_C"
 
 
 def test_competing_override_is_reported_and_supersedes_resolves(tmp_path):
-    fs = files(tmp_path, [
-        ("P", "use rule R as R_P with:\n    params: t=1\n"),
-        ("C", "use rule R as R_C with:\n    params: t=2\n"),
-    ])
-    p = analyze(fs)
-    assert len(p.problems) == 1 and "Competing overrides of rule 'R'" in p.problems[0]
-    assert "'R_C'" in p.problems[0] and "'R_P'" in p.problems[0]
-    fs = files(tmp_path, [
-        ("P", "use rule R as R_P with:\n    params: t=1\n"),
-        ("C", "#: @supersedes: R_P\nuse rule R as R_C with:\n    params: t=2\n"),
-    ])
-    p = analyze(fs)
-    assert not p.problems and p.ruleorder_groups() == [["R_C", "R_P", "R"]]
+    rule_files = write_rule_files(
+        tmp_path,
+        [
+            ("P", "use rule R as R_P with:\n    params: t=1\n"),
+            ("C", "use rule R as R_C with:\n    params: t=2\n"),
+        ],
+    )
+    override_plan = analyze(rule_files)
+    assert len(override_plan.problems) == 1 and "Competing overrides of rule 'R'" in override_plan.problems[0]
+    assert "'R_C'" in override_plan.problems[0] and "'R_P'" in override_plan.problems[0]
+    rule_files = write_rule_files(
+        tmp_path,
+        [
+            ("P", "use rule R as R_P with:\n    params: t=1\n"),
+            ("C", "#: @supersedes: R_P\nuse rule R as R_C with:\n    params: t=2\n"),
+        ],
+    )
+    override_plan = analyze(rule_files)
+    assert not override_plan.problems and override_plan.ruleorder_groups() == [["R_C", "R_P", "R"]]
 
 
 def test_suffix_handlers_and_duplicates(tmp_path):
-    fs = files(tmp_path, [
-        ("C", "use rule R as R_X with:\n    params: t=2\nrule new_one:\n    output: 'a'\nonsuccess:\n    pass\n"),
-    ])
-    probs = "\n".join(analyze(fs).problems)
-    assert "must end with '_C'" in probs and "'onsuccess:' is not allowed" in probs
-    fs = files(tmp_path, [("P", "use rule R as R_P with:\n  params: t=1\n"), ("C", "use rule R_P as R_P with:\n  params: t=1\n")])
-    assert any("already defined" in x for x in analyze(fs).problems)
+    rule_files = write_rule_files(
+        tmp_path,
+        [
+            (
+                "C",
+                "use rule R as R_X with:\n    params: t=2\nrule new_one:\n    output: 'a'\nonsuccess:\n    pass\n",
+            ),
+        ],
+    )
+    problems = "\n".join(analyze(rule_files).problems)
+    assert "must end with '_C'" in problems and "'onsuccess:' is not allowed" in problems
+    rule_files = write_rule_files(
+        tmp_path,
+        [
+            ("P", "use rule R as R_P with:\n  params: t=1\n"),
+            ("C", "use rule R_P as R_P with:\n  params: t=1\n"),
+        ],
+    )
+    assert any("already defined" in problem for problem in analyze(rule_files).problems)
 
 
 def test_copied_blocks_skip_suffix_check(tmp_path):
@@ -82,15 +107,15 @@ def test_copied_blocks_skip_suffix_check(tmp_path):
         "# <<< snakemolt\n"
         "use rule R_P as R_F with:\n    params: t=2\n"
     )
-    p = analyze(files(tmp_path, [("F", text)]))
-    assert not p.problems and p.ruleorder_groups() == [["R_F", "R_P", "R"]]
+    override_plan = analyze(write_rule_files(tmp_path, [("F", text)]))
+    assert not override_plan.problems and override_plan.ruleorder_groups() == [["R_F", "R_P", "R"]]
 
 
 def test_frozen_rules_text_flattens_earlier_copies(make_project):
     from snakemolt.overrides import FROZEN_BLOCK_END, FROZEN_BLOCK_START, copied_ranges, frozen_rules_text
 
-    p = make_project()
-    rules = p.rules_dir
+    project = make_project()
+    rules = project.rules_dir
     rules.mkdir(parents=True, exist_ok=True)
     # gp was frozen earlier: its file already holds a block copied from root.smk
     (rules / "gp.smk").write_text(
@@ -99,10 +124,10 @@ def test_frozen_rules_text_flattens_earlier_copies(make_project):
         "use rule R_root as R_gp with:\n    params: a=2\n"
     )
     (rules / "kid.smk").write_text("#: @module: Rule overrides of analysis kid.\n\nuse rule R_gp as R_kid with:\n    params: a=3\n")
-    files = [("gp", rules / "gp.smk"), ("kid", rules / "kid.smk")]
-    text = frozen_rules_text(p, "kid", files, "gp")
+    rule_files = [("gp", rules / "gp.smk"), ("kid", rules / "kid.smk")]
+    text = frozen_rules_text(project, "kid", rule_files, "gp")
     assert text.startswith("#: @module: Rule overrides of analysis kid.\n")
-    starts = [l for l in text.splitlines() if l.startswith(FROZEN_BLOCK_START)]
+    starts = [line for line in text.splitlines() if line.startswith(FROZEN_BLOCK_START)]
     assert starts == [FROZEN_BLOCK_START + "workflow/rules/gp.smk",
                       FROZEN_BLOCK_START + "workflow/rules/root.smk",
                       FROZEN_BLOCK_START + "workflow/rules/gp.smk"]
@@ -112,14 +137,14 @@ def test_frozen_rules_text_flattens_earlier_copies(make_project):
     (rules / "kid.smk").write_text(text)
     plan = analyze([("kid", rules / "kid.smk")])
     assert plan.problems == []
-    assert [v.name for v in plan.versions["R"]] == ["R_root", "R_gp", "R_kid"]
+    assert [version.name for version in plan.versions["R"]] == ["R_root", "R_gp", "R_kid"]
 
 
 def test_frozen_rules_text_nothing_to_copy(make_project):
     from snakemolt.overrides import frozen_rules_text
 
-    p = make_project()
-    assert frozen_rules_text(p, "solo", [], None) is None
+    project = make_project()
+    assert frozen_rules_text(project, "solo", [], None) is None
 
 
 def test_block_text_includes_multiline_strings_at_column_zero():
@@ -156,22 +181,14 @@ def test_block_text_tracks_bracket_and_fstring_depth_at_col0():
     )
     red = base.format(color="red")
     blue = base.format(color="blue")
-    b_red, b_blue = block_text(red, 1), block_text(blue, 1)
-    assert "echo red" in b_red and "rule next_a" not in b_red and "@summary" not in b_red
-    assert b_red.rstrip().endswith(")")
-    assert fingerprint(b_red) != fingerprint(b_blue)
+    red_block, blue_block = block_text(red, 1), block_text(blue, 1)
+    assert "echo red" in red_block and "rule next_a" not in red_block and "@summary" not in red_block
+    assert red_block.rstrip().endswith(")")
+    assert fingerprint(red_block) != fingerprint(blue_block)
 
-    fstr = (
-        'rule f_a:\n'
-        '    params:\n'
-        '        s=f"""\n'
-        'line {1}\n'
-        '"""\n'
-        'rule g_a:\n'
-        '    shell: "true"\n'
-    )
-    b_f = block_text(fstr, 1)
-    assert "line {1}" in b_f and '"""' in b_f and "rule g_a" not in b_f
+    formatted_rule = 'rule f_a:\n    params:\n        s=f"""\nline {1}\n"""\nrule g_a:\n    shell: "true"\n'
+    formatted_block = block_text(formatted_rule, 1)
+    assert "line {1}" in formatted_block and '"""' in formatted_block and "rule g_a" not in formatted_block
 
 
 def test_block_text_handles_indented_rules_and_backslash_continuation():
@@ -188,10 +205,10 @@ def test_block_text_handles_indented_rules_and_backslash_continuation():
         'else:\n'
         '    pass\n'
     )
-    b1 = block_text(indented, 2)
-    assert "n=1" in b1 and "rule extra_a" not in b1
-    b2 = block_text(indented, 5)
-    assert "touch {output}" in b2 and "else:" not in b2
+    first_block = block_text(indented, 2)
+    assert "n=1" in first_block and "rule extra_a" not in first_block
+    second_block = block_text(indented, 5)
+    assert "touch {output}" in second_block and "else:" not in second_block
 
     backslash = (
         'rule a:\n'
@@ -201,8 +218,8 @@ def test_block_text_handles_indented_rules_and_backslash_continuation():
         'rule b:\n'
         '    shell: "true"\n'
     )
-    ba = block_text(backslash, 1)
-    assert "2" in ba and 'output: "y"' in ba and "rule b" not in ba
+    first_rule_block = block_text(backslash, 1)
+    assert "2" in first_rule_block and 'output: "y"' in first_rule_block and "rule b" not in first_rule_block
 
 
 def test_block_text_keeps_multiline_string_closing_line_starting_with_hash():
@@ -217,25 +234,29 @@ def test_block_text_keeps_multiline_string_closing_line_starting_with_hash():
         'rule b_k:\n'
         '    shell: "true"\n'
     )
-    ba = block_text(text, 1)
-    assert '# done"""' in ba and "# comment for b" not in ba and "rule b_k" not in ba
+    first_rule_block = block_text(text, 1)
+    assert (
+        '# done"""' in first_rule_block
+        and "# comment for b" not in first_rule_block
+        and "rule b_k" not in first_rule_block
+    )
 
 
 def test_block_text_nested_if_with_col0_string_and_outer_dedent():
     from snakemolt.overrides import block_text, fingerprint
 
-    tmpl = (
-        'if True:\n'
-        '    if True:\n'
-        '        rule extra_base:\n'
+    rule_template = (
+        "if True:\n"
+        "    if True:\n"
+        "        rule extra_base:\n"
         '            output: "results/extra.txt"\n'
-        '            shell:\n'
-        '                (\n'
+        "            shell:\n"
+        "                (\n"
         '"echo {color} > {{output}}"\n'
-        '                )\n'
+        "                )\n"
         '    label = "case"\n'
     )
-    br = block_text(tmpl.format(color="red"), 3)
-    bb = block_text(tmpl.format(color="blue"), 3)
-    assert "echo red" in br and 'label = "case"' not in br
-    assert fingerprint(br) != fingerprint(bb)
+    red_block = block_text(rule_template.format(color="red"), 3)
+    blue_block = block_text(rule_template.format(color="blue"), 3)
+    assert "echo red" in red_block and 'label = "case"' not in red_block
+    assert fingerprint(red_block) != fingerprint(blue_block)
