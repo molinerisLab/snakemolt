@@ -12,7 +12,7 @@ from .project import Project
 from .resolve import read_analysis, resolve
 
 
-def _flow(value) -> str:
+def _yaml_flow(value) -> str:
     text = yaml.safe_dump(value, default_flow_style=True, width=10_000).strip()
     if text.endswith("\n..."):
         text = text[: -len("\n...")]
@@ -47,13 +47,13 @@ def show_config(project: Project, name: str, origins: bool = True, cli: dict | N
         pad = " " * indent
         for config_key, value in config.items():
             key_path = path + (config_key,)
-            key = _flow(config_key) if not isinstance(config_key, str) else config_key
+            key = _yaml_flow(config_key) if not isinstance(config_key, str) else config_key
             if isinstance(value, dict) and value:
                 lines.append(f"{pad}{key}:")
                 append_config_lines(value, indent + 2, key_path)
             else:
                 note = _origin_label(resolved.origins.get(key_path), name) if origins else ""
-                lines.append(f"{pad}{key}: {_flow(value)}" + (f"  # {note}" if note else ""))
+                lines.append(f"{pad}{key}: {_yaml_flow(value)}" + (f"  # {note}" if note else ""))
 
     append_config_lines(resolved.config, 0, ())
     return "\n".join(lines) + "\n"
@@ -73,35 +73,35 @@ def tree(project: Project) -> str:
     names = project.analyses()
     if not names:
         return "No analyses yet: create one with 'snakemolt new <name>'.\n"
-    info = {}
+    analysis_info = {}
     for analysis_name in names:
         try:
             analysis_file = read_analysis(project, analysis_name)
         except SnakemoltError as e:
-            info[analysis_name] = {"error": str(e)}
+            analysis_info[analysis_name] = {"error": str(e)}
             continue
-        info[analysis_name] = {
+        analysis_info[analysis_name] = {
             "parent": analysis_file.parent,
             "frozen": analysis_file.frozen,
             "frozen_from": analysis_file.frozen_from,
         }
     children: dict[str | None, list[str]] = {}
-    for analysis_name, details in info.items():
+    for analysis_name, details in analysis_info.items():
         parent_name = details.get("parent") if not details.get("frozen") else details.get("frozen_from")
-        if parent_name not in info:
+        if parent_name not in analysis_info:
             parent_name = None
         children.setdefault(parent_name, []).append(analysis_name)
 
     def analysis_labels(analysis_name: str, cycle: bool = False) -> str:
-        details = info[analysis_name]
+        details = analysis_info[analysis_name]
         labels = ["lineage cycle (a reused name?)"] if cycle else []
         if "error" in details:
             return f"  [error: {details['error']}]"
         if details["frozen"]:
             labels.append("frozen")
-            if details["frozen_from"] and details["frozen_from"] not in info:
+            if details["frozen_from"] and details["frozen_from"] not in analysis_info:
                 labels.append(f"from {details['frozen_from']}, deleted")
-        elif details["parent"] and details["parent"] not in info:
+        elif details["parent"] and details["parent"] not in analysis_info:
             labels.append(f"parent {details['parent']} missing")
         run_record = last_run(project, analysis_name)
         if run_record is None:
@@ -115,12 +115,12 @@ def tree(project: Project) -> str:
     lines: list[str] = []
     seen: set[str] = set()
 
-    def append_branch(analysis_name: str, prefix: str, last: bool, top: bool, cycle: bool = False) -> None:
+    def append_branch(analysis_name: str, prefix: str, last: bool, is_top_level: bool, cycle: bool = False) -> None:
         seen.add(analysis_name)
-        branch = "" if top else ("└── " if last else "├── ")
+        branch = "" if is_top_level else ("└── " if last else "├── ")
         lines.append(f"{prefix}{branch}{analysis_name}{analysis_labels(analysis_name, cycle)}")
         child_names = sorted(child_name for child_name in children.get(analysis_name, []) if child_name not in seen)
-        branch_padding = "" if top else ("    " if last else "│   ")
+        branch_padding = "" if is_top_level else ("    " if last else "│   ")
         for child_index, child_name in enumerate(child_names):
             append_branch(child_name, prefix + branch_padding, child_index == len(child_names) - 1, False)
 
@@ -130,7 +130,7 @@ def tree(project: Project) -> str:
     # deleted analysis whose name was reused by its own child. Start from a frozen one: its
     # frozen_from is history, the weakest link.
     for analysis_name in sorted(
-        info, key=lambda analysis_name: (not info[analysis_name].get("frozen"), analysis_name)
+        analysis_info, key=lambda analysis_name: (not analysis_info[analysis_name].get("frozen"), analysis_name)
     ):
         if analysis_name not in seen:
             append_branch(analysis_name, "", True, True, cycle=True)

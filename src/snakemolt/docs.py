@@ -188,7 +188,7 @@ def _strip_comment(text: str) -> str:
 def _split_entries(text: str) -> list[str]:
     """Split top-level comma-separated directive entries, ignoring commas inside strings or brackets."""
     parts: list[str] = []
-    cur: list[str] = []
+    current_entry: list[str] = []
     depth = 0
     quote: str | None = None
     position = 0
@@ -197,46 +197,46 @@ def _split_entries(text: str) -> list[str]:
         character = text[position]
         if quote:
             if len(quote) == 3 and text[position:position + 3] == quote:
-                cur.append(quote)
+                current_entry.append(quote)
                 quote = None
                 position += 3
                 continue
-            cur.append(character)
+            current_entry.append(character)
             if character == "\\" and position + 1 < text_length:
                 position += 1
-                cur.append(text[position])
+                current_entry.append(text[position])
             elif len(quote) == 1 and character == quote:
                 quote = None
         elif text[position:position + 3] in ('"""', "'''"):
             quote = text[position:position + 3]
-            cur.append(quote)
+            current_entry.append(quote)
             position += 3
             continue
         elif character in ("'", '"'):
             quote = character
-            cur.append(character)
+            current_entry.append(character)
         elif character == "#":
             newline_index = text.find("\n", position)
             if newline_index == -1:
                 break
-            cur.append("\n")
+            current_entry.append("\n")
             position = newline_index + 1
             continue
         elif character in "([{":
             depth += 1
-            cur.append(character)
+            current_entry.append(character)
         elif character in ")]}":
             depth = max(0, depth - 1)
-            cur.append(character)
+            current_entry.append(character)
         elif character == "," and depth == 0:
-            part = "".join(cur).strip()
+            part = "".join(current_entry).strip()
             if part:
                 parts.append(part)
-            cur = []
+            current_entry = []
         else:
-            cur.append(character)
+            current_entry.append(character)
         position += 1
-    part = "".join(cur).strip()
+    part = "".join(current_entry).strip()
     if part:
         parts.append(part)
     return parts
@@ -314,9 +314,9 @@ class _WorkflowDocParser:
                 return origin
         return None
 
-    def orphan(self, block: list[tuple[int, str]], why: str) -> None:
+    def orphan(self, block: list[tuple[int, str]], reason: str) -> None:
         if block and not self.copied_from(block[0][0]):
-            self.findings.append(Finding("error", self.where(block[0][0]), f"orphaned #: comment: {why}"))
+            self.findings.append(Finding("error", self.where(block[0][0]), f"orphaned #: comment: {reason}"))
 
     def body_end(self, line_index: int, indent: int) -> int:
         """Index after the last line of the block that starts at line index ``i``."""
@@ -417,9 +417,9 @@ class _WorkflowDocParser:
             if match:
                 block = self._take_module(doc, block)
                 end = self.body_end(line_index, _indent(raw))
-                sm = SNAKEFILE_RE.search("\n".join(self.lines[line_index:end]))
-                if sm:
-                    doc.module_files[match.group("name")] = sm.group("path")
+                snakefile_match = SNAKEFILE_RE.search("\n".join(self.lines[line_index:end]))
+                if snakefile_match:
+                    doc.module_files[match.group("name")] = snakefile_match.group("path")
                 self.orphan(block, "modules are documented in their own files")
                 block, line_index = [], end
                 continue
@@ -446,15 +446,17 @@ class _WorkflowDocParser:
 
     def _take_module(self, doc: FileDoc, block):
         """A block that starts with @module documents the file, even right above a rule."""
-        if block and (m0 := TAG_RE.match(block[0][1])) and m0.group("tag") == "module":
+        if block and (first_tag_match := TAG_RE.match(block[0][1])) and first_tag_match.group("tag") == "module":
             split = 1
-            while split < len(block) and not ((tm := TAG_RE.match(block[split][1])) and tm.group("tag") != "module"):
+            while split < len(block) and not (
+                (tag_match := TAG_RE.match(block[split][1])) and tag_match.group("tag") != "module"
+            ):
                 split += 1
             self._module_or_orphan(doc, block[:split], "")
             return block[split:]
         return block
 
-    def _module_or_orphan(self, doc: FileDoc, block, why: str) -> None:
+    def _module_or_orphan(self, doc: FileDoc, block, reason: str) -> None:
         tags, text = _doc_parts([description_line for _, description_line in block])
         if "module" in tags:
             if self.copied_from(block[0][0]):
@@ -469,7 +471,7 @@ class _WorkflowDocParser:
                 ]
             ).strip()
         else:
-            self.orphan(block, why)
+            self.orphan(block, reason)
 
     def _entries(self, start: int, end: int, rule: Rule) -> list[Entry]:
         lines = [(j + 1, self.lines[j], self.mask[j]) for j in range(start, end)]
@@ -522,10 +524,10 @@ class _WorkflowDocParser:
                         directive, line_number, match.group("rest"), lines[line_index + 1 : block_end], rule
                     )
                 else:
-                    for ln2, next_line, next_masked in lines[line_index + 1:block_end]:
+                    for next_line_number, next_line, next_masked in lines[line_index + 1:block_end]:
                         comment_match = DOC_RE.match(next_line)
                         if comment_match and not next_masked:
-                            pending.append((ln2, comment_match.group("text")))
+                            pending.append((next_line_number, comment_match.group("text")))
                         elif next_line.strip():
                             self.orphan(pending, f"#: documents entries of {', '.join(FILE_DIRECTIVES)} only")
                             pending = []
@@ -540,32 +542,32 @@ class _WorkflowDocParser:
         self.orphan(pending, "nothing follows it in the rule")
         return entries
 
-    def _directive_entries(self, directive: str, ln: int, rest: str, block, rule: Rule) -> list[Entry]:
+    def _directive_entries(self, directive: str, directive_line: int, rest: str, block, rule: Rule) -> list[Entry]:
         entries: list[Entry] = []
         items: list[tuple[int, str, list[str], bool]] = []  # line, text, doc, multi-line
         doc: list[tuple[int, str]] = []
-        cur: list[str] = []
-        cur_line, cur_doc, depth, cur_quote = 0, [], 0, None
+        current_lines: list[str] = []
+        current_line, current_doc, depth, current_quote = 0, [], 0, None
 
-        def flush(end_ln: int) -> None:
-            nonlocal cur, cur_quote
-            for entry_index, part in enumerate(_split_entries("\n".join(cur))):
+        def flush(end_line: int) -> None:
+            nonlocal current_lines, current_quote
+            for entry_index, part in enumerate(_split_entries("\n".join(current_lines))):
                 is_multi = "\n" in part
                 clean = " ".join(fragment.strip() for fragment in part.split("\n")).strip()
                 if clean:
                     items.append(
                         (
-                            cur_line if entry_index == 0 else end_ln,
+                            current_line if entry_index == 0 else end_line,
                             clean,
-                            cur_doc if entry_index == 0 else [],
+                            current_doc if entry_index == 0 else [],
                             is_multi,
                         )
                     )
-            cur = []
-            cur_quote = None
+            current_lines = []
+            current_quote = None
 
-        def start_line(line_no: int, raw: str, d_lines: list[str]) -> None:
-            nonlocal cur, cur_line, cur_doc, depth, cur_quote
+        def start_line(line_no: int, raw: str, directive_lines: list[str]) -> None:
+            nonlocal current_lines, current_line, current_doc, depth, current_quote
             depth_change, open_quote, stripped = _depth_state(raw)
             if open_quote and len(open_quote) == 1:
                 open_quote = None
@@ -575,27 +577,27 @@ class _WorkflowDocParser:
             if depth_change > 0 or open_quote is not None:
                 parts = _split_entries(cleaned)
                 for entry_index, part in enumerate(parts[:-1]):
-                    items.append((line_no, part, d_lines if entry_index == 0 else [], False))
-                cur = [parts[-1]] if parts else [cleaned]
-                cur_line = line_no
-                cur_doc = d_lines if len(parts) <= 1 else []
+                    items.append((line_no, part, directive_lines if entry_index == 0 else [], False))
+                current_lines = [parts[-1]] if parts else [cleaned]
+                current_line = line_no
+                current_doc = directive_lines if len(parts) <= 1 else []
                 depth = max(0, depth_change)
-                cur_quote = open_quote
+                current_quote = open_quote
             else:
                 for entry_index, part in enumerate(_split_entries(cleaned)):
-                    items.append((line_no, part, d_lines if entry_index == 0 else [], False))
+                    items.append((line_no, part, directive_lines if entry_index == 0 else [], False))
 
-        start_line(ln, rest, [])
+        start_line(directive_line, rest, [])
         for line_number, line_text, masked in block:
-            if cur:
-                depth_change, cur_quote, stripped = _depth_state(line_text, cur_quote)
-                if cur_quote and len(cur_quote) == 1:
-                    cur_quote = None
+            if current_lines:
+                depth_change, current_quote, stripped = _depth_state(line_text, current_quote)
+                if current_quote and len(current_quote) == 1:
+                    current_quote = None
                 piece = stripped.strip()
                 if piece:
-                    cur.append(piece)
+                    current_lines.append(piece)
                 depth += depth_change
-                if depth <= 0 and cur_quote is None:
+                if depth <= 0 and current_quote is None:
                     flush(line_number)
                 continue
             stripped_line = line_text.strip()
@@ -612,8 +614,8 @@ class _WorkflowDocParser:
                 continue
             start_line(line_number, stripped_line, [comment_text for _, comment_text in doc])
             doc = []
-        if cur:
-            flush(cur_line)
+        if current_lines:
+            flush(current_line)
         self.orphan(doc, "nothing follows it")
         for line, text, doc_lines, multi in items:
             entry_match = NAMED_RE.match(text)
@@ -663,21 +665,35 @@ def source_files(project: Project) -> list[Path]:
     return out
 
 
-def _page_for(rel_wf: Path) -> str:
-    return (rel_wf.with_suffix(".md") if rel_wf.suffix else rel_wf.with_name(rel_wf.name + ".md")).as_posix()
+def _page_for(workflow_relative_path: Path) -> str:
+    return (
+        workflow_relative_path.with_suffix(".md")
+        if workflow_relative_path.suffix
+        else workflow_relative_path.with_name(workflow_relative_path.name + ".md")
+    ).as_posix()
 
 
 def collect(project: Project) -> tuple[list[FileDoc], list[Finding]]:
     analyses = set(project.analyses())
     docs, findings = [], []
     for source_path in source_files(project):
-        rel_wf = source_path.relative_to(project.workflow_dir)
+        workflow_relative_path = source_path.relative_to(project.workflow_dir)
         group, module, analysis = "workflow", None, None
-        if rel_wf.parts[0] == "modules" and len(rel_wf.parts) > 2:
-            group, module = "module", rel_wf.parts[1]
-        elif rel_wf.parts[0] == "rules" and len(rel_wf.parts) == 2 and source_path.stem in analyses:
+        if workflow_relative_path.parts[0] == "modules" and len(workflow_relative_path.parts) > 2:
+            group, module = "module", workflow_relative_path.parts[1]
+        elif (
+            workflow_relative_path.parts[0] == "rules"
+            and len(workflow_relative_path.parts) == 2
+            and source_path.stem in analyses
+        ):
             group, analysis = "analysis", source_path.stem
-        file_doc = FileDoc(project.rel(source_path), _page_for(rel_wf), rel_wf.as_posix(), group, module)
+        file_doc = FileDoc(
+            project.rel(source_path),
+            _page_for(workflow_relative_path),
+            workflow_relative_path.as_posix(),
+            group,
+            module,
+        )
         parser = _WorkflowDocParser(source_path.read_text(), project.rel(source_path))
         parser.parse(file_doc)
         docs.append(file_doc)
@@ -743,7 +759,7 @@ def _rel_link(from_page: str, to_page: str, anchor: str | None = None) -> str:
     return f"{target}#{anchor}" if anchor else target
 
 
-def _cell(text: str) -> str:
+def _table_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
@@ -769,16 +785,16 @@ def rule_index(docs: list[FileDoc]) -> dict[str, tuple[FileDoc, Rule]]:
     return rule_lookup
 
 
-def render_page(fd: FileDoc, index: dict) -> str:
-    lines = [HEADER, f"# {fd.title}\n"]
-    if fd.description:
-        lines.append(fd.description + "\n")
-    lines.append(f"Source: `{fd.rel}`\n")
-    if fd.imports:
+def render_page(file_doc: FileDoc, index: dict) -> str:
+    lines = [HEADER, f"# {file_doc.title}\n"]
+    if file_doc.description:
+        lines.append(file_doc.description + "\n")
+    lines.append(f"Source: `{file_doc.rel}`\n")
+    if file_doc.imports:
         lines.append(
-            "Modules imported here: " + ", ".join(f"`{m}` (rules as `{p}*`)" for m, p in fd.imports) + "\n"
+            "Modules imported here: " + ", ".join(f"`{m}` (rules as `{p}*`)" for m, p in file_doc.imports) + "\n"
         )
-    for rule in fd.rules:
+    for rule in file_doc.rules:
         lines.append(f'<a id="{_anchor(rule.name)}"></a>\n')
         kind = {"checkpoint": " (checkpoint)", "override": " (override)"}.get(rule.kind, "")
         lines.append(f"## {rule.name}{kind}\n")
@@ -792,10 +808,12 @@ def render_page(fd: FileDoc, index: dict) -> str:
         if rule.text:
             lines.append("\n".join(description_line.rstrip() for description_line in rule.text).strip() + "\n")
         if rule.kind == "override":
-            local = next((candidate_rule for candidate_rule in fd.rules if candidate_rule.name == rule.base), None)
-            target = (fd, local) if local else index.get(rule.base)
+            local = next(
+                (candidate_rule for candidate_rule in file_doc.rules if candidate_rule.name == rule.base), None
+            )
+            target = (file_doc, local) if local else index.get(rule.base)
             ref = (
-                f"[`{rule.base}`]({_rel_link(fd.page, target[0].page, _anchor(target[1].name))})"
+                f"[`{rule.base}`]({_rel_link(file_doc.page, target[0].page, _anchor(target[1].name))})"
                 if target
                 else f"`{rule.base}`"
             )
@@ -812,14 +830,15 @@ def render_page(fd: FileDoc, index: dict) -> str:
                 if entry.pattern is not None:
                     path = f"`{entry.pattern}`"
                 else:
-                    path = f"unresolved: `{_cell(entry.expr)}`"
+                    path = f"unresolved: `{_table_cell(entry.expr)}`"
                 if entry.flags:
                     path += " (" + ", ".join(entry.flags) + ")"
-                desc = entry.description
+                description = entry.description
                 if entry.columns:
-                    desc = (desc + " " if desc else "") + f"Columns: {entry.columns.rstrip('.')}."
+                    description = (description + " " if description else "") + f"Columns: {entry.columns.rstrip('.')}."
                 lines.append(
-                    f"| {('`' + entry.name + '`') if entry.name else '(positional)'} | {_cell(path)} | {_cell(desc) or '—'} |"
+                    f"| {('`' + entry.name + '`') if entry.name else '(positional)'} | {_table_cell(path)} | "
+                    f"{_table_cell(description) or '—'} |"
                 )
             lines.append("")
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -888,7 +907,8 @@ def render_index(project: Project, docs: list[FileDoc], index: dict) -> str:
         for name, file_doc, rule in rules:
             shown = f"`{name}`" + (f" (`{rule.name}` in module {file_doc.module})" if name != rule.name else "")
             out.append(
-                f"| {shown} | {_cell(rule.summary or '—')} | [{file_doc.title}]({file_doc.page}#{_anchor(rule.name)}) |"
+                f"| {shown} | {_table_cell(rule.summary or '—')} | "
+                f"[{file_doc.title}]({file_doc.page}#{_anchor(rule.name)}) |"
             )
         out.append("")
     tags: dict[str, list] = {}

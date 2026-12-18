@@ -14,6 +14,7 @@ inherits. There is no deletion. Cycles and missing parents are errors.
 from __future__ import annotations
 
 import copy
+import json
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -202,16 +203,16 @@ def resolve(project: Project, name: str, cli: dict | None = None, loader=None,
     if cli:
         validate_config_values(cli, "--config/--configfile")
         _merge(config, cli, origins, "cli", ())
-    own = files[-1]
+    requested_analysis_file = files[-1]
     return Resolved(
         name=name,
         config=config,
         origins=origins,
         chain=[analysis_file.name for analysis_file in files],
         base=base,
-        frozen=own.frozen,
-        parent=own.parent,
-        frozen_from=own.frozen_from,
+        frozen=requested_analysis_file.frozen,
+        parent=requested_analysis_file.parent,
+        frozen_from=requested_analysis_file.frozen_from,
         cli=copy.deepcopy(cli or {}),
     )
 
@@ -227,6 +228,14 @@ def get_path(data: dict, path: Path_, default: Any = None) -> Any:
 
 def pointer(path: Path_) -> str:
     return "/" + "/".join(str(key).replace("~", "~0").replace("/", "~1") for key in path)
+
+
+MISSING = object()  # a config key that is not set, distinct from a YAML null
+
+
+def format_config_value(value: Any) -> str:
+    """Show a config value in messages: JSON, or ``(unset)`` for :data:`MISSING`."""
+    return "(unset)" if value is MISSING else json.dumps(value, default=str)
 
 
 def parse_pointer(raw: str) -> tuple[str, ...]:

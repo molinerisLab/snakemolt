@@ -120,7 +120,7 @@ def check_analysis(project: Project, name: str, composed: dict | None, defaults:
     return problems_found
 
 
-def check_lineage(project: Project, name: str, own) -> list[Problem]:
+def check_lineage(project: Project, name: str, analysis_file) -> list[Problem]:
     from . import lineage
 
     lineage_path = project.lineage_file(name)
@@ -130,10 +130,10 @@ def check_lineage(project: Project, name: str, own) -> list[Problem]:
     except SnakemoltError as e:
         return [Problem(where, str(e))]
     if data is None:
-        if own.parent:
+        if analysis_file.parent:
             return [Problem(
                 f"analysis {name}",
-                f"has parent {own.parent} but no {where}: it was not made with 'snakemolt derive', "
+                f"has parent {analysis_file.parent} but no {where}: it was not made with 'snakemolt derive', "
                 "so promote has no baseline to compare against.",
                 "warning",
             )]
@@ -142,20 +142,21 @@ def check_lineage(project: Project, name: str, own) -> list[Problem]:
     if data.get("analysis") != name:
         problems_found.append(Problem(where, f"is about analysis {data.get('analysis')!r}, not {name!r}."))
     derived_from = (data.get("derived") or {}).get("parent")
-    if own.frozen:
-        if derived_from and own.frozen_from != derived_from:
+    if analysis_file.frozen:
+        if derived_from and analysis_file.frozen_from != derived_from:
             problems_found.append(
                 Problem(
                     f"analysis {name}",
-                    f"is frozen from {own.frozen_from!r}, but {where} says it was derived from {derived_from!r}.",
+                    f"is frozen from {analysis_file.frozen_from!r}, but {where} says it was derived from "
+                    f"{derived_from!r}.",
                 )
             )
-    elif own.parent != derived_from:
-        now = f"parent {own.parent!r}" if own.parent else "no parent"
+    elif analysis_file.parent != derived_from:
+        current_parent = f"parent {analysis_file.parent!r}" if analysis_file.parent else "no parent"
         problems_found.append(
             Problem(
                 f"analysis {name}",
-                f"has {now}, but {where} says it was derived from {derived_from!r} "
+                f"has {current_parent}, but {where} says it was derived from {derived_from!r} "
                 "(re-parenting is not supported; restore 'parent:').",
             )
         )

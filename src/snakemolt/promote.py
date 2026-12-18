@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import copy
 import io
-import json
 import os
 import re
 import tokenize
@@ -33,10 +32,17 @@ from .errors import SnakemoltError
 from .lifecycle import Outcome, ensure_link, files_read_by, freeze_changes, live_children
 from .naming import check_name
 from .project import Project
-from .resolve import AnalysisFile, get_path, parse_analysis, pointer, read_analysis, resolve
+from .resolve import (
+    MISSING,
+    AnalysisFile,
+    format_config_value,
+    get_path,
+    parse_analysis,
+    pointer,
+    read_analysis,
+    resolve,
+)
 from .txn import Transaction
-
-MISSING = object()
 
 
 def _leaves(data, path=()):
@@ -55,10 +61,6 @@ def _set_path(data: dict, path: tuple, value) -> None:
             current_mapping[key] = {}
         current_mapping = current_mapping[key]
     current_mapping[path[-1]] = copy.deepcopy(value)
-
-
-def _show(value) -> str:
-    return "(unset)" if value is MISSING else json.dumps(value, default=str)
 
 
 def _leaf_map(config: dict) -> dict:
@@ -173,9 +175,9 @@ def _script_changes(before: dict, after: dict) -> list[tuple[str, str, str]]:
             for root in sorted(set(before) | set(after)) if before.get(root) != after.get(root)]
 
 
-def _compute_promotion_impact(name: str, before_cfg: dict, after_cfg: dict, before_plan, after_plan) -> Impact:
+def _compute_promotion_impact(name: str, before_config: dict, after_config: dict, before_plan, after_plan) -> Impact:
     impact = Impact(name)
-    before_leaves, after_leaves = _leaf_map(before_cfg), _leaf_map(after_cfg)
+    before_leaves, after_leaves = _leaf_map(before_config), _leaf_map(after_config)
     for path in sorted(
         set(before_leaves) | set(after_leaves), key=lambda key_path: [str(segment) for segment in key_path]
     ):
@@ -279,13 +281,13 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         plan.renames[name] = new
 
     # the parent's new files
-    praw = yamlio.load(project.analysis_file(parent))
+    parent_raw_config = yamlio.load(project.analysis_file(parent))
     taken_moves = plan.moves + (plan.conflicts if accept_conflicts else [])
     for key_move in taken_moves:
-        _set_path(praw, key_move.path, key_move.child)
-    pcfg_path = project.analysis_file(parent)
+        _set_path(parent_raw_config, key_move.path, key_move.child)
+    parent_config_path = project.analysis_file(parent)
     if taken_moves:
-        plan.writes[pcfg_path] = yamlio.render_preserving(pcfg_path.read_text(), praw)
+        plan.writes[parent_config_path] = yamlio.render_preserving(parent_config_path.read_text(), parent_raw_config)
     child_rules_path = project.rules_file(child)
     parent_rules_path = project.rules_file(parent)
     texts: dict[Path, str] = {}
@@ -330,12 +332,12 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     parent_entries = {
         rule_name: scripts.binding_to_entry(binding) for rule_name, binding in parent_manifest.items()
     }
-    p_manifest_dirty = False
+    parent_manifest_changed = False
     for root, child_binding in sorted(child_manifest.items()):
         try:
-            c_data = scripts.read_binding_bytes(project, child_binding)
-            c_sha = scripts.sha256_bytes(c_data)
-            c_stat = scripts.file_stat(child_binding.abs_path)
+            child_script_bytes = scripts.read_binding_bytes(project, child_binding)
+            child_sha = scripts.sha256_bytes(child_script_bytes)
+            child_file_stat = scripts.file_stat(child_binding.abs_path)
         except (SnakemoltError, OSError) as e:
             plan.blocked.append(str(e))
             continue
@@ -349,35 +351,35 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
                     f"has a script binding for {new_root!r}."
                 )
                 continue
-            fname = Path(child_binding.rel_path).name
-            destination_path = project.scripts_dir(parent) / f"{new_root}/{fname}"
+            file_name = Path(child_binding.rel_path).name
+            destination_path = project.scripts_dir(parent) / f"{new_root}/{file_name}"
             if os.path.lexists(destination_path):
                 plan.blocked.append(
                     f"Cannot copy private script for {new_root!r}: {project.rel(destination_path)} already exists."
                 )
                 continue
-            plan.writes[destination_path] = c_data
-            plan.stats[destination_path] = c_stat
+            plan.writes[destination_path] = child_script_bytes
+            plan.stats[destination_path] = child_file_stat
             parent_entries[new_root] = {
-                "path": f"{new_root}/{fname}",
+                "path": f"{new_root}/{file_name}",
                 "source_owner": child,
                 "source_path": project.rel(child_binding.abs_path),
-                "base_sha256": c_sha,
+                "base_sha256": child_sha,
             }
-            p_manifest_dirty = True
+            parent_manifest_changed = True
             plan.script_moves[new_root] = (project.rel(child_binding.abs_path), project.rel(destination_path))
             continue
         if root in parent_bindings:
-            p_sha = parent_bindings[root].sha256
+            parent_sha = parent_bindings[root].sha256
         else:
             try:
                 shared_script_path = scripts.resolve_shared_script(project, root, override_plan=parent_plan)
-                p_sha = scripts.sha256_bytes(shared_script_path.read_bytes())
+                parent_sha = scripts.sha256_bytes(shared_script_path.read_bytes())
                 plan.clean_extra.append(shared_script_path)
             except SnakemoltError as e:
                 plan.blocked.append(f"Private script for {root!r}: {e}")
                 continue
-        if p_sha == c_sha:
+        if parent_sha == child_sha:
             continue
         if root in parent_manifest:
             plan.blocked.append(
@@ -387,40 +389,40 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             )
             continue
         # Verify parent's script baseline before overwriting.
-        bstate, _bsrc, berr = baselines.script_baseline(root)
-        b_sha = (bstate or {}).get("sha256")
-        if b_sha is None:
+        baseline_state, _baseline_source, baseline_error = baselines.script_baseline(root)
+        baseline_sha = (baseline_state or {}).get("sha256")
+        if baseline_sha is None:
             plan.blocked.append(
                 f"Private script for {root!r} has no verified derivation baseline for {parent} "
-                f"({berr or 'no script identity recorded'}); cannot safely move during full promotion."
+                f"({baseline_error or 'no script identity recorded'}); cannot safely move during full promotion."
             )
             continue
-        if p_sha != b_sha:
+        if parent_sha != baseline_sha:
             plan.blocked.append(
                 f"Private script for {root!r}: {parent}'s effective script changed since {child} was derived "
-                f"(baseline {b_sha[:12]}, {parent} now {p_sha[:12]}, {child} {c_sha[:12]})."
+                f"(baseline {baseline_sha[:12]}, {parent} now {parent_sha[:12]}, {child} {child_sha[:12]})."
             )
             continue
-        fname = Path(child_binding.rel_path).name
-        rel_in_dir = f"{root}/{fname}"
+        file_name = Path(child_binding.rel_path).name
+        rel_in_dir = f"{root}/{file_name}"
         destination_path = project.scripts_dir(parent) / rel_in_dir
         if os.path.lexists(destination_path):
             plan.blocked.append(
                 f"Cannot copy private script for {root!r}: {project.rel(destination_path)} already exists."
             )
             continue
-        plan.writes[destination_path] = c_data
-        plan.stats[destination_path] = c_stat
+        plan.writes[destination_path] = child_script_bytes
+        plan.stats[destination_path] = child_file_stat
         parent_entries[root] = {
             "path": rel_in_dir,
             "source_owner": child,
             "source_path": project.rel(child_binding.abs_path),
-            "base_sha256": c_sha,
+            "base_sha256": child_sha,
             **({"base_rule": child_binding.base_rule} if child_binding.base_rule else {}),
         }
-        p_manifest_dirty = True
+        parent_manifest_changed = True
         plan.script_moves[root] = (project.rel(child_binding.abs_path), project.rel(destination_path))
-    if p_manifest_dirty:
+    if parent_manifest_changed:
         plan.writes[project.scripts_manifest(parent)] = scripts.dump_manifest(parent, parent_entries)
 
     if not (plan.moves or plan.conflicts or parent_rules_path in texts or plan.script_moves):
@@ -450,15 +452,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             )
 
     # simulate: the parent with its new file, the child frozen
-    new_parent = parse_analysis(parent, praw)
+    new_parent = parse_analysis(parent, parent_raw_config)
     frozen_child = AnalysisFile(child, copy.deepcopy(resolved_child.config), frozen=True, frozen_from=parent)
 
-    def loader(proj, name):
+    def loader(loader_project, name):
         if name == parent:
             return new_parent
         if name == child:
             return frozen_child
-        return read_analysis(proj, name)
+        return read_analysis(loader_project, name)
 
     parent_after = resolve(project, parent, loader=loader)
     parent_plan_after = overrides.plan(project, parent_after, texts)
@@ -472,7 +474,7 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     }
     catalog = None
     try:
-        catalog, _amb = scripts.shared_rules_catalog(project)
+        catalog, _ambiguous = scripts.shared_rules_catalog(project)
         plan.parent_impact.scripts = _script_changes(
             scripts.effective_summary(project, resolved_parent, parent_plan, catalog=catalog),
             scripts.effective_summary(
@@ -510,9 +512,9 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     composed = None
     try:
         composed = schema.compose(project)
-        bad = schema.problems(parent_after.config, composed, defaults)
-        if bad:
-            plan.blocked.append(f"{parent}'s configuration would not validate: " + "; ".join(bad))
+        validation_problems = schema.problems(parent_after.config, composed, defaults)
+        if validation_problems:
+            plan.blocked.append(f"{parent}'s configuration would not validate: " + "; ".join(validation_problems))
         child_bad = schema.problems(resolved_child.config, composed, defaults)
         if child_bad:
             plan.blocked.append(f"{child}'s configuration does not validate: " + "; ".join(child_bad))
@@ -578,7 +580,10 @@ def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
     parent_impact = plan.parent_impact
     if parent_impact and (parent_impact.keys or parent_impact.rules or parent_impact.scripts):
         lines.append(f"  {parent} changes:")
-        lines += [f"    {ptr}: {_show(before)} -> {_show(after)}" for ptr, before, after in parent_impact.keys]
+        lines += [
+            f"    {config_pointer}: {format_config_value(before)} -> {format_config_value(after)}"
+            for config_pointer, before, after in parent_impact.keys
+        ]
         lines += [f"    rule {root}: uses {after} (was {before})" for root, before, after in parent_impact.rules]
         lines += [f"    script {root}: {after} (was {before})" for root, before, after in parent_impact.scripts]
     else:
@@ -596,7 +601,8 @@ def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
             f"  Not moved ({child}'s value is the one {parent} had when {child} was derived; {parent} changed it since):"
         )
         lines += [
-            f"    {key_move.pointer}: {parent} keeps {_show(key_move.parent)} ({child} has {_show(key_move.child)})"
+            f"    {key_move.pointer}: {parent} keeps {format_config_value(key_move.parent)} ({child} has "
+            f"{format_config_value(key_move.child)})"
             for key_move in plan.kept
         ]
     lines.append(f"  {child} freezes at its current state (frozen_from: {parent}); its outputs are left unchanged.")
@@ -604,14 +610,18 @@ def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
         verdict = f"{child}'s value is taken" if accept_conflicts else "blocks the promotion"
         lines.append(f"  Conflicts: {parent} also changed these keys since {child} was derived ({verdict}):")
         lines += [
-            f"    {key_move.pointer}: baseline {_show(key_move.base)}, {parent} now {_show(key_move.parent)}, {child} {_show(key_move.child)}"
+            f"    {key_move.pointer}: baseline {format_config_value(key_move.base)}, {parent} now "
+            f"{format_config_value(key_move.parent)}, {child} {format_config_value(key_move.child)}"
             for key_move in plan.conflicts
         ]
     changed = [impact for impact in plan.impacts if impact.keys or impact.rules or impact.scripts]
     if changed:
         lines.append("  Other live analyses that change:")
         for impact in changed:
-            parts = [f"{ptr} {_show(before)} -> {_show(after)}" for ptr, before, after in impact.keys]
+            parts = [
+                f"{config_pointer} {format_config_value(before)} -> {format_config_value(after)}"
+                for config_pointer, before, after in impact.keys
+            ]
             parts += [f"rule {root} uses {after} (was {before})" for root, before, after in impact.rules]
             parts += [f"script {root} {after} (was {before})" for root, before, after in impact.scripts]
             lines.append(f"    {impact.name}: " + "; ".join(parts))
@@ -665,7 +675,7 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
                 for script_path in plan.writes
                 if project.analysis_scripts_dir in script_path.parents
             ],
-            why="the lineage records the commit these files come from",
+            reason="the lineage records the commit these files come from",
         )
         transaction.require_not_running([child, parent, *plan.affected])
         for path, content in plan.writes.items():
@@ -676,7 +686,7 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
             rules=dict(plan.renames),
             accepted_conflicts=[key_move.pointer for key_move in plan.conflicts] if accept_conflicts else [],
             **(
-                {"scripts": {rule_name: dst for rule_name, (_s, dst) in sorted(plan.script_moves.items())}}
+                {"scripts": {rule_name: dst for rule_name, (_source_path, dst) in sorted(plan.script_moves.items())}}
                 if plan.script_moves
                 else {}
             ),
@@ -701,7 +711,9 @@ def promote(project: Project, analysis: str, apply: bool = True, accept_conflict
             lineage.event(project, "promoted_into", **{"from": child}, **fields)
         )
         transaction.write(project.lineage_file(parent), lineage.dumps(parent_lineage))
-    link_notes = [link_note for who in (parent, child) if (link_note := ensure_link(project, who))]
+    link_notes = [
+        link_note for linked_analysis in (parent, child) if (link_note := ensure_link(project, linked_analysis))
+    ]
     changed = [changed_path for changed_path in plan.writes] + [
         project.lineage_file(child),
         project.lineage_file(parent),

@@ -29,11 +29,13 @@ from .errors import SnakemoltError
 from .lifecycle import Outcome, ensure_link, files_read_by
 from .naming import RESERVED_NAMES, check_name
 from .project import Project
-from .promote import MISSING, _leaf_map, _leaves, _rename, _set_path
+from .promote import _leaf_map, _leaves, _rename, _set_path
 from .resolve import (
+    MISSING,
     RESERVED_KEYS,
     AnalysisFile,
     chain,
+    format_config_value,
     get_path,
     parse_analysis,
     parse_pointer,
@@ -63,10 +65,6 @@ _DIRECTIVE_LINE_RE = re.compile(r"^(?P<indent>[ \t]+)(?P<name>[A-Za-z_]\w*)\s*:(
 _SUPERSEDES_RE = re.compile(r"^#:\s*@supersedes\s*:\s*(\S+)")
 _FSTRING_START = getattr(tokenize, "FSTRING_START", None)
 _FSTRING_END = getattr(tokenize, "FSTRING_END", None)
-
-
-def _show(value) -> str:
-    return "(unset)" if value is MISSING else json.dumps(value, default=str)
 
 
 # --- request ------------------------------------------------------------------------------
@@ -107,7 +105,7 @@ def build_request(
             )
         check_name(target, "target analysis")
 
-    sels: list[Selector] = []
+    selected: list[Selector] = []
     cfg_paths: list[tuple[str, ...]] = []
     for raw in configs:
         path = parse_pointer(raw)
@@ -118,7 +116,7 @@ def build_request(
             if path[:len(existing_path)] == existing_path or existing_path[:len(path)] == path:
                 raise SnakemoltError(f"Overlapping config selectors {pointer(existing_path)!r} and {norm!r}.")
         cfg_paths.append(path)
-        sels.append(Selector("config", raw, norm, path))
+        selected.append(Selector("config", raw, norm, path))
 
     seen_rules: set[str] = set()
     for raw in rules:
@@ -128,7 +126,7 @@ def build_request(
         if raw in seen_rules:
             raise SnakemoltError(f"Duplicate rule selector {raw!r}.")
         seen_rules.add(raw)
-        sels.append(Selector("rule", raw, raw))
+        selected.append(Selector("rule", raw, raw))
 
     seen_scripts: set[str] = set()
     for raw in scripts:
@@ -138,13 +136,13 @@ def build_request(
         if raw in seen_scripts:
             raise SnakemoltError(f"Duplicate script selector {raw!r}.")
         seen_scripts.add(raw)
-        sels.append(Selector("script", raw, raw))
+        selected.append(Selector("script", raw, raw))
 
-    if not sels:
+    if not selected:
         raise SnakemoltError(
             "Selective promotion requires at least one selector (--config, --rule, or --script)."
         )
-    return SelectiveRequest(source=source, target=target, selectors=tuple(sels))
+    return SelectiveRequest(source=source, target=target, selectors=tuple(selected))
 
 
 # --- virtual filesystem overlay -----------------------------------------------------------
@@ -253,18 +251,20 @@ def extract_declaration(text: str, decl_line: int) -> DeclSpan:
     header_count = len(header.splitlines())
     start = decl_line
     while start - 1 > header_count:
-        prev = lines[start - 2]
-        if not prev.strip() or not prev.lstrip().startswith("#"):
+        previous_line = lines[start - 2]
+        if not previous_line.strip() or not previous_line.lstrip().startswith("#"):
             break
-        if prev.startswith(overrides.FROZEN_BLOCK_START) or prev.startswith(overrides.FROZEN_BLOCK_END):
+        if previous_line.startswith(overrides.FROZEN_BLOCK_START) or previous_line.startswith(
+            overrides.FROZEN_BLOCK_END
+        ):
             break
         start -= 1
 
-    end_excl, keep_through = overrides._statement_end(lines, decl_line)
-    if end_excl is None:
+    statement_end_exclusive, keep_through = overrides._statement_end(lines, decl_line)
+    if statement_end_exclusive is None:
         raise SnakemoltError(f"Cannot safely tokenize statement at line {decl_line}.")
     # Stop before any frozen block delimiter if encountered inside lines.
-    stop = min(end_excl, len(lines))
+    stop = min(statement_end_exclusive, len(lines))
     for line_index in range(decl_line, stop):
         if lines[line_index].startswith(overrides.FROZEN_BLOCK_START) or lines[line_index].startswith(
             overrides.FROZEN_BLOCK_END
@@ -275,19 +275,19 @@ def extract_declaration(text: str, decl_line: int) -> DeclSpan:
     while stop > min_stop and (not lines[stop - 1].strip() or lines[stop - 1].lstrip().startswith("#")):
         stop -= 1
 
-    def _join(a: int, b: int) -> str:
-        chunk = "".join(lines_keep[a:b])
+    def _join_lines(first_index: int, stop_index: int) -> str:
+        chunk = "".join(lines_keep[first_index:stop_index])
         return chunk if (not chunk or chunk.endswith("\n")) else chunk + "\n"
 
-    htxt = _join(start - 1, decl_line - 1)
-    btxt = _join(decl_line - 1, stop)
+    header_text = _join_lines(start - 1, decl_line - 1)
+    body_text = _join_lines(decl_line - 1, stop)
     return DeclSpan(
         start_line=start,
         decl_line=decl_line,
         end_line=stop + 1,  # 1-based exclusive
-        header_text=htxt,
-        body_text=btxt,
-        text=htxt + btxt,
+        header_text=header_text,
+        body_text=body_text,
+        text=header_text + body_text,
     )
 
 
@@ -346,11 +346,11 @@ def _parse_with_directives(block: str) -> tuple[str, int, list[tuple[str, list[s
         directive_match = _DIRECTIVE_LINE_RE.match(raw)
         if not directive_match:
             return None
-        dname = directive_match.group("name")
+        directive_name = directive_match.group("name")
         rest = directive_match.group("rest")
-        if dname in _CONTROL_KEYWORDS or dname in seen:
+        if directive_name in _CONTROL_KEYWORDS or directive_name in seen:
             return None
-        seen.add(dname)
+        seen.add(directive_name)
         chunk = [raw]
         next_index = line_index + 1
         in_triple: str | None = None
@@ -385,17 +385,17 @@ def _parse_with_directives(block: str) -> tuple[str, int, list[tuple[str, list[s
             next_index += 1
         while len(chunk) > 1 and not chunk[-1].strip():
             chunk.pop()
-        directives.append((dname, chunk, rest))
+        directives.append((directive_name, chunk, rest))
         line_index = next_index
     if body_indent is None or not directives:
         return None
     return header, body_indent, directives
 
 
-def _directive_has_comments(dlines: list[str]) -> bool:
-    src = "\n".join(dlines) + "\n"
+def _directive_has_comments(directive_lines: list[str]) -> bool:
+    directive_source = "\n".join(directive_lines) + "\n"
     try:
-        for token in tokenize.generate_tokens(io.StringIO(src).readline):
+        for token in tokenize.generate_tokens(io.StringIO(directive_source).readline):
             if token.type == tokenize.COMMENT:
                 return True
     except (tokenize.TokenError, IndentationError, SyntaxError):
@@ -403,13 +403,13 @@ def _directive_has_comments(dlines: list[str]) -> bool:
     return False
 
 
-def _parse_params_keywords(dlines: list[str], rest: str) -> dict[str, str] | None:
+def _parse_params_keywords(directive_lines: list[str], rest: str) -> dict[str, str] | None:
     """Parse a ``params:`` directive if it consists solely of keyword ``name=expr`` entries."""
-    if _directive_has_comments(dlines):
+    if _directive_has_comments(directive_lines):
         return None
     parts = [rest.strip()] if rest.strip() else []
     # Raw lines: stripping them would change the text of multi-line strings.
-    parts.extend(dlines[1:])
+    parts.extend(directive_lines[1:])
     joined = "\n".join(parts)
     wrapper = f"_f(\n{joined}\n)"
     try:
@@ -419,18 +419,18 @@ def _parse_params_keywords(dlines: list[str], rest: str) -> dict[str, str] | Non
     call = tree.body
     if not isinstance(call, ast.Call) or call.args:
         return None
-    out: dict[str, str] = {}
+    keyword_expressions: dict[str, str] = {}
     for keyword in call.keywords:
         if keyword.arg is None:
             return None  # **kwargs not merged
         source_segment = ast.get_source_segment(wrapper, keyword.value)
         if source_segment is None:
             return None
-        out[keyword.arg] = source_segment.strip()
-    return out
+        keyword_expressions[keyword.arg] = source_segment.strip()
+    return keyword_expressions
 
 
-def merge_with_blocks(base_block: str, over_block: str) -> str | None:
+def merge_with_blocks(base_block: str, override_block: str) -> str | None:
     """Merge a stacked child ``use rule ... with:`` block onto its parent's ``with:`` block.
 
     Supports disjoint directives, single-value scalar directives (``threads``, ``priority``,
@@ -438,61 +438,65 @@ def merge_with_blocks(base_block: str, over_block: str) -> str | None:
     Returns ``None`` whenever a merge would be ambiguous or drop comments/control flow.
     """
     base_directives = _parse_with_directives(base_block)
-    override_directives = _parse_with_directives(over_block)
+    override_directives = _parse_with_directives(override_block)
     if base_directives is None or override_directives is None:
         return None
-    base_header, base_indent, base_dirs = base_directives
-    _over_header, over_indent, over_dirs = override_directives
+    base_header, base_indent, base_directive_entries = base_directives
+    _override_header, override_indent, override_directive_entries = override_directives
     # The parser skips comment lines between directives; merging would silently drop them.
     # Only the override stub's own hints may go: they carry nothing of the user's.
-    for block, indent in ((base_block, base_indent), (over_block, over_indent)):
+    for block, indent in ((base_block, base_indent), (override_block, override_indent)):
         for line in block.splitlines()[1:]:
             if (line.strip().startswith("#") and len(line) - len(line.lstrip()) <= indent
                     and not overrides.is_stub_hint(line)):
                 return None
 
-    def _reindent(dlines: list[str], from_ind: int, to_ind: int) -> list[str]:
-        if from_ind == to_ind:
-            return list(dlines)
-        out = []
-        pad = " " * to_ind
-        for line in dlines:
+    def _reindent(lines_to_shift: list[str], from_indent: int, to_indent: int) -> list[str]:
+        if from_indent == to_indent:
+            return list(lines_to_shift)
+        reindented = []
+        indent_padding = " " * to_indent
+        for line in lines_to_shift:
             if not line.strip():
-                out.append("")
-            elif len(line) - len(line.lstrip()) >= from_ind:
-                out.append(pad + line[from_ind:])
+                reindented.append("")
+            elif len(line) - len(line.lstrip()) >= from_indent:
+                reindented.append(indent_padding + line[from_indent:])
             else:
-                out.append(line)
-        return out
+                reindented.append(line)
+        return reindented
 
-    merged: dict[str, tuple[list[str], str]] = {name: (list(ls), rest) for name, ls, rest in base_dirs}
-    order = [name for name, _, _ in base_dirs]
-    for dname, ov_lines, ov_rest in over_dirs:
-        if dname not in merged:
-            merged[dname] = (_reindent(ov_lines, over_indent, base_indent), ov_rest)
-            order.append(dname)
-        elif dname == "params":
-            b_lines, b_rest = merged[dname]
-            base_params = _parse_params_keywords(b_lines, b_rest)
-            override_params = _parse_params_keywords(ov_lines, ov_rest)
+    merged: dict[str, tuple[list[str], str]] = {
+        name: (list(directive_lines), rest) for name, directive_lines, rest in base_directive_entries
+    }
+    order = [name for name, _, _ in base_directive_entries]
+    for directive_name, override_lines, override_rest in override_directive_entries:
+        if directive_name not in merged:
+            merged[directive_name] = (_reindent(override_lines, override_indent, base_indent), override_rest)
+            order.append(directive_name)
+        elif directive_name == "params":
+            base_lines, base_rest = merged[directive_name]
+            base_params = _parse_params_keywords(base_lines, base_rest)
+            override_params = _parse_params_keywords(override_lines, override_rest)
             if base_params is None or override_params is None:
                 return None
             combined = {**base_params, **override_params}
-            pad = " " * base_indent
+            indent_padding = " " * base_indent
             inner = " " * (base_indent + 4)
-            rendered = [f"{pad}params:"] + [f"{inner}{k}={v}," for k, v in combined.items()]
-            merged[dname] = (rendered, "")
-        elif dname in _SINGLE_VALUE_DIRECTIVES:
-            b_lines, _ = merged[dname]
-            if _directive_has_comments(b_lines) or _directive_has_comments(ov_lines):
+            rendered = [f"{indent_padding}params:"] + [
+                f"{inner}{param_name}={param_expression}," for param_name, param_expression in combined.items()
+            ]
+            merged[directive_name] = (rendered, "")
+        elif directive_name in _SINGLE_VALUE_DIRECTIVES:
+            base_lines, _ = merged[directive_name]
+            if _directive_has_comments(base_lines) or _directive_has_comments(override_lines):
                 return None
-            merged[dname] = (_reindent(ov_lines, over_indent, base_indent), ov_rest)
+            merged[directive_name] = (_reindent(override_lines, override_indent, base_indent), override_rest)
         else:
             return None
 
     out_lines = [base_header]
-    for dname in order:
-        out_lines.extend(merged[dname][0])
+    for directive_name in order:
+        out_lines.extend(merged[directive_name][0])
     return "\n".join(out_lines) + "\n"
 
 
@@ -503,71 +507,76 @@ def _top_level_symbols(text: str) -> tuple[dict[str, int], list[int]]:
     source = text if text.endswith("\n") else text + "\n"
     level = 0
     depth = 0
-    stmt: list[tokenize.TokenInfo] = []
+    statement_tokens: list[tokenize.TokenInfo] = []
 
     def flush():
-        if not stmt:
+        if not statement_tokens:
             return
-        first = stmt[0]
+        first = statement_tokens[0]
         if first.type != tokenize.NAME:
             return
         keyword = first.string
-        if keyword == "include" and len(stmt) >= 2 and stmt[1].string == ":":
+        if keyword == "include" and len(statement_tokens) >= 2 and statement_tokens[1].string == ":":
             includes.append(first.start[0])
             return
-        if keyword in ("def", "class") and len(stmt) >= 2 and stmt[1].type == tokenize.NAME:
-            symbols.setdefault(stmt[1].string, stmt[1].start[0])
+        if keyword in ("def", "class") and len(statement_tokens) >= 2 and statement_tokens[1].type == tokenize.NAME:
+            symbols.setdefault(statement_tokens[1].string, statement_tokens[1].start[0])
             return
-        if keyword == "async" and len(stmt) >= 3 and stmt[1].string == "def" and stmt[2].type == tokenize.NAME:
-            symbols.setdefault(stmt[2].string, stmt[2].start[0])
+        if (
+            keyword == "async"
+            and len(statement_tokens) >= 3
+            and statement_tokens[1].string == "def"
+            and statement_tokens[2].type == tokenize.NAME
+        ):
+            symbols.setdefault(statement_tokens[2].string, statement_tokens[2].start[0])
             return
         if keyword == "import":
             token_index = 1
-            while token_index < len(stmt):
-                if stmt[token_index].type == tokenize.NAME:
-                    name = stmt[token_index].string
-                    line_number = stmt[token_index].start[0]
+            while token_index < len(statement_tokens):
+                if statement_tokens[token_index].type == tokenize.NAME:
+                    name = statement_tokens[token_index].string
+                    line_number = statement_tokens[token_index].start[0]
                     # Skip dotted tail
-                    while token_index + 2 < len(stmt) and stmt[token_index + 1].string == ".":
+                    while token_index + 2 < len(statement_tokens) and statement_tokens[token_index + 1].string == ".":
                         token_index += 2
                     if (
-                        token_index + 2 < len(stmt)
-                        and stmt[token_index + 1].string == "as"
-                        and stmt[token_index + 2].type == tokenize.NAME
+                        token_index + 2 < len(statement_tokens)
+                        and statement_tokens[token_index + 1].string == "as"
+                        and statement_tokens[token_index + 2].type == tokenize.NAME
                     ):
-                        name = stmt[token_index + 2].string
+                        name = statement_tokens[token_index + 2].string
                         token_index += 2
                     symbols.setdefault(name, line_number)
                 token_index += 1
             return
         if keyword == "from":
             try:
-                imp_idx = next(
+                import_index = next(
                     token_index
-                    for token_index, statement_token in enumerate(stmt)
+                    for token_index, statement_token in enumerate(statement_tokens)
                     if statement_token.type == tokenize.NAME and statement_token.string == "import"
                 )
             except StopIteration:
                 return
-            token_index = imp_idx + 1
-            while token_index < len(stmt):
-                if stmt[token_index].type == tokenize.NAME:
-                    name = stmt[token_index].string
-                    line_number = stmt[token_index].start[0]
+            token_index = import_index + 1
+            while token_index < len(statement_tokens):
+                if statement_tokens[token_index].type == tokenize.NAME:
+                    name = statement_tokens[token_index].string
+                    line_number = statement_tokens[token_index].start[0]
                     if (
-                        token_index + 2 < len(stmt)
-                        and stmt[token_index + 1].string == "as"
-                        and stmt[token_index + 2].type == tokenize.NAME
+                        token_index + 2 < len(statement_tokens)
+                        and statement_tokens[token_index + 1].string == "as"
+                        and statement_tokens[token_index + 2].type == tokenize.NAME
                     ):
-                        name = stmt[token_index + 2].string
+                        name = statement_tokens[token_index + 2].string
                         token_index += 2
                     symbols.setdefault(name, line_number)
                 token_index += 1
             return
         if keyword not in _SNAKEMAKE_KEYWORDS and keyword not in _CONTROL_KEYWORDS:
             # Look for simple top-level assignment `x = ...` or `x: T = ...`
-            for position, statement_token in enumerate(stmt[1:], 1):
-                if statement_token.string == "=" and (position == 1 or stmt[1].string == ":"):
+            for position, statement_token in enumerate(statement_tokens[1:], 1):
+                if statement_token.string == "=" and (position == 1 or statement_tokens[1].string == ":"):
                     symbols.setdefault(keyword, first.start[0])
                     break
 
@@ -576,7 +585,7 @@ def _top_level_symbols(text: str) -> tuple[dict[str, int], list[int]]:
             if token.type == tokenize.INDENT:
                 if level == 0:
                     flush()
-                    stmt = []
+                    statement_tokens = []
                 level += 1
                 continue
             if token.type == tokenize.DEDENT:
@@ -585,7 +594,7 @@ def _top_level_symbols(text: str) -> tuple[dict[str, int], list[int]]:
             if token.type == tokenize.NEWLINE:
                 if level == 0 and depth == 0:
                     flush()
-                    stmt = []
+                    statement_tokens = []
                 continue
             if token.type in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER):
                 continue
@@ -595,7 +604,7 @@ def _top_level_symbols(text: str) -> tuple[dict[str, int], list[int]]:
                 elif token.string in ")]}":
                     depth = max(0, depth - 1)
             if level == 0:
-                stmt.append(token)
+                statement_tokens.append(token)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     flush()
@@ -782,10 +791,10 @@ def _delete_and_prune(data: dict, path: tuple[str, ...], pre_existing_empty: set
         stack.append((current_mapping, key, path[: i + 1]))
         current_mapping = current_mapping[key]
     del current_mapping[path[-1]]
-    for parent, key, anc_path in reversed(stack):
-        if anc_path[0] in RESERVED_KEYS:
+    for parent, key, ancestor_path in reversed(stack):
+        if ancestor_path[0] in RESERVED_KEYS:
             break
-        if isinstance(parent.get(key), dict) and not parent[key] and anc_path not in pre_existing_empty:
+        if isinstance(parent.get(key), dict) and not parent[key] and ancestor_path not in pre_existing_empty:
             del parent[key]
         else:
             break
@@ -906,7 +915,7 @@ class _BaselineResolver:
         self.source_lin = source_lin
         self.target_lin = target_lin
         self.derived = source_lin.get("derived") or {}
-        self.base_obj = self.derived.get("baseline") or {}
+        self.baseline_record = self.derived.get("baseline") or {}
         self._legacy_cache: dict[bool, tuple[dict | None, str | None]] = {}
 
     def _from_paired_transfer(self, kind: SelectorKind, key: str) -> tuple[dict | None, str | None]:
@@ -958,9 +967,9 @@ class _BaselineResolver:
         return None, None
 
     def _from_evidence(self) -> tuple[dict | None, dict | None]:
-        if self.base_obj.get("evidence_version") != lineage.EVIDENCE_VERSION:
+        if self.baseline_record.get("evidence_version") != lineage.EVIDENCE_VERSION:
             return None, None
-        evidence = self.base_obj.get("evidence")
+        evidence = self.baseline_record.get("evidence")
         if not isinstance(evidence, dict):
             return None, None
         ancestor = (evidence.get("ancestors") or {}).get(self.target)
@@ -979,8 +988,8 @@ class _BaselineResolver:
                     self.derived.get("project_commit"),
                     self.target,
                     self.derived.get("parent"),
-                    self.base_obj.get("chain"),
-                    self.base_obj.get("overrides"),
+                    self.baseline_record.get("chain"),
+                    self.baseline_record.get("overrides"),
                     need_code=need_code,
                 )
         return self._legacy_cache[need_code]
@@ -988,100 +997,111 @@ class _BaselineResolver:
     def _commit12(self) -> str:
         return str(self.derived.get("project_commit"))[:12]
 
-    def _settle(self, item: str, git_state: dict | None, ev_state: dict | None, same) -> tuple[dict | None, str | None, str | None]:
+    def _settle(
+        self, item: str, git_state: dict | None, evidence_state: dict | None, same_state
+    ) -> tuple[dict | None, str | None, str | None]:
         """Prefer the derivation commit; stored evidence must agree with it, and is used alone only
         when the commit cannot be read (missing after a rewrite, no repository)."""
         if git_state is not None:
-            if ev_state is not None:
-                if not same(git_state, ev_state):
+            if evidence_state is not None:
+                if not same_state(git_state, evidence_state):
                     return None, None, (
                         f"the derivation evidence in {self.project.rel(self.project.lineage_file(self.source))} "
                         f"disagrees with commit {self._commit12()} for {item} "
-                        f"(evidence {json.dumps(ev_state, default=str, sort_keys=True)}, "
+                        f"(evidence {json.dumps(evidence_state, default=str, sort_keys=True)}, "
                         f"commit {json.dumps(git_state, default=str, sort_keys=True)}); cannot verify the baseline"
                     )
                 return git_state, "derived", None
             return git_state, f"legacy_git:{self._commit12()}", None
-        if ev_state is not None:
-            return ev_state, "derived", None
+        if evidence_state is not None:
+            return evidence_state, "derived", None
         return None, None, None
 
     def config_baseline(self, path: tuple[str, ...]) -> tuple[dict | None, str | None, str | None]:
         """Return ``(state, source_label, error)`` where state is ``{present, value, origin}``."""
-        norm = pointer(path)
-        transfer_snapshot, src = self._from_paired_transfer("config", norm)
+        config_pointer = pointer(path)
+        transfer_snapshot, transfer_source = self._from_paired_transfer("config", config_pointer)
         if transfer_snapshot is not None:
-            return transfer_snapshot, src, None
-        ev_state = None
+            return transfer_snapshot, transfer_source, None
+        evidence_state = None
         ancestor, _shared = self._from_evidence()
         if ancestor is not None:
-            cfg = lineage.ancestor_config_from_evidence(self.base_obj, ancestor)
-            if cfg is not None:
-                val = get_path(cfg, path, MISSING)
+            evidence_config = lineage.ancestor_config_from_evidence(self.baseline_record, ancestor)
+            if evidence_config is not None:
+                evidence_value = get_path(evidence_config, path, MISSING)
                 origins = ancestor.get("origins") or {}
-                ev_state = {"present": val is not MISSING, "value": None if val is MISSING else copy.deepcopy(val),
-                            "origin": origins.get(norm) if val is not MISSING else None}
+                evidence_state = {
+                    "present": evidence_value is not MISSING,
+                    "value": None if evidence_value is MISSING else copy.deepcopy(evidence_value),
+                    "origin": origins.get(config_pointer) if evidence_value is not MISSING else None,
+                }
         git_state = None
-        record, err = self._from_legacy(need_code=False)
+        record, legacy_error = self._from_legacy(need_code=False)
         if record is not None:
-            rcfg = record["ancestor"]["config"]
-            rval = get_path(rcfg, path, MISSING)
-            if self.target == self.derived.get("parent") and isinstance(self.base_obj.get("config"), dict):
-                bval = get_path(self.base_obj["config"], path, MISSING)
-                if not yamlio.values_equal(rval, bval):
+            recorded_config = record["ancestor"]["config"]
+            recorded_value = get_path(recorded_config, path, MISSING)
+            if self.target == self.derived.get("parent") and isinstance(self.baseline_record.get("config"), dict):
+                baseline_value = get_path(self.baseline_record["config"], path, MISSING)
+                if not yamlio.values_equal(recorded_value, baseline_value):
                     return None, None, (
                         f"reconstructed value at commit {self._commit12()} "
                         "disagrees with recorded baseline.config"
                     )
             git_state = {
-                "present": rval is not MISSING,
-                "value": None if rval is MISSING else copy.deepcopy(rval),
-                "origin": (record["ancestor"].get("origins") or {}).get(norm)
-                if rval is not MISSING
+                "present": recorded_value is not MISSING,
+                "value": None if recorded_value is MISSING else copy.deepcopy(recorded_value),
+                "origin": (record["ancestor"].get("origins") or {}).get(config_pointer)
+                if recorded_value is not MISSING
                 else None,
             }
         state, label, mismatch = self._settle(
-            f"config {norm}", git_state, ev_state,
-            lambda a, b: a["present"] == b["present"] and yamlio.values_equal(a["value"], b["value"])
-            and a["origin"] == b["origin"],
+            f"config {config_pointer}",
+            git_state,
+            evidence_state,
+            lambda git_snapshot, evidence_snapshot: git_snapshot["present"] == evidence_snapshot["present"]
+            and yamlio.values_equal(git_snapshot["value"], evidence_snapshot["value"])
+            and git_snapshot["origin"] == evidence_snapshot["origin"],
         )
         if state is not None or mismatch is not None:
             return state, label, mismatch
-        if self.target == self.derived.get("parent") and isinstance(self.base_obj.get("config"), dict):
-            bval = get_path(self.base_obj["config"], path, MISSING)
+        if self.target == self.derived.get("parent") and isinstance(self.baseline_record.get("config"), dict):
+            baseline_value = get_path(self.baseline_record["config"], path, MISSING)
             return (
-                {"present": bval is not MISSING, "value": None if bval is MISSING else copy.deepcopy(bval),
-                 "origin": None},
+                {
+                    "present": baseline_value is not MISSING,
+                    "value": None if baseline_value is MISSING else copy.deepcopy(baseline_value),
+                    "origin": None,
+                },
                 "legacy_derived_config",
                 None,
             )
-        return None, None, f"missing verified baseline for {self.target!r} ({err})"
+        return None, None, f"missing verified baseline for {self.target!r} ({legacy_error})"
 
     def rule_baseline(self, root: str, rule_kind: str, target_rule_name: str) -> tuple[dict | None, str | None, str | None]:
-        transfer_snapshot, src = self._from_paired_transfer("rule", root)
+        transfer_snapshot, transfer_source = self._from_paired_transfer("rule", root)
         if transfer_snapshot is not None:
-            return transfer_snapshot, src, None
-        ev_state = None
+            return transfer_snapshot, transfer_source, None
+        evidence_state = None
         ancestor, shared = self._from_evidence()
         if ancestor is not None and shared is not None:
             if rule_kind == "override":
-                ev_state = {
+                evidence_state = {
                     "kind": "override",
                     "versions": copy.deepcopy((ancestor.get("rule_versions") or {}).get(root, [])),
                     "shared": copy.deepcopy(shared.get(root)),
                 }
             else:
-                ev_state = {"kind": "added",
+                evidence_state = {"kind": "added",
                             "added": copy.deepcopy((ancestor.get("added_rules") or {}).get(target_rule_name))}
         git_state = None
-        record, err = self._from_legacy(need_code=True)
+        record, legacy_error = self._from_legacy(need_code=True)
         if record is not None:
-            r_anc = record["ancestor"]
-            r_shared = record["shared_rules"]
+            recorded_ancestor = record["ancestor"]
+            recorded_shared_rules = record["shared_rules"]
             if rule_kind == "override":
-                if root not in r_shared and record.get("submodule_dirs"):
-                    if ev_state is not None:
-                        return ev_state, "derived", None  # the commit cannot show submodule rules
+                if root not in recorded_shared_rules and record.get("submodule_dirs"):
+                    if evidence_state is not None:
+                        return evidence_state, "derived", None  # the commit cannot show submodule rules
                     return (
                         None,
                         None,
@@ -1091,48 +1111,51 @@ class _BaselineResolver:
                         ),
                     )
                 git_state = {"kind": "override",
-                             "versions": copy.deepcopy((r_anc.get("rule_versions") or {}).get(root, [])),
-                             "shared": copy.deepcopy(r_shared.get(root))}
+                             "versions": copy.deepcopy((recorded_ancestor.get("rule_versions") or {}).get(root, [])),
+                             "shared": copy.deepcopy(recorded_shared_rules.get(root))}
             else:
                 git_state = {"kind": "added",
-                             "added": copy.deepcopy((r_anc.get("added_rules") or {}).get(target_rule_name))}
+                             "added": copy.deepcopy((recorded_ancestor.get("added_rules") or {}).get(target_rule_name))}
 
-        def same(a: dict, b: dict) -> bool:
-            if a["kind"] == "added":
-                return yamlio.values_equal(a["added"], b["added"])
-            sa, sb = a.get("shared") or {}, b.get("shared") or {}
-            return (yamlio.values_equal(a["versions"], b["versions"])
-                    and sa.get("file") == sb.get("file") and sa.get("fingerprint") == sb.get("fingerprint"))
+        def same_rule_state(git_snapshot: dict, evidence_snapshot: dict) -> bool:
+            if git_snapshot["kind"] == "added":
+                return yamlio.values_equal(git_snapshot["added"], evidence_snapshot["added"])
+            git_shared, evidence_shared = git_snapshot.get("shared") or {}, evidence_snapshot.get("shared") or {}
+            return (
+                yamlio.values_equal(git_snapshot["versions"], evidence_snapshot["versions"])
+                and git_shared.get("file") == evidence_shared.get("file")
+                and git_shared.get("fingerprint") == evidence_shared.get("fingerprint")
+            )
 
-        state, label, mismatch = self._settle(f"rule {root}", git_state, ev_state, same)
+        state, label, mismatch = self._settle(f"rule {root}", git_state, evidence_state, same_rule_state)
         if state is not None or mismatch is not None:
             return state, label, mismatch
-        return None, None, f"missing verified rule baseline for {self.target!r} ({err})"
+        return None, None, f"missing verified rule baseline for {self.target!r} ({legacy_error})"
 
     @staticmethod
     def _script_state(ancestor: dict, shared: dict, root: str) -> dict | None:
         if root in (ancestor.get("scripts") or {}):
             return copy.deepcopy(ancestor["scripts"][root])
-        sr = shared.get(root)
-        if isinstance(sr, dict) and isinstance(sr.get("script"), dict):
-            return {"owner": "shared", **copy.deepcopy(sr["script"])}
+        shared_rule = shared.get(root)
+        if isinstance(shared_rule, dict) and isinstance(shared_rule.get("script"), dict):
+            return {"owner": "shared", **copy.deepcopy(shared_rule["script"])}
         return None
 
     def script_baseline(self, root: str) -> tuple[dict | None, str | None, str | None]:
-        transfer_snapshot, src = self._from_paired_transfer("script", root)
+        transfer_snapshot, transfer_source = self._from_paired_transfer("script", root)
         if transfer_snapshot is not None:
-            return transfer_snapshot, src, None
-        ev_state = None
-        ev_present = False
+            return transfer_snapshot, transfer_source, None
+        evidence_state = None
+        evidence_present = False
         ancestor, shared = self._from_evidence()
         if ancestor is not None and shared is not None:
-            ev_present = True
-            ev_state = self._script_state(ancestor, shared, root)
+            evidence_present = True
+            evidence_state = self._script_state(ancestor, shared, root)
         git_state = None
-        record, err = self._from_legacy(need_code=True)
+        record, legacy_error = self._from_legacy(need_code=True)
         if record is not None:
             git_state = self._script_state(record["ancestor"], record["shared_rules"], root)
-            if git_state is None and ev_state is None:
+            if git_state is None and evidence_state is None:
                 return None, None, (
                     f"cannot verify historical script identity for {root!r} from commit {self._commit12()}"
                 )
@@ -1141,26 +1164,31 @@ class _BaselineResolver:
                     f"the derivation evidence records a script for {root!r} that commit {self._commit12()} "
                     "does not show; cannot verify the baseline"
                 )
-            if ev_present and ev_state is None:
+            if evidence_present and evidence_state is None:
                 return None, None, (
                     f"commit {self._commit12()} shows a script for {root!r} that the derivation evidence "
                     "does not record; cannot verify the baseline"
                 )
         state, label, mismatch = self._settle(
-            f"script {root}", git_state, ev_state,
-            lambda a, b: a.get("owner") == b.get("owner") and a.get("sha256") == b.get("sha256"),
+            f"script {root}",
+            git_state,
+            evidence_state,
+            lambda git_snapshot, evidence_snapshot: git_snapshot.get("owner") == evidence_snapshot.get("owner")
+            and git_snapshot.get("sha256") == evidence_snapshot.get("sha256"),
         )
         if state is not None or mismatch is not None:
             return state, label, mismatch
-        if ev_present:
+        if evidence_present:
             return None, None, f"derivation evidence for {self.target!r} has no verified script identity for {root!r}"
-        return None, None, f"missing verified script baseline for {self.target!r} ({err})"
+        return None, None, f"missing verified script baseline for {self.target!r} ({legacy_error})"
 
 
 # --- target validation --------------------------------------------------------------------
 
 
-def _validate_target_and_chain(project: Project, source: str, req_target: str | None) -> tuple[AnalysisFile, str, list[AnalysisFile], dict, dict]:
+def _validate_target_and_chain(
+    project: Project, source: str, requested_target: str | None
+) -> tuple[AnalysisFile, str, list[AnalysisFile], dict, dict]:
     if not project.exists(source):
         raise SnakemoltError(
             f"Source analysis {source!r} does not exist (no exact match for {project.rel(project.analysis_file(source))})."
@@ -1172,7 +1200,7 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
         raise SnakemoltError(
             f"{source!r} has no parent. Promoting into config/defaults.yaml is not supported."
         )
-    target = req_target if req_target is not None else own.parent
+    target = requested_target if requested_target is not None else own.parent
     if target in RESERVED_NAMES:
         raise SnakemoltError(f"Cannot selectively promote into reserved target {target!r}.")
     if target == source:
@@ -1181,32 +1209,33 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
         raise SnakemoltError(
             f"Target analysis {target!r} does not exist (check exact spelling for {project.rel(project.analysis_file(target))})."
         )
-    tfile = read_analysis(project, target)
-    if tfile.frozen:
+    target_analysis_file = read_analysis(project, target)
+    if target_analysis_file.frozen:
         raise SnakemoltError(
             f"Target analysis {target!r} is frozen; selective promotion requires a live ancestor."
         )
-    src_chain = chain(project, source)
-    names = [analysis_file.name for analysis_file in src_chain]
+    source_chain = chain(project, source)
+    names = [analysis_file.name for analysis_file in source_chain]
     if target not in names:
         # Explain frozen boundary or descendant if applicable.
-        if src_chain[0].frozen:
-            cur = src_chain[0].frozen_from
-            seen = {src_chain[0].name}
-            while cur and cur not in seen:
-                if cur == target:
+        if source_chain[0].frozen:
+            current_ancestor = source_chain[0].frozen_from
+            seen = {source_chain[0].name}
+            while current_ancestor and current_ancestor not in seen:
+                if current_ancestor == target:
                     raise SnakemoltError(
-                        f"Cannot promote {source!r} to {target!r}: path crosses frozen boundary at {src_chain[0].name!r}."
+                        f"Cannot promote {source!r} to {target!r}: path crosses frozen boundary at "
+                        f"{source_chain[0].name!r}."
                     )
-                seen.add(cur)
+                seen.add(current_ancestor)
                 try:
-                    chain_file = read_analysis(project, cur)
-                    cur = chain_file.frozen_from if chain_file.frozen else chain_file.parent
+                    chain_file = read_analysis(project, current_ancestor)
+                    current_ancestor = chain_file.frozen_from if chain_file.frozen else chain_file.parent
                 except SnakemoltError:
                     break
         try:
-            t_chain = [analysis_file.name for analysis_file in chain(project, target)]
-            if source in t_chain:
+            target_chain_names = [analysis_file.name for analysis_file in chain(project, target)]
+            if source in target_chain_names:
                 raise SnakemoltError(
                     f"Target {target!r} is a descendant of {source!r}, not an ancestor."
                 )
@@ -1217,8 +1246,8 @@ def _validate_target_and_chain(project: Project, source: str, req_target: str | 
             f"Target {target!r} is not a strict live ancestor of {source!r} "
             f"(current live chain: {' -> '.join(names)})."
         )
-    t_idx = names.index(target)
-    edge_chain = src_chain[t_idx:]
+    target_index = names.index(target)
+    edge_chain = source_chain[target_index:]
     if any(analysis_file.frozen for analysis_file in edge_chain):
         frozen_names = [analysis_file.name for analysis_file in edge_chain if analysis_file.frozen]
         raise SnakemoltError(
@@ -1301,18 +1330,18 @@ def _compute_unified_diff(project: Project, path: Path, new_val: str | bytes | N
     )
 
 
-def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePlan:
+def make_selective_plan(project: Project, request: SelectiveRequest) -> SelectivePlan:
     """Build a complete, read-only selective promotion plan in memory."""
-    source_analysis, target, edge_chain, source_lin, target_lin = _validate_target_and_chain(
+    source_analysis, target, edge_chain, source_lineage, target_lineage = _validate_target_and_chain(
         project,
-        req.source,
-        req.target,
+        request.source,
+        request.target,
     )
-    source = req.source
+    source = request.source
     edge_names = [analysis_file.name for analysis_file in edge_chain]
     intermediates = edge_names[1:-1]  # strictly between target and source
     plan = SelectivePlan(
-        request=req,
+        request=request,
         source=source,
         target=target,
         source_parent=source_analysis.parent,
@@ -1363,7 +1392,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
         if info.script_rel:
             _record_hash(hashes, project.root / info.script_rel)
 
-    baselines = _BaselineResolver(project, source, target, edge_names, source_lin, target_lin)
+    baselines = _BaselineResolver(project, source, target, edge_names, source_lineage, target_lineage)
 
     source_config_path = project.analysis_file(source)
     target_config_path = project.analysis_file(target)
@@ -1388,53 +1417,60 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
     seen_canon_rules: dict[str, str] = {}
     seen_canon_scripts: dict[str, str] = {}
 
-    for selector in req.selectors:
+    for selector in request.selectors:
         if selector.kind == "config":
             assert selector.path is not None
             path = selector.path
             norm = selector.key
-            kind_res, val, detail_ptr = _config_lookup_detail(source_analysis.data, path)
-            if kind_res == "list_index":
+            lookup_kind, source_value, lookup_stop_pointer = _config_lookup_detail(source_analysis.data, path)
+            if lookup_kind == "list_index":
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "blocked",
-                        f"Config pointer {norm!r} indexes into a list at {detail_ptr!r}; select the whole list instead.",
+                        f"Config pointer {norm!r} indexes into a list at {lookup_stop_pointer!r}; select the whole "
+                        f"list instead.",
                     )
                 )
                 continue
-            if kind_res == "scalar_parent":
+            if lookup_kind == "scalar_parent":
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "blocked",
-                        f"Config pointer {norm!r} cannot descend through non-mapping value at {detail_ptr!r} in {source}.",
+                        f"Config pointer {norm!r} cannot descend through non-mapping value at "
+                        f"{lookup_stop_pointer!r} in {source}.",
                     )
                 )
                 continue
-            if kind_res == "missing":
-                eff_kind, _ev, eff_ptr = _config_lookup_detail(resolved_source.config, path)
-                if eff_kind == "list_index":
-                    msg = f"Config pointer {norm!r} indexes into a list at {eff_ptr!r}; select the whole list instead."
-                elif eff_kind == "found":
+            if lookup_kind == "missing":
+                effective_lookup_kind, _effective_value, effective_stop_pointer = _config_lookup_detail(
+                    resolved_source.config, path
+                )
+                if effective_lookup_kind == "list_index":
+                    block_reason = (
+                        f"Config pointer {norm!r} indexes into a list at {effective_stop_pointer!r}; "
+                        "select the whole list instead."
+                    )
+                elif effective_lookup_kind == "found":
                     origin = resolved_source.origins.get(path, "an ancestor or defaults")
-                    msg = f"Config pointer {norm!r} is inherited ({origin}), not explicitly owned by {source}."
+                    block_reason = f"Config pointer {norm!r} is inherited ({origin}), not explicitly owned by {source}."
                 else:
-                    msg = f"Config pointer {norm!r} is not set in {source}."
-                plan.units.append(UnitPlan(selector, norm, "blocked", msg))
+                    block_reason = f"Config pointer {norm!r} is not set in {source}."
+                plan.units.append(UnitPlan(selector, norm, "blocked", block_reason))
                 continue
-            if isinstance(val, dict):
-                leaves = sorted(pointer(path + lp) for lp, _ in _leaves(val))
+            if isinstance(source_value, dict):
+                leaves = sorted(pointer(path + leaf_path) for leaf_path, _ in _leaves(source_value))
                 if leaves:
-                    msg = (
+                    block_reason = (
                         f"Config pointer {norm!r} addresses a mapping, not a leaf value. "
                         f"Select individual leaf pointers instead: {', '.join(leaves)}."
                     )
                 else:
-                    msg = f"Config pointer {norm!r} addresses an empty mapping with no eligible leaf pointers."
-                plan.units.append(UnitPlan(selector, norm, "blocked", msg))
+                    block_reason = f"Config pointer {norm!r} addresses an empty mapping with no eligible leaf pointers."
+                plan.units.append(UnitPlan(selector, norm, "blocked", block_reason))
                 continue
 
             # Shape-change checks on target delta and effective target config.
@@ -1450,8 +1486,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     break
             if shape_err is None:
                 cur_raw = get_path(target_config, path, MISSING)
-                cur_eff = get_path(resolved_target.config, path, MISSING)
-                if isinstance(cur_raw, dict) or isinstance(cur_eff, dict):
+                current_effective_value = get_path(resolved_target.config, path, MISSING)
+                if isinstance(cur_raw, dict) or isinstance(current_effective_value, dict):
                     shape_err = (
                         f"Promoting {norm!r} would replace mapping at {norm!r} in {target} with a non-mapping value."
                     )
@@ -1466,57 +1502,58 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 "value": None if now_val is MISSING else copy.deepcopy(now_val),
                 "origin": now_origin,
             }
-            if now_val is not MISSING and yamlio.values_equal(val, now_val):
+            if now_val is not MISSING and yamlio.values_equal(source_value, now_val):
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "redundant",
-                        f"{target} already has {norm} = {_show(val)}; leaving {source}'s local pin untouched.",
+                        f"{target} already has {norm} = {format_config_value(source_value)}; leaving {source}'s "
+                        f"local pin untouched.",
                         config_path=path,
-                        source_value=val,
+                        source_value=source_value,
                         target_before=now_val,
                         target_before_origin=now_origin,
                     )
                 )
                 continue
 
-            bstate, bsrc, berr = baselines.config_baseline(path)
-            if bstate is None:
+            baseline_state, baseline_source, baseline_error = baselines.config_baseline(path)
+            if baseline_state is None:
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "blocked",
-                        f"{norm}: {berr}",
+                        f"{norm}: {baseline_error}",
                         config_path=path,
-                        source_value=val,
+                        source_value=source_value,
                         target_before=now_val,
                         target_before_origin=now_origin,
                     )
                 )
                 continue
-            b_val = bstate["value"] if bstate.get("present") else MISSING
-            b_origin = bstate.get("origin")
-            val_same = yamlio.values_equal(now_val, b_val)
-            origin_same = (b_origin is None) or (now_origin == b_origin)
+            baseline_value = baseline_state["value"] if baseline_state.get("present") else MISSING
+            baseline_origin = baseline_state.get("origin")
+            val_same = yamlio.values_equal(now_val, baseline_value)
+            origin_same = (baseline_origin is None) or (now_origin == baseline_origin)
             if val_same and origin_same:
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "move",
-                        baseline_source=bsrc,
+                        baseline_source=baseline_source,
                         config_path=path,
-                        source_value=copy.deepcopy(val),
+                        source_value=copy.deepcopy(source_value),
                         target_before=now_val,
                         target_before_origin=now_origin,
-                        base_value=b_val,
-                        base_origin=b_origin,
+                        base_value=baseline_value,
+                        base_origin=baseline_origin,
                         before_target_state=now_state,
                         after_target_state={
                             "present": True,
-                            "value": copy.deepcopy(val),
+                            "value": copy.deepcopy(source_value),
                             "origin": f"analysis:{target}",
                         },
                     )
@@ -1527,32 +1564,33 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         selector,
                         norm,
                         "blocked",
-                        f"Conflict at {norm}: ownership in {target} changed from {b_origin!r} to {now_origin!r} "
-                        f"since baseline ({bsrc}) even though value stayed {_show(now_val)}.",
-                        baseline_source=bsrc,
+                        f"Conflict at {norm}: ownership in {target} changed from {baseline_origin!r} to {now_origin!r} "
+                        f"since baseline ({baseline_source}) even though value stayed {format_config_value(now_val)}.",
+                        baseline_source=baseline_source,
                         config_path=path,
-                        source_value=val,
+                        source_value=source_value,
                         target_before=now_val,
                         target_before_origin=now_origin,
-                        base_value=b_val,
-                        base_origin=b_origin,
+                        base_value=baseline_value,
+                        base_origin=baseline_origin,
                     )
                 )
-            elif yamlio.values_equal(val, b_val):
+            elif yamlio.values_equal(source_value, baseline_value):
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "blocked",
-                        f"Stale reversal at {norm}: {source} has baseline value {_show(val)}, while {target} "
-                        f"changed it to {_show(now_val)} (since {bsrc}).",
-                        baseline_source=bsrc,
+                        f"Stale reversal at {norm}: {source} has baseline value {format_config_value(source_value)}, "
+                        f"while {target} "
+                        f"changed it to {format_config_value(now_val)} (since {baseline_source}).",
+                        baseline_source=baseline_source,
                         config_path=path,
-                        source_value=val,
+                        source_value=source_value,
                         target_before=now_val,
                         target_before_origin=now_origin,
-                        base_value=b_val,
-                        base_origin=b_origin,
+                        base_value=baseline_value,
+                        base_origin=baseline_origin,
                     )
                 )
             else:
@@ -1561,15 +1599,16 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         selector,
                         norm,
                         "blocked",
-                        f"Conflict at {norm}: baseline {_show(b_val)} ({bsrc}), {target} now {_show(now_val)}, "
-                        f"{source} proposes {_show(val)}.",
-                        baseline_source=bsrc,
+                        f"Conflict at {norm}: baseline {format_config_value(baseline_value)} ({baseline_source}), "
+                        f"{target} now {format_config_value(now_val)}, "
+                        f"{source} proposes {format_config_value(source_value)}.",
+                        baseline_source=baseline_source,
                         config_path=path,
-                        source_value=val,
+                        source_value=source_value,
                         target_before=now_val,
                         target_before_origin=now_origin,
-                        base_value=b_val,
-                        base_origin=b_origin,
+                        base_value=baseline_value,
+                        base_origin=baseline_origin,
                     )
                 )
 
@@ -1599,24 +1638,27 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 seen_canon_rules[matched_root] = raw
                 source_versions = [version for version in matched_versions if version.analysis == source]
                 if not source_versions:
-                    owners = sorted({version.analysis for version in matched_versions})
+                    owning_analyses = sorted({version.analysis for version in matched_versions})
                     plan.units.append(
                         UnitPlan(
                             selector,
                             matched_root,
                             "blocked",
-                            f"Rule {raw!r} is inherited from {', '.join(owners)}, not owned by {source}.",
+                            f"Rule {raw!r} is inherited from {', '.join(owning_analyses)}, not owned by {source}.",
                         )
                     )
                     continue
                 if len(source_versions) > 1:
-                    locs = ", ".join(f"{project.rel(version.file)}:{version.line}" for version in source_versions)
+                    override_locations = ", ".join(
+                        f"{project.rel(version.file)}:{version.line}" for version in source_versions
+                    )
                     plan.units.append(
                         UnitPlan(
                             selector,
                             matched_root,
                             "blocked",
-                            f"Ambiguous ownership of rule {matched_root!r} in {source}: multiple overrides ({locs}).",
+                            f"Ambiguous ownership of rule {matched_root!r} in {source}: multiple overrides "
+                            f"({override_locations}).",
                         )
                     )
                     continue
@@ -1652,8 +1694,12 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     )
                     continue
                 new_name = source_version.name[: -len(source)] + target
-                s_lines = source_rules_text.splitlines()
-                if len(s_lines[source_version.line - 1]) - len(s_lines[source_version.line - 1].lstrip()) != 0:
+                source_rule_lines = source_rules_text.splitlines()
+                if (
+                    len(source_rule_lines[source_version.line - 1])
+                    - len(source_rule_lines[source_version.line - 1].lstrip())
+                    != 0
+                ):
                     plan.units.append(
                         UnitPlan(
                             selector,
@@ -1700,7 +1746,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     for version in target_plan.versions.get(matched_root, [])
                     if version.analysis == target and version.copied
                 ]
-                t_visible = target_plan.newest(matched_root)
+                target_visible_version = target_plan.newest(matched_root)
                 merged_body: str | None = None
                 target_span: DeclSpan | None = None
                 merged_into_target = False
@@ -1793,16 +1839,16 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                             )
                         )
                         continue
-                    if source_version.extends != t_visible:
+                    if source_version.extends != target_visible_version:
                         if not (
                             source_version.extends
                             in (
                                 [version.name for version in target_plan.versions.get(matched_root, [])]
                                 + [matched_root]
                             )
-                            and source_version.supersedes == t_visible
+                            and source_version.supersedes == target_visible_version
                         ):
-                            ext_owner = next(
+                            extended_version_owner = next(
                                 (
                                     version.analysis
                                     for version in matched_versions
@@ -1810,33 +1856,39 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                                 ),
                                 None,
                             )
-                            if ext_owner in intermediates:
-                                msg = (
-                                    f"{source_version.name!r} extends {ext_owner}-only version {source_version.extends!r}, which is not "
-                                    f"visible at {target!r} (visible: {t_visible!r}). Promote {ext_owner}'s version "
+                            if extended_version_owner in intermediates:
+                                block_reason = (
+                                    f"{source_version.name!r} extends {extended_version_owner}-only version "
+                                    f"{source_version.extends!r}, which is not "
+                                    f"visible at {target!r} (visible: {target_visible_version!r}). Promote "
+                                    f"{extended_version_owner}'s version "
                                     f"first or rebase {source_version.name!r} manually."
                                 )
                             else:
-                                msg = (
+                                block_reason = (
                                     f"{source_version.name!r} extends {source_version.extends!r}, which does not match the version visible "
-                                    f"at {target!r} ({t_visible!r})."
+                                    f"at {target!r} ({target_visible_version!r})."
                                 )
-                            plan.units.append(UnitPlan(selector, matched_root, "blocked", msg))
+                            plan.units.append(UnitPlan(selector, matched_root, "blocked", block_reason))
                             continue
 
                 # Check target rule baseline.
-                tvblocks = overrides.version_blocks(target_plan)
+                target_version_blocks = overrides.version_blocks(target_plan)
                 now_versions = [
-                    [version.name, version.analysis, overrides.fingerprint(txt)]
-                    for version, (_vn, txt) in zip(
-                        target_plan.versions.get(matched_root, []), tvblocks.get(matched_root, [])
+                    [version.name, version.analysis, overrides.fingerprint(version_text)]
+                    for version, (_block_version_name, version_text) in zip(
+                        target_plan.versions.get(matched_root, []), target_version_blocks.get(matched_root, [])
                     )
                 ]
                 now_shared = shared_evidence_now.get(matched_root)
                 now_state = {"kind": "override", "versions": now_versions, "shared": now_shared}
-                bstate, bsrc, berr = baselines.rule_baseline(matched_root, "override", new_name)
-                if bstate is None:
-                    plan.units.append(UnitPlan(selector, matched_root, "blocked", f"rule {matched_root}: {berr}"))
+                baseline_state, baseline_source, baseline_error = baselines.rule_baseline(
+                    matched_root, "override", new_name
+                )
+                if baseline_state is None:
+                    plan.units.append(
+                        UnitPlan(selector, matched_root, "blocked", f"rule {matched_root}: {baseline_error}")
+                    )
                     continue
                 if matched_root in shared_ambiguous:
                     plan.units.append(
@@ -1848,7 +1900,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         )
                     )
                     continue
-                if bstate.get("shared") is None and now_shared is not None:
+                if baseline_state.get("shared") is None and now_shared is not None:
                     plan.units.append(
                         UnitPlan(
                             selector,
@@ -1858,19 +1910,20 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         )
                     )
                     continue
-                if not yamlio.values_equal(bstate.get("versions"), now_versions):
+                if not yamlio.values_equal(baseline_state.get("versions"), now_versions):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             matched_root,
                             "blocked",
-                            f"Conflict on rule {matched_root!r}: {target}'s override chain changed since baseline ({bsrc}) "
-                            f"from {bstate.get('versions')} to {now_versions}.",
+                            f"Conflict on rule {matched_root!r}: {target}'s override chain changed since baseline "
+                            f"({baseline_source}) "
+                            f"from {baseline_state.get('versions')} to {now_versions}.",
                         )
                     )
                     continue
                 if not yamlio.values_equal(
-                    (bstate.get("shared") or {}).get("fingerprint"),
+                    (baseline_state.get("shared") or {}).get("fingerprint"),
                     (now_shared or {}).get("fingerprint"),
                 ):
                     plan.units.append(
@@ -1878,18 +1931,20 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                             selector,
                             matched_root,
                             "blocked",
-                            f"Conflict on rule {matched_root!r}: shared rule {matched_root!r} changed since baseline ({bsrc}).",
+                            f"Conflict on rule {matched_root!r}: shared rule {matched_root!r} changed since baseline "
+                            f"({baseline_source}).",
                         )
                     )
                     continue
-                if (bstate.get("shared") or {}).get("file") != (now_shared or {}).get("file"):
+                if (baseline_state.get("shared") or {}).get("file") != (now_shared or {}).get("file"):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             matched_root,
                             "blocked",
                             f"Conflict on rule {matched_root!r}: shared rule file moved from "
-                            f"{(bstate.get('shared') or {}).get('file')!r} to {(now_shared or {}).get('file')!r} since baseline ({bsrc}).",
+                            f"{(baseline_state.get('shared') or {}).get('file')!r} to "
+                            f"{(now_shared or {}).get('file')!r} since baseline ({baseline_source}).",
                         )
                     )
                     continue
@@ -1902,7 +1957,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         selector,
                         matched_root,
                         "move",
-                        baseline_source=bsrc,
+                        baseline_source=baseline_source,
                         rule_kind="override",
                         old_name=source_version.name,
                         new_name=new_name,
@@ -1922,53 +1977,61 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 if len(matched_added) > 1:
                     plan.units.append(UnitPlan(selector, raw, "blocked", f"Ambiguous added rule {raw!r}."))
                     continue
-                rname, ranalysis, rfile = matched_added[0]
-                if ranalysis != source:
+                added_rule_name, added_rule_owner, added_rule_file = matched_added[0]
+                if added_rule_owner != source:
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Rule {rname!r} is inherited from {ranalysis}, not owned by {source}.",
+                            f"Rule {added_rule_name!r} is inherited from {added_rule_owner}, not owned by {source}.",
                         )
                     )
                     continue
-                rline = source_plan.lines[rname]
-                if any(start_line <= rline <= end_line for start_line, end_line in copied_ranges):
+                added_rule_line = source_plan.lines[added_rule_name]
+                if any(start_line <= added_rule_line <= end_line for start_line, end_line in copied_ranges):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is inside a copied frozen block, not owned by {source}.",
+                            f"Rule {added_rule_name!r} ({project.rel(added_rule_file)}:{added_rule_line}) is inside "
+                            f"a copied frozen block, not owned by {source}.",
                         )
                     )
                     continue
-                if not rname.endswith(f"_{source}"):
+                if not added_rule_name.endswith(f"_{source}"):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) does not end with '_{source}'.",
+                            f"Rule {added_rule_name!r} ({project.rel(added_rule_file)}:{added_rule_line}) does not "
+                            f"end with '_{source}'.",
                         )
                     )
                     continue
-                s_lines = source_rules_text.splitlines()
-                if len(s_lines[rline - 1]) - len(s_lines[rline - 1].lstrip()) != 0:
+                source_rule_lines = source_rules_text.splitlines()
+                if (
+                    len(source_rule_lines[added_rule_line - 1]) - len(source_rule_lines[added_rule_line - 1].lstrip())
+                    != 0
+                ):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) is indented/conditional and cannot be safely extracted.",
+                            f"Rule {added_rule_name!r} ({project.rel(added_rule_file)}:{added_rule_line}) is "
+                            f"indented/conditional and cannot be safely extracted.",
                         )
                     )
                     continue
                 try:
-                    span = extract_declaration(source_rules_text, rline)
+                    span = extract_declaration(source_rules_text, added_rule_line)
                 except SnakemoltError as e:
-                    plan.units.append(UnitPlan(selector, raw, "blocked", f"{project.rel(rfile)}:{rline}: {e}"))
+                    plan.units.append(
+                        UnitPlan(selector, raw, "blocked", f"{project.rel(added_rule_file)}:{added_rule_line}: {e}")
+                    )
                     continue
                 if any(
                     not (span.end_line - 1 < start_line or span.start_line > end_line)
@@ -1979,28 +2042,30 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                             selector,
                             raw,
                             "blocked",
-                            f"Rule {rname!r} ({project.rel(rfile)}:{rline}) overlaps a copied frozen block.",
+                            f"Rule {added_rule_name!r} ({project.rel(added_rule_file)}:{added_rule_line}) overlaps a "
+                            f"copied frozen block.",
                         )
                     )
                     continue
-                if rname in source_manifest:
+                if added_rule_name in source_manifest:
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Added rule {rname!r} has a private script binding in {source}; renaming it on promotion "
+                            f"Added rule {added_rule_name!r} has a private script binding in {source}; renaming it "
+                            f"on promotion "
                             "is not supported automatically.",
                         )
                     )
                     continue
-                new_name = rname[: -len(source)] + target
+                new_name = added_rule_name[: -len(source)] + target
                 # Check if target already owns an identical added rule.
-                t_added = next((e for e in target_plan.new_rules if e[0] == new_name), None)
-                if t_added is not None:
-                    if t_added[1] == target and target_rules_text:
-                        t_blk = overrides.block_text(target_rules_text, target_plan.lines[new_name])
-                        if _rename(span.body_text, {rname: new_name}) == t_blk:
+                target_added_rule = next((e for e in target_plan.new_rules if e[0] == new_name), None)
+                if target_added_rule is not None:
+                    if target_added_rule[1] == target and target_rules_text:
+                        target_block_text = overrides.block_text(target_rules_text, target_plan.lines[new_name])
+                        if _rename(span.body_text, {added_rule_name: new_name}) == target_block_text:
                             plan.units.append(
                                 UnitPlan(
                                     selector,
@@ -2008,7 +2073,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                                     "redundant",
                                     f"{target} already defines identical rule {new_name!r}; keeping local pin in {source}.",
                                     rule_kind="added",
-                                    old_name=rname,
+                                    old_name=added_rule_name,
                                     new_name=new_name,
                                 )
                             )
@@ -2018,7 +2083,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                             selector,
                             raw,
                             "blocked",
-                            f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r} (owned by {t_added[1]}).",
+                            f"Renaming {added_rule_name!r} to {new_name!r} collides with existing rule {new_name!r} "
+                            f"(owned by {target_added_rule[1]}).",
                         )
                     )
                     continue
@@ -2028,33 +2094,34 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                             selector,
                             raw,
                             "blocked",
-                            f"Renaming {rname!r} to {new_name!r} collides with existing rule {new_name!r}.",
+                            f"Renaming {added_rule_name!r} to {new_name!r} collides with existing rule {new_name!r}.",
                         )
                     )
                     continue
-                bstate, bsrc, berr = baselines.rule_baseline(raw, "added", new_name)
-                if bstate is None:
-                    plan.units.append(UnitPlan(selector, raw, "blocked", f"rule {raw}: {berr}"))
+                baseline_state, baseline_source, baseline_error = baselines.rule_baseline(raw, "added", new_name)
+                if baseline_state is None:
+                    plan.units.append(UnitPlan(selector, raw, "blocked", f"rule {raw}: {baseline_error}"))
                     continue
-                if bstate.get("added") is not None:
+                if baseline_state.get("added") is not None:
                     plan.units.append(
                         UnitPlan(
                             selector,
                             raw,
                             "blocked",
-                            f"Conflict on rule {raw!r}: {target} had {new_name!r} at baseline ({bsrc}) and removed it.",
+                            f"Conflict on rule {raw!r}: {target} had {new_name!r} at baseline ({baseline_source}) "
+                            f"and removed it.",
                         )
                     )
                     continue
-                plan.renames[rname] = new_name
+                plan.renames[added_rule_name] = new_name
                 plan.units.append(
                     UnitPlan(
                         selector,
                         raw,
                         "move",
-                        baseline_source=bsrc,
+                        baseline_source=baseline_source,
                         rule_kind="added",
-                        old_name=rname,
+                        old_name=added_rule_name,
                         new_name=new_name,
                         span=span,
                         before_target_state={"kind": "added", "added": None},
@@ -2085,13 +2152,13 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
             seen_canon_scripts[root] = selector.raw
             if root not in source_manifest:
                 if root in source_bindings:
-                    msg = (
+                    block_reason = (
                         f"Private script for {root!r} is inherited from {source_bindings[root].owner}, "
                         f"not owned by {source}."
                     )
                 else:
-                    msg = f"{source} has no private script binding for {root!r}."
-                plan.units.append(UnitPlan(selector, root, "blocked", msg))
+                    block_reason = f"{source} has no private script binding for {root!r}."
+                plan.units.append(UnitPlan(selector, root, "blocked", block_reason))
                 continue
             source_binding = source_manifest[root]
             try:
@@ -2109,14 +2176,14 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 }
             else:
                 try:
-                    sp = scripts.resolve_shared_script(project, root, override_plan=target_plan)
-                    _record_hash(hashes, sp)
+                    shared_script_path = scripts.resolve_shared_script(project, root, override_plan=target_plan)
+                    _record_hash(hashes, shared_script_path)
                     target_state = {
                         "owner": "shared",
-                        "path": project.rel(sp),
-                        "sha256": scripts.sha256_bytes(sp.read_bytes()),
+                        "path": project.rel(shared_script_path),
+                        "sha256": scripts.sha256_bytes(shared_script_path.read_bytes()),
                     }
-                    plan.clean_extra.append(sp)
+                    plan.clean_extra.append(shared_script_path)
                 except SnakemoltError as e:
                     plan.units.append(UnitPlan(selector, root, "blocked", f"script {root}: {e}"))
                     continue
@@ -2135,23 +2202,23 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     )
                 )
                 continue
-            bstate, bsrc, berr = baselines.script_baseline(root)
-            if bstate is None:
-                plan.units.append(UnitPlan(selector, root, "blocked", f"script {root}: {berr}"))
+            baseline_state, baseline_source, baseline_error = baselines.script_baseline(root)
+            if baseline_state is None:
+                plan.units.append(UnitPlan(selector, root, "blocked", f"script {root}: {baseline_error}"))
                 continue
-            same_owner = bstate.get("owner") == target_state["owner"]
-            same_sha = bstate.get("sha256") == target_state["sha256"]
+            same_owner = baseline_state.get("owner") == target_state["owner"]
+            same_sha = baseline_state.get("sha256") == target_state["sha256"]
             if not (same_owner and same_sha):
-                if source_digest == bstate.get("sha256"):
-                    msg = (
+                if source_digest == baseline_state.get("sha256"):
+                    block_reason = (
                         f"Stale reversal on script {root!r}: {source} matches baseline "
-                        f"({str(bstate.get('sha256'))[:12]}), while {target} is now "
+                        f"({str(baseline_state.get('sha256'))[:12]}), while {target} is now "
                         f"{target_state['owner']} ({target_state['sha256'][:12]})."
                     )
                 else:
-                    msg = (
-                        f"Conflict on script {root!r}: baseline {bstate.get('owner')} "
-                        f"({str(bstate.get('sha256'))[:12]}, {bsrc}), {target} now "
+                    block_reason = (
+                        f"Conflict on script {root!r}: baseline {baseline_state.get('owner')} "
+                        f"({str(baseline_state.get('sha256'))[:12]}, {baseline_source}), {target} now "
                         f"{target_state['owner']} ({target_state['sha256'][:12]}), {source} proposes {source_digest[:12]}."
                     )
                 plan.units.append(
@@ -2159,7 +2226,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         selector,
                         root,
                         "blocked",
-                        msg,
+                        block_reason,
                         old_sha256=source_digest,
                         target_before_script=target_state,
                     )
@@ -2169,19 +2236,20 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
             masker = None
             for intermediate in intermediates:
                 try:
-                    mm = scripts.load_manifest(project, intermediate)
+                    intermediate_manifest = scripts.load_manifest(project, intermediate)
                 except SnakemoltError as e:
                     plan.units.append(UnitPlan(selector, root, "blocked", str(e)))
                     masker = intermediate
                     break
-                if root in mm:
+                if root in intermediate_manifest:
                     plan.units.append(
                         UnitPlan(
                             selector,
                             root,
                             "blocked",
                             f"Promoting script {root!r} to {target!r} would be masked by intervening private script "
-                            f"binding in {intermediate!r} ({project.rel(mm[root].abs_path)}). Promote to {intermediate!r} first or reconcile manually.",
+                            f"binding in {intermediate!r} ({project.rel(intermediate_manifest[root].abs_path)}). "
+                            f"Promote to {intermediate!r} first or reconcile manually.",
                         )
                     )
                     masker = intermediate
@@ -2231,7 +2299,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     selector,
                     root,
                     "move",
-                    baseline_source=bsrc,
+                    baseline_source=baseline_source,
                     old_script_path=project.rel(source_binding.abs_path),
                     new_script_path=project.rel(dst_abs),
                     old_sha256=source_digest,
@@ -2252,27 +2320,27 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
     # --- 2. Apply config moves to VirtualFS (first, so rule config-dep check sees them) ---
     cfg_moves = [unit for unit in plan.moves if unit.selector.kind == "config"]
     if cfg_moves:
-        new_traw = copy.deepcopy(target_config)
-        new_sraw = copy.deepcopy(source_config)
+        new_target_config = copy.deepcopy(target_config)
+        new_source_config = copy.deepcopy(source_config)
         for unit in cfg_moves:
             assert unit.config_path is not None
-            _set_path(new_traw, unit.config_path, unit.source_value)
-            _delete_and_prune(new_sraw, unit.config_path, pre_existing_empty)
+            _set_path(new_target_config, unit.config_path, unit.source_value)
+            _delete_and_prune(new_source_config, unit.config_path, pre_existing_empty)
             plan.source_removals.append(f"config {unit.canonical_key} from {project.rel(source_config_path)}")
-        t_rendered = yamlio.render_preserving(target_config_path.read_text(), new_traw)
-        s_rendered = yamlio.render_preserving(source_config_path.read_text(), new_sraw)
-        if not yamlio.values_equal(yamlio.loads(t_rendered), new_traw):
+        rendered_target_config = yamlio.render_preserving(target_config_path.read_text(), new_target_config)
+        rendered_source_config = yamlio.render_preserving(source_config_path.read_text(), new_source_config)
+        if not yamlio.values_equal(yamlio.loads(rendered_target_config), new_target_config):
             plan.blocked.append(
                 f"Internal check failed: rendered {project.rel(target_config_path)} does not round-trip cleanly."
             )
-        if not yamlio.values_equal(yamlio.loads(s_rendered), new_sraw):
+        if not yamlio.values_equal(yamlio.loads(rendered_source_config), new_source_config):
             plan.blocked.append(
                 f"Internal check failed: rendered {project.rel(source_config_path)} does not round-trip cleanly."
             )
-        proposed_files.write_text(target_config_path, t_rendered)
-        proposed_files.write_text(source_config_path, s_rendered)
+        proposed_files.write_text(target_config_path, rendered_target_config)
+        proposed_files.write_text(source_config_path, rendered_source_config)
 
-    after_tres_cfg = resolve(project, target, loader=proposed_files.loader())
+    target_resolved_after = resolve(project, target, loader=proposed_files.loader())
 
     # --- 2b. Config keys a promoted script reads must exist at the target -----------------
     for unit in [unit for unit in plan.moves if unit.selector.kind == "script"]:
@@ -2287,7 +2355,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
         absent = [
             (config_path, line_number)
             for config_path, line_number in needed
-            if get_path(after_tres_cfg.config, config_path, MISSING) is MISSING
+            if get_path(target_resolved_after.config, config_path, MISSING) is MISSING
         ]
         if absent:
             unit.status = "blocked"
@@ -2303,16 +2371,16 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
     # --- 3. Rule dependency checks & apply rule moves to VirtualFS ------------------------
     rule_moves = [unit for unit in plan.moves if unit.selector.kind == "rule"]
     if rule_moves:
-        src_syms, source_includes = _top_level_symbols(source_rules_text)
+        source_symbols, source_includes = _top_level_symbols(source_rules_text)
         intermediate_symbols: dict[str, tuple[str, int]] = {}
         intermediate_includes: list[tuple[str, int]] = []
         for intermediate in intermediates:
             rules_path = project.rules_file(intermediate)
             if rules_path.is_file():
-                ms, mi = _top_level_symbols(rules_path.read_text())
-                for sym, line_number in ms.items():
-                    intermediate_symbols.setdefault(sym, (project.rel(rules_path), line_number))
-                for line_number in mi:
+                file_symbols, file_include_lines = _top_level_symbols(rules_path.read_text())
+                for intermediate_symbol_name, line_number in file_symbols.items():
+                    intermediate_symbols.setdefault(intermediate_symbol_name, (project.rel(rules_path), line_number))
+                for line_number in file_include_lines:
                     intermediate_includes.append((project.rel(rules_path), line_number))
         if source_includes:
             plan.blocked.append(
@@ -2355,42 +2423,47 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     + ". Select them together or promote their dependencies first."
                 )
                 continue
-            bad_syms = []
+            clashing_symbols = []
             for symbol_name, line_number in dependencies["used_names"]:
-                if symbol_name in src_syms:
-                    bad_syms.append(f"{symbol_name!r} ({project.rel(source_rules_path)}:{src_syms[symbol_name]})")
+                if symbol_name in source_symbols:
+                    clashing_symbols.append(
+                        f"{symbol_name!r} ({project.rel(source_rules_path)}:{source_symbols[symbol_name]})"
+                    )
                 elif symbol_name in intermediate_symbols:
-                    mr, ml = intermediate_symbols[symbol_name]
-                    bad_syms.append(f"{symbol_name!r} ({mr}:{ml})")
-            if bad_syms:
+                    symbol_file, symbol_line = intermediate_symbols[symbol_name]
+                    clashing_symbols.append(f"{symbol_name!r} ({symbol_file}:{symbol_line})")
+            if clashing_symbols:
                 unit.status = "blocked"
                 unit.reason = (
                     f"Rule {unit.old_name!r} depends on local symbol(s)/helper(s) not included automatically: "
-                    + ", ".join(dict.fromkeys(bad_syms))
+                    + ", ".join(dict.fromkeys(clashing_symbols))
                 )
                 continue
-            bad_cfg = [
+            missing_config_keys = [
                 (config_path, line_number)
                 for config_path, line_number in dependencies["config_paths"]
-                if get_path(after_tres_cfg.config, config_path, MISSING) is MISSING
+                if get_path(target_resolved_after.config, config_path, MISSING) is MISSING
             ]
-            if bad_cfg:
+            if missing_config_keys:
                 unit.status = "blocked"
                 unit.reason = (
                     f"Rule {unit.old_name!r} references config key(s) absent from {target!r}: "
                     + ", ".join(
-                        f"{pointer(config_path)} (line {line_number})" for config_path, line_number in bad_cfg
+                        f"{pointer(config_path)} (line {line_number})"
+                        for config_path, line_number in missing_config_keys
                     )
                     + ". Select those keys with --config as well."
                 )
                 continue
-            priv_marker = f"analysis_scripts/{source}"
-            bad_priv = [line_number for s, line_number in dependencies["strings"] if priv_marker in s]
-            if bad_priv:
+            private_scripts_marker = f"analysis_scripts/{source}"
+            private_path_lines = [
+                line_number for s, line_number in dependencies["strings"] if private_scripts_marker in s
+            ]
+            if private_path_lines:
                 unit.status = "blocked"
                 unit.reason = (
-                    f"Rule {unit.old_name!r} references private script path under {priv_marker!r} "
-                    f"(line {', '.join(str(line_number) for line_number in bad_priv)})."
+                    f"Rule {unit.old_name!r} references private script path under {private_scripts_marker!r} "
+                    f"(line {', '.join(str(line_number) for line_number in private_path_lines)})."
                 )
                 continue
 
@@ -2398,9 +2471,9 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
         active_rule_moves = [unit for unit in rule_moves if unit.status == "move"]
         if active_rule_moves:
             spans_to_drop = [unit.span for unit in active_rule_moves if unit.span is not None]
-            new_srules = _remove_spans(source_rules_text, spans_to_drop, source)
+            new_source_rules_text = _remove_spans(source_rules_text, spans_to_drop, source)
             retired = {unit.old_name for unit in active_rule_moves if unit.old_name}
-            for ref_name, line_number in _find_rule_refs(new_srules, retired):
+            for ref_name, line_number in _find_rule_refs(new_source_rules_text, retired):
                 plan.blocked.append(
                     f"Retired rule name {ref_name!r} is still referenced in {project.rel(source_rules_path)}:{line_number}."
                 )
@@ -2417,41 +2490,41 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         )
 
             # Build target's new rules file (replacing merged spans first, then appending new ones).
-            cur_trules = target_rules_text
+            new_target_rules_text = target_rules_text
             merge_units = [
                 unit
                 for unit in active_rule_moves
                 if unit.merged_into_target and unit.target_span and unit.merged_body
             ]
             if merge_units:
-                tlines = cur_trules.splitlines(keepends=True)
+                target_rule_lines = new_target_rules_text.splitlines(keepends=True)
                 for unit in sorted(merge_units, key=lambda x: x.target_span.decl_line, reverse=True):
                     assert unit.target_span is not None and unit.merged_body is not None
                     renamed_merged = _rename(unit.merged_body, plan.renames, rename_supersedes=True)
                     start_index = unit.target_span.decl_line - 1
                     end_index = unit.target_span.end_line - 1
-                    tlines[start_index:end_index] = renamed_merged.splitlines(keepends=True)
-                cur_trules = "".join(tlines)
+                    target_rule_lines[start_index:end_index] = renamed_merged.splitlines(keepends=True)
+                new_target_rules_text = "".join(target_rule_lines)
             append_units = [unit for unit in active_rule_moves if not unit.merged_into_target]
             if append_units:
-                if not cur_trules:
-                    cur_trules = f"#: @module: Rule overrides of analysis {target}.\n"
-                if not cur_trules.endswith("\n"):
-                    cur_trules += "\n"
-                parts = [cur_trules]
+                if not new_target_rules_text:
+                    new_target_rules_text = f"#: @module: Rule overrides of analysis {target}.\n"
+                if not new_target_rules_text.endswith("\n"):
+                    new_target_rules_text += "\n"
+                parts = [new_target_rules_text]
                 for unit in append_units:
                     assert unit.span is not None
                     renamed = _rename(unit.span.text, plan.renames, rename_supersedes=True).strip("\n")
                     parts.append(f"\n# Promoted from {source} on {lineage.today()[:10]}:\n{renamed}\n")
-                cur_trules = "".join(parts)
+                new_target_rules_text = "".join(parts)
 
             destination_error = _check_exact_dest(project, target_rules_path)
             if destination_error:
                 plan.blocked.append(destination_error)
             _record_hash(hashes, target_rules_path)
             _record_hash(hashes, source_rules_path)
-            proposed_files.write_text(target_rules_path, cur_trules)
-            proposed_files.write_text(source_rules_path, new_srules)
+            proposed_files.write_text(target_rules_path, new_target_rules_text)
+            proposed_files.write_text(source_rules_path, new_source_rules_text)
             for unit in active_rule_moves:
                 plan.source_removals.append(f"rule {unit.old_name} from {project.rel(source_rules_path)}")
 
@@ -2544,32 +2617,34 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
         if not yamlio.values_equal(got, unit.source_value) or got_origin != f"analysis:{target}":
             masker = None
             for intermediate in intermediates:
-                m_own = loader(project, intermediate)
-                if get_path(m_own.data, unit.config_path, MISSING) is not MISSING:
+                intermediate_analysis_file = loader(project, intermediate)
+                if get_path(intermediate_analysis_file.data, unit.config_path, MISSING) is not MISSING:
                     masker = intermediate
             if masker:
                 plan.blocked.append(
                     f"Promoting {unit.canonical_key} to {target!r} is masked by intermediate analysis {masker!r} "
-                    f"(so {source!r} resolves to {_show(got)} from {got_origin}). "
+                    f"(so {source!r} resolves to {format_config_value(got)} from {got_origin}). "
                     f"Promote to {masker!r} first or reconcile {masker!r} manually."
                 )
             else:
                 plan.blocked.append(
-                    f"After removing {unit.canonical_key} from {source!r}, it would resolve to {_show(got)} "
-                    f"({got_origin}) instead of {_show(unit.source_value)} from {target!r}."
+                    f"After removing {unit.canonical_key} from {source!r}, it would resolve to "
+                    f"{format_config_value(got)} "
+                    f"({got_origin}) instead of {format_config_value(unit.source_value)} from {target!r}."
                 )
 
     # Check source retains all unselected config values.
     moved_cfg_paths = {
         unit.config_path for unit in plan.moves if unit.selector.kind == "config" and unit.config_path
     }
-    for path, val in _leaf_map(resolved_source.config).items():
+    for path, source_value in _leaf_map(resolved_source.config).items():
         if path in moved_cfg_paths:
             continue
-        if not yamlio.values_equal(get_path(source_after.config, path, MISSING), val):
+        if not yamlio.values_equal(get_path(source_after.config, path, MISSING), source_value):
             plan.blocked.append(
                 f"Source {source!r} would lose unselected setting {pointer(path)} "
-                f"({_show(val)} -> {_show(get_path(source_after.config, path, MISSING))})."
+                f"({format_config_value(source_value)} -> "
+                f"{format_config_value(get_path(source_after.config, path, MISSING))})."
             )
 
     # Verify target rule landing & no new problems & no masking on source.
@@ -2595,8 +2670,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
     target_rule_names = {
         version.name for versions in target_plan_after.versions.values() for version in versions
     } | {rule_name for rule_name, _, _ in target_plan_after.new_rules}
-    after_tvblocks = overrides.version_blocks(target_plan_after, texts=rule_texts)
-    after_tablocks = overrides.added_blocks(target_plan_after, texts=rule_texts)
+    target_version_blocks_after = overrides.version_blocks(target_plan_after, texts=rule_texts)
+    target_added_blocks_after = overrides.added_blocks(target_plan_after, texts=rule_texts)
     for unit in [unit for unit in plan.moves if unit.selector.kind == "rule"]:
         assert unit.new_name is not None
         if unit.new_name not in target_rule_names:
@@ -2613,10 +2688,10 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
             unit.after_target_state = {
                 "kind": "override",
                 "versions": [
-                    [version.name, version.analysis, overrides.fingerprint(txt)]
-                    for version, (_vn, txt) in zip(
+                    [version.name, version.analysis, overrides.fingerprint(version_text)]
+                    for version, (_block_version_name, version_text) in zip(
                         target_plan_after.versions.get(unit.canonical_key, []),
-                        after_tvblocks.get(unit.canonical_key, []),
+                        target_version_blocks_after.get(unit.canonical_key, []),
                     )
                 ],
                 "shared": shared_evidence_now.get(unit.canonical_key),
@@ -2630,7 +2705,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 "kind": "added",
                 "added": {
                     "analysis": target,
-                    "fingerprint": overrides.fingerprint(after_tablocks[unit.new_name]),
+                    "fingerprint": overrides.fingerprint(target_added_blocks_after[unit.new_name]),
                 },
             }
 
@@ -2648,61 +2723,67 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
 
     for name in all_analyses:
         try:
-            before_res = resolve(project, name)
-            after_res = resolve(project, name, loader=loader)
+            before_resolved = resolve(project, name)
+            after_resolved = resolve(project, name, loader=loader)
         except SnakemoltError as e:
             plan.blocked.append(f"Cannot inspect analysis {name!r}: {e}")
             plan.impacts.append(AnalysisImpact(name, "blocked", problems=[str(e)]))
             continue
 
-        in_target = target in before_res.chain
-        in_source = source in before_res.chain
+        in_target = target in before_resolved.chain
+        in_source = source in before_resolved.chain
         if in_target or in_source:
             if name not in (source, target):
                 plan.live_affected.append(name)
 
-        before_p = overrides.plan(project, before_res)
-        after_p = overrides.plan(project, after_res, texts=rule_texts)
+        before_override_plan = overrides.plan(project, before_resolved)
+        after_override_plan = overrides.plan(project, after_resolved, texts=rule_texts)
         try:
-            before_s = scripts.effective_summary(project, before_res, before_p, catalog=shared_catalog)
-            after_s = scripts.effective_summary(
-                project, after_res, after_p, overlay=script_overlay, catalog=shared_catalog
+            before_script_summary = scripts.effective_summary(
+                project, before_resolved, before_override_plan, catalog=shared_catalog
             )
-            after_sb = scripts.resolve_bindings(project, after_res, overlay=script_overlay)
-            s_compat = scripts.check_supersedes_compat(after_p, after_sb, after_res)
+            after_script_summary = scripts.effective_summary(
+                project, after_resolved, after_override_plan, overlay=script_overlay, catalog=shared_catalog
+            )
+            after_script_bindings = scripts.resolve_bindings(project, after_resolved, overlay=script_overlay)
+            supersedes_problems = scripts.check_supersedes_compat(
+                after_override_plan, after_script_bindings, after_resolved
+            )
         except SnakemoltError as e:
             if in_target or in_source:
                 plan.blocked.append(f"{name}'s private scripts: {e}")
             plan.impacts.append(AnalysisImpact(name, "blocked" if (in_target or in_source) else "unaffected", problems=[str(e)]))
             continue
 
-        probs = [problem for problem in after_p.problems if problem not in before_p.problems]
-        probs += [problem for problem in s_compat if problem not in probs]
+        new_problems = [
+            problem for problem in after_override_plan.problems if problem not in before_override_plan.problems
+        ]
+        new_problems += [problem for problem in supersedes_problems if problem not in new_problems]
         if composed is not None and (in_target or in_source):
             try:
                 if name in (source, target):
-                    after_bad = schema.problems(after_res.config, composed, defaults)
+                    after_bad = schema.problems(after_resolved.config, composed, defaults)
                 else:
-                    before_bad = set(schema.problems(before_res.config, composed, defaults))
+                    before_bad = set(schema.problems(before_resolved.config, composed, defaults))
                     after_bad = [
                         problem
-                        for problem in schema.problems(after_res.config, composed, defaults)
+                        for problem in schema.problems(after_resolved.config, composed, defaults)
                         if problem not in before_bad
                     ]
             except SnakemoltError as e:
                 plan.blocked.append(str(e))
                 after_bad = []
             if after_bad:
-                probs.append("schema: " + "; ".join(after_bad))
+                new_problems.append("schema: " + "; ".join(after_bad))
                 plan.blocked.append(f"{name}'s configuration would not validate: " + "; ".join(after_bad))
 
-        if probs and name not in (source, target):
-            for problem in probs:
+        if new_problems and name not in (source, target):
+            for problem in new_problems:
                 if not problem.startswith("schema: "):
                     plan.blocked.append(f"{name}: {problem}")
 
         # Detailed before/after diffs (values, ordered version chains + fingerprints, added rules, scripts).
-        before_config, after_config = _leaf_map(before_res.config), _leaf_map(after_res.config)
+        before_config, after_config = _leaf_map(before_resolved.config), _leaf_map(after_resolved.config)
         key_diffs = []
         for path in sorted(
             set(before_config) | set(after_config),
@@ -2712,8 +2793,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
             if not yamlio.values_equal(before_value, after_value):
                 key_diffs.append((pointer(path), before_value, after_value))
 
-        before_blocks = overrides.version_blocks(before_p)
-        after_blocks = overrides.version_blocks(after_p, texts=rule_texts)
+        before_blocks = overrides.version_blocks(before_override_plan)
+        after_blocks = overrides.version_blocks(after_override_plan, texts=rule_texts)
         rule_diffs = []
         for root in sorted(set(before_blocks) | set(after_blocks)):
             before_versions = before_blocks.get(root, [])
@@ -2732,10 +2813,10 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 if in_source and root in moved_roots_rule:
                     if len(before_versions) == len(after_versions) and all(
                         (
-                            plan.renames.get(bn, bn) == an
-                            and _rename(bt, plan.renames, rename_supersedes=True) == at
+                            plan.renames.get(before_name, before_name) == after_name
+                            and _rename(before_text, plan.renames, rename_supersedes=True) == after_text
                         )
-                        for (bn, bt), (an, at) in zip(before_versions, after_versions)
+                        for (before_name, before_text), (after_name, after_text) in zip(before_versions, after_versions)
                     ):
                         rename_only = True
                     elif len(before_versions) == len(after_versions) + 1 and any(
@@ -2751,12 +2832,12 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     (root, format_versions(before_versions), format_versions(after_versions), rename_only)
                 )
 
-        before_added = overrides.added_blocks(before_p)
-        after_added = overrides.added_blocks(after_p, texts=rule_texts)
+        before_added = overrides.added_blocks(before_override_plan)
+        after_added = overrides.added_blocks(after_override_plan, texts=rule_texts)
         added_diffs = []
         if in_source:
             # Pair renamed added rules so they display as rename-only.
-            handled_a: set[str] = set()
+            handled_added_rules: set[str] = set()
             for rule_name in sorted(before_added):
                 renamed_rule = plan.renames.get(rule_name, rule_name)
                 if renamed_rule != rule_name and renamed_rule in after_added:
@@ -2765,13 +2846,13 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                         == after_added[renamed_rule]
                     )
                     added_diffs.append((renamed_rule, rule_name, renamed_rule, same))
-                    handled_a.add(renamed_rule)
+                    handled_added_rules.add(renamed_rule)
                 elif rule_name not in after_added:
                     added_diffs.append((rule_name, rule_name, "(none)", False))
                 elif before_added[rule_name] != after_added[rule_name]:
                     added_diffs.append((rule_name, "added", "added (changed)", False))
             for rule_name in sorted(after_added):
-                if rule_name not in before_added and rule_name not in handled_a:
+                if rule_name not in before_added and rule_name not in handled_added_rules:
                     added_diffs.append((rule_name, "(none)", rule_name, False))
         else:
             for rule_name in sorted(set(before_added) | set(after_added)):
@@ -2783,8 +2864,8 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                     added_diffs.append((rule_name, "added", "added (changed)", False))
 
         script_diffs = []
-        for root in sorted(set(before_s) | set(after_s)):
-            before_script, after_script = before_s.get(root), after_s.get(root)
+        for root in sorted(set(before_script_summary) | set(after_script_summary)):
+            before_script, after_script = before_script_summary.get(root), after_script_summary.get(root)
             if before_script != after_script:
                 owner_only = (
                     isinstance(before_script, dict)
@@ -2799,26 +2880,26 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
 
         has_behavior_change = (
             bool(key_diffs)
-            or any(not ro for *_, ro in rule_diffs)
-            or any(not ro for *_, ro in added_diffs)
-            or any(not oo for *_, oo in script_diffs)
+            or any(not is_rename_only for *_, is_rename_only in rule_diffs)
+            or any(not is_rename_only for *_, is_rename_only in added_diffs)
+            or any(not is_ownership_only for *_, is_ownership_only in script_diffs)
         )
         overridden_items: list[str] = []
         if in_target and not in_source and name != target:
             for unit in plan.moves:
                 if unit.selector.kind == "config" and unit.config_path:
-                    orig = after_res.origins.get(unit.config_path)
+                    orig = after_resolved.origins.get(unit.config_path)
                     if orig and orig != f"analysis:{target}":
                         overridden_items.append(unit.canonical_key)
                 elif unit.selector.kind == "rule" and unit.rule_kind == "override":
-                    if after_p.newest(unit.canonical_key) != unit.new_name:
+                    if after_override_plan.newest(unit.canonical_key) != unit.new_name:
                         overridden_items.append(unit.canonical_key)
                 elif unit.selector.kind == "script":
                     if root := unit.canonical_key:
-                        if after_s.get(root, {}).get("owner") != target:
+                        if after_script_summary.get(root, {}).get("owner") != target:
                             overridden_items.append(root)
 
-        if probs:
+        if new_problems:
             category = "blocked"
         elif in_source:
             category = "keep"
@@ -2829,7 +2910,7 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 category = "locally_overridden"
             else:
                 category = "unaffected"
-        elif before_res.frozen or before_res.base.startswith("frozen:"):
+        elif before_resolved.frozen or before_resolved.base.startswith("frozen:"):
             category = "frozen"
         else:
             category = "unaffected"
@@ -2843,14 +2924,14 @@ def make_selective_plan(project: Project, req: SelectiveRequest) -> SelectivePla
                 added_rules=added_diffs,
                 scripts=script_diffs,
                 overridden_items=overridden_items,
-                problems=probs,
+                problems=new_problems,
             )
         )
 
     # --- 7. Retained private items in source & diffs --------------------------------------
     after_own_cfg = loader(project, source)
-    for lp, _v in _leaves(after_own_cfg.data):
-        plan.retained_private.append(pointer(lp))
+    for leaf_path, _v in _leaves(after_own_cfg.data):
+        plan.retained_private.append(pointer(leaf_path))
     for root, versions in sorted(source_plan_after.versions.items()):
         for version in versions:
             if version.analysis == source and not version.copied:
@@ -2885,12 +2966,14 @@ def _normalize_with_for_eq(block: str) -> list[tuple[str, object]] | None:
     if parsed is None:
         return None
     directives: list[tuple[str, object]] = []
-    for dname, dlines, rest in parsed[2]:
-        if dname == "params":
-            parameters = _parse_params_keywords(dlines, rest)
-            directives.append((dname, sorted(parameters.items()) if parameters is not None else dlines))
+    for directive_name, directive_lines, rest in parsed[2]:
+        if directive_name == "params":
+            parameters = _parse_params_keywords(directive_lines, rest)
+            directives.append(
+                (directive_name, sorted(parameters.items()) if parameters is not None else directive_lines)
+            )
         else:
-            directives.append((dname, [line.strip() for line in dlines]))
+            directives.append((directive_name, [line.strip() for line in directive_lines]))
     return sorted(directives, key=lambda x: x[0])
 
 
@@ -2905,7 +2988,8 @@ def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = T
         for unit in plan.moves:
             if unit.selector.kind == "config":
                 move_labels.append(
-                    f"{unit.canonical_key}: {_show(unit.target_before)} -> {_show(unit.source_value)}"
+                    f"{unit.canonical_key}: {format_config_value(unit.target_before)} -> "
+                    f"{format_config_value(unit.source_value)}"
                 )
             elif unit.selector.kind == "rule":
                 tag = " (merged)" if unit.merged_into_target else ""
@@ -2951,7 +3035,9 @@ def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = T
     lines.append(f"Source after apply   {source} remains live, parent {plan.source_parent}")
 
     if plan.renames:
-        lines.append("Renames              " + ", ".join(f"{a} -> {b}" for a, b in plan.renames.items()))
+        lines.append(
+            "Renames              " + ", ".join(f"{after} -> {before}" for after, before in plan.renames.items())
+        )
     if plan.source_removals:
         lines.append("Remove from source   " + ", ".join(plan.source_removals))
 
@@ -2962,8 +3048,10 @@ def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = T
         if unit.selector.kind == "config":
             if unit.status == "move":
                 lines.append(
-                    f"  [move] {unit.canonical_key}: {target} {_show(unit.target_before)} ({unit.target_before_origin or 'unset'}) "
-                    f"-> {_show(unit.source_value)} (analysis:{target}); baseline {_show(unit.base_value)} ({unit.baseline_source})"
+                    f"  [move] {unit.canonical_key}: {target} {format_config_value(unit.target_before)} "
+                    f"({unit.target_before_origin or 'unset'}) "
+                    f"-> {format_config_value(unit.source_value)} (analysis:{target}); baseline "
+                    f"{format_config_value(unit.base_value)} ({unit.baseline_source})"
                 )
             elif unit.status == "redundant":
                 lines.append(f"  [redundant] {unit.canonical_key}: {unit.reason}")
@@ -3002,13 +3090,19 @@ def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = T
         lines.append("")
         lines.append("Effective impacts:")
         for impact in detail_impacts:
-            parts = [f"{ptr}: {_show(b)} -> {_show(a)}" for ptr, b, a in impact.keys]
-            for root, b, a, ro in impact.rules:
-                parts.append(f"rule {root}: {b} -> {a}" + (" (rename only)" if ro else ""))
-            for root, b, a, ro in impact.added_rules:
-                parts.append(f"added rule {root}: {b} -> {a}" + (" (rename only)" if ro else ""))
-            for root, b, a, oo in impact.scripts:
-                parts.append(f"script {root}: {b} -> {a}" + (" (same bytes, ownership moved)" if oo else ""))
+            parts = [
+                f"{config_pointer}: {format_config_value(before)} -> {format_config_value(after)}"
+                for config_pointer, before, after in impact.keys
+            ]
+            for root, before, after, is_rename_only in impact.rules:
+                parts.append(f"rule {root}: {before} -> {after}" + (" (rename only)" if is_rename_only else ""))
+            for root, before, after, is_rename_only in impact.added_rules:
+                parts.append(f"added rule {root}: {before} -> {after}" + (" (rename only)" if is_rename_only else ""))
+            for root, before, after, is_ownership_only in impact.scripts:
+                parts.append(
+                    f"script {root}: {before} -> {after}"
+                    + (" (same bytes, ownership moved)" if is_ownership_only else "")
+                )
             lines.append(f"  {impact.name} [{impact.category}]: " + "; ".join(parts))
 
     if plan.is_blocked:
@@ -3066,16 +3160,16 @@ def _item_record(unit: UnitPlan, source: str, target: str) -> dict:
     return rec
 
 
-def promote_selective(project: Project, req: SelectiveRequest, *, apply: bool = True) -> tuple[Outcome, int]:
+def promote_selective(project: Project, request: SelectiveRequest, *, apply: bool = True) -> tuple[Outcome, int]:
     """Preview or atomically apply a selective promotion. Returns ``(Outcome, exit_code)``."""
     if not apply:
-        plan = make_selective_plan(project, req)
+        plan = make_selective_plan(project, request)
         text = render_selective(project, plan, preview=True)
         return Outcome(text), (2 if plan.is_blocked else 0)
 
-    op_label = f"promote {req.source} --to {req.target or 'parent'} (selective)"
-    with Transaction(project, op_label) as transaction:
-        plan = make_selective_plan(project, req)
+    operation_label = f"promote {request.source} --to {request.target or 'parent'} (selective)"
+    with Transaction(project, operation_label) as transaction:
+        plan = make_selective_plan(project, request)
         text = render_selective(project, plan, preview=False)
         if plan.is_blocked:
             raise SnakemoltError(text)
@@ -3105,10 +3199,10 @@ def promote_selective(project: Project, req: SelectiveRequest, *, apply: bool = 
             + list(plan.deletes)
         )
         transaction.require_clean(
-            clean_paths, why="selective promotion requires clean tracked inputs and destinations"
+            clean_paths, reason="selective promotion requires clean tracked inputs and destinations"
         )
         if plan.deletes:
-            transaction.require_committed(plan.deletes, why="removed managed files must be recoverable from Git")
+            transaction.require_committed(plan.deletes, reason="removed managed files must be recoverable from Git")
         transaction.require_not_running([source, target, *plan.live_affected])
         transaction.expected_digests = dict(plan.input_hashes)
 

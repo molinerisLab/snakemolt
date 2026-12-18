@@ -121,7 +121,7 @@ def chain_files(project: Project, resolved: Resolved,
 def plan(project: Project, resolved: Resolved, texts: dict[Path, str | None] | None = None) -> OverridePlan:
     override_plan = analyze(chain_files(project, resolved, texts), project=project, texts=texts)
     texts = texts or {}
-    for _a, rules_path in candidate_files(project, resolved):
+    for _analysis, rules_path in candidate_files(project, resolved):
         if rules_path not in texts and rules_path.is_symlink() and not rules_path.exists():
             override_plan.problems.append(
                 f"{project.rel(rules_path)}: broken symlink (points to {os.readlink(rules_path)!r}, which does not exist)."
@@ -164,7 +164,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
         scan_result = scan_text(text, rules_path)
         copied = copied_ranges(text)
 
-        def own(line: int) -> bool:  # written by this analysis, not copied by freeze
+        def is_own_line(line: int) -> bool:  # written by this analysis, not copied by freeze
             return not any(start_line <= line <= end_line for start_line, end_line in copied)
 
         override_plan.problems.extend(scan_result.errors)
@@ -174,7 +174,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
                 "Snakemolt registers the run handlers."
             )
         for rule in scan_result.rules:
-            if own(rule.line) and not rule.name.endswith(f"_{analysis}"):
+            if is_own_line(rule.line) and not rule.name.endswith(f"_{analysis}"):
                 override_plan.problems.append(
                     f"{rel(rules_path)}:{rule.line}: new rule {rule.name!r} must end with '_{analysis}'."
                 )
@@ -191,7 +191,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
                     f"{rel(rules_path)}:{use_rule.line}: write overrides as 'use rule {use_rule.base} as <name> with:'."
                 )
                 continue
-            if own(use_rule.line) and not use_rule.new.endswith(f"_{analysis}"):
+            if is_own_line(use_rule.line) and not use_rule.new.endswith(f"_{analysis}"):
                 override_plan.problems.append(
                     f"{rel(rules_path)}:{use_rule.line}: override {use_rule.new!r} must end with '_{analysis}'."
                 )
@@ -215,17 +215,17 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
                         rules_path,
                         use_rule.line,
                         use_rule.base,
-                        copied=not own(use_rule.line),
+                        copied=not is_own_line(use_rule.line),
                         supersedes=use_rule.doc.get("supersedes"),
                     )
                 )
     return override_plan
 
 
-def require_clean(p: OverridePlan) -> None:
-    if p.problems:
+def require_clean(override_plan: OverridePlan) -> None:
+    if override_plan.problems:
         raise SnakemoltError(
-            "\n".join(["Rule overrides cannot be used:", *("  " + problem for problem in p.problems)])
+            "\n".join(["Rule overrides cannot be used:", *("  " + problem for problem in override_plan.problems)])
         )
 
 
@@ -384,7 +384,9 @@ def block_text(text: str, line: int) -> str:
     return "\n".join(out) + "\n"
 
 
-def version_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, list[tuple[str, str]]]:
+def version_blocks(
+    override_plan: OverridePlan, texts: dict[Path, str] | None = None
+) -> dict[str, list[tuple[str, str]]]:
     """For each overridden rule: (version name, statement text), oldest first."""
     texts = texts or {}
     cache: dict[Path, str] = {}
@@ -396,11 +398,11 @@ def version_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dic
 
     return {
         root: [(version.name, block_text(read(version.file), version.line)) for version in versions]
-        for root, versions in p.versions.items()
+        for root, versions in override_plan.versions.items()
     }
 
 
-def added_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, str]:
+def added_blocks(override_plan: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, str]:
     """For each rule or checkpoint the chain adds (not an override): its statement text."""
     texts = texts or {}
     cache: dict[Path, str] = {}
@@ -410,7 +412,10 @@ def added_blocks(p: OverridePlan, texts: dict[Path, str] | None = None) -> dict[
             cache[rules_path] = texts[rules_path] if rules_path in texts else rules_path.read_text()
         return cache[rules_path]
 
-    return {name: block_text(read(rules_path), p.lines[name]) for name, _a, rules_path in p.new_rules}
+    return {
+        name: block_text(read(rules_path), override_plan.lines[name])
+        for name, _analysis, rules_path in override_plan.new_rules
+    }
 
 
 def fingerprint(text: str) -> str:

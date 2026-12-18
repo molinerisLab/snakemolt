@@ -37,9 +37,9 @@ def _check_unique_mapping_node(loader: _UniqueKeyLoader, node: yaml.MappingNode,
             if isinstance(value_node, yaml.MappingNode):
                 _check_unique_mapping_node(loader, value_node, deep=deep)
             elif isinstance(value_node, yaml.SequenceNode):
-                for sub in value_node.value:
-                    if isinstance(sub, yaml.MappingNode):
-                        _check_unique_mapping_node(loader, sub, deep=deep)
+                for merged_node in value_node.value:
+                    if isinstance(merged_node, yaml.MappingNode):
+                        _check_unique_mapping_node(loader, merged_node, deep=deep)
             continue
         key = loader.construct_object(key_node, deep=deep)
         try:
@@ -65,23 +65,27 @@ def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
-def values_equal(a: Any, b: Any) -> bool:
+def values_equal(left: Any, right: Any) -> bool:
     """Keep scalar types distinct, including booleans, integers and floats."""
-    if type(a) is not type(b):
+    if type(left) is not type(right):
         return False
-    if isinstance(a, dict) and isinstance(b, dict):
-        if len(a) != len(b):
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
             return False
-        left_by_typed_key = {(type(key), key): value for key, value in a.items()}
-        right_by_typed_key = {(type(key), key): value for key, value in b.items()}
+        left_by_typed_key = {(type(key), key): value for key, value in left.items()}
+        right_by_typed_key = {(type(key), key): value for key, value in right.items()}
         return left_by_typed_key.keys() == right_by_typed_key.keys() and all(
             values_equal(left_by_typed_key[key], right_by_typed_key[key]) for key in left_by_typed_key
         )
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(values_equal(left_item, right_item) for left_item, right_item in zip(a, b))
-    if isinstance(a, tuple) and isinstance(b, tuple):
-        return len(a) == len(b) and all(values_equal(left_item, right_item) for left_item, right_item in zip(a, b))
-    return a == b
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            values_equal(left_item, right_item) for left_item, right_item in zip(left, right)
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            values_equal(left_item, right_item) for left_item, right_item in zip(left, right)
+        )
+    return left == right
 
 
 def loads(text: str, source: str = "<string>") -> dict:
@@ -109,27 +113,27 @@ def dumps(data: Any) -> str:
     return yaml.safe_dump(data, sort_keys=False, default_flow_style=False, allow_unicode=True)
 
 
-def _sync(node, new):
-    """Make ruamel node ``node`` hold the data ``new``, keeping comments of surviving keys."""
+def _sync(node, new_value):
+    """Make ruamel node ``node`` hold the data ``new_value``, keeping comments of surviving keys."""
     from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
-    if isinstance(new, dict) and isinstance(node, CommentedMap):
-        new_tags = {(type(key) is bool, key) for key in new}
+    if isinstance(new_value, dict) and isinstance(node, CommentedMap):
+        new_tags = {(type(key) is bool, key) for key in new_value}
         for key in [key for key in node if (type(key) is bool, key) not in new_tags]:
             del node[key]
         existing = {(type(key) is bool, key): key for key in node}
-        for key, value in new.items():
+        for key, value in new_value.items():
             tag = (type(key) is bool, key)
             if tag in existing:
                 node[existing[tag]] = _sync(node[existing[tag]], value)
             else:
                 node[key] = value
         return node
-    if isinstance(new, list) and isinstance(node, CommentedSeq) and len(new) == len(node):
-        for index, value in enumerate(new):
+    if isinstance(new_value, list) and isinstance(node, CommentedSeq) and len(new_value) == len(node):
+        for index, value in enumerate(new_value):
             node[index] = _sync(node[index], value)
         return node
-    return new
+    return new_value
 
 
 def render_preserving(old_text: str, new_data: dict) -> str:

@@ -35,13 +35,13 @@ from .resolve import Resolved, resolve
 SKIP_VERSION_CHECK = "SNAKEMOLT_SKIP_VERSION_CHECK"
 
 
-def _warn(msg: str) -> None:
+def _warn(message: str) -> None:
     try:
         from snakemake.logging import logger
 
-        logger.warning(f"Snakemolt: {msg}")
+        logger.warning(f"Snakemolt: {message}")
     except Exception:
-        print(f"Snakemolt: {msg}", file=sys.stderr)
+        print(f"Snakemolt: {message}", file=sys.stderr)
 
 
 def _version_matches(installed: str, wanted: str) -> bool:
@@ -169,12 +169,12 @@ def _install_flag_tracker(workflow=None) -> None:
         from snakemake.iocontainers import Namedlist
     except Exception:
         return
-    orig_flag = getattr(sio.flag, "_snakemolt_orig", None)
-    if orig_flag is None:
-        orig_flag = sio.flag
+    original_flag = getattr(sio.flag, "_snakemolt_orig", None)
+    if original_flag is None:
+        original_flag = sio.flag
 
         def tracked_flag(value, flag_type, flag_value=True):
-            flagged_value = orig_flag(value, flag_type, flag_value=flag_value)
+            flagged_value = original_flag(value, flag_type, flag_value=flag_value)
             if isinstance(value, _TrackedFlagList):
                 if value.is_intact():
                     return _TrackedFlagList(
@@ -187,17 +187,17 @@ def _install_flag_tracker(workflow=None) -> None:
                 return _TrackedFlagList(flagged_value, value, {flag_type: flag_value})
             return flagged_value
 
-        tracked_flag._snakemolt_orig = orig_flag
+        tracked_flag._snakemolt_orig = original_flag
         sio.flag = tracked_flag
         for mod_name in ("snakemake.ioflags", "snakemake.io.flags.access_patterns"):
             try:
                 module = __import__(mod_name, fromlist=["flag"])
-                if getattr(module, "flag", None) is orig_flag:
+                if getattr(module, "flag", None) is original_flag:
                     module.flag = tracked_flag
             except Exception:
                 pass
     for namespace in (getattr(workflow, "globals", None), getattr(workflow, "vanilla_globals", None)):
-        if isinstance(namespace, dict) and namespace.get("flag") is orig_flag:
+        if isinstance(namespace, dict) and namespace.get("flag") is original_flag:
             namespace["flag"] = sio.flag
 
 
@@ -230,7 +230,7 @@ class Context:
         if not callable(orig_rule) or getattr(orig_rule, "_snakemolt_wrapped", False):
             return
 
-        def freeze_ri(target) -> None:
+        def freeze_ruleinfo_input(target) -> None:
             input_spec = getattr(target, "input", None)
             if input_spec is None:
                 return
@@ -245,25 +245,25 @@ class Context:
                 if paths is not None
                 else paths
             )
-            new_kw = (
+            new_kwpaths = (
                 {input_name: _freeze_iterators(input_value) for input_name, input_value in kwpaths.items()}
                 if isinstance(kwpaths, dict)
                 else kwpaths
             )
             if hasattr(input_spec, "_replace"):
-                target.input = input_spec._replace(paths=new_paths, kwpaths=new_kw)
+                target.input = input_spec._replace(paths=new_paths, kwpaths=new_kwpaths)
             else:
                 if paths is not None:
                     input_spec.paths = new_paths
                 if isinstance(kwpaths, dict):
-                    input_spec.kwpaths = new_kw
+                    input_spec.kwpaths = new_kwpaths
 
         def wrapped_rule(*args, **kwargs):
             decorate = orig_rule(*args, **kwargs)
 
             def wrapped_decorate(ruleinfo):
-                freeze_ri(ruleinfo)
-                freeze_ri(getattr(getattr(workflow, "modifier", None), "ruleinfo_overwrite", None))
+                freeze_ruleinfo_input(ruleinfo)
+                freeze_ruleinfo_input(getattr(getattr(workflow, "modifier", None), "ruleinfo_overwrite", None))
                 return decorate(ruleinfo)
 
             return wrapped_decorate
@@ -273,9 +273,9 @@ class Context:
 
     def _install_proxy_tracker(self) -> None:
         """Retain overwritten ``RuleProxy`` objects when ``use rule`` copies a ``name:`` directive."""
-        rules_ns = (getattr(self.workflow, "globals", None) or {}).get("rules")
-        orig = getattr(rules_ns, "_register_rule", None)
-        proxies = getattr(rules_ns, "_rules", None)
+        rules_namespace = (getattr(self.workflow, "globals", None) or {}).get("rules")
+        orig = getattr(rules_namespace, "_register_rule", None)
+        proxies = getattr(rules_namespace, "_rules", None)
         if not (callable(orig) and isinstance(proxies, dict)) or getattr(orig, "_snakemolt_wrapped", False):
             return
         seen = self._seen_proxies
@@ -287,7 +287,7 @@ class Context:
             return orig(name, proxy)
 
         tracked_register._snakemolt_wrapped = True
-        rules_ns._register_rule = tracked_register
+        rules_namespace._register_rule = tracked_register
 
     def _snapshot_proxies(self) -> None:
         for namespace in _workflow_namespaces(self.workflow, {}):
@@ -393,7 +393,7 @@ class Context:
                         if claims_cache is None:
                             claims_cache = {}
                             try:
-                                for _rf, run_record, writer, _inh in _runs.latest_writers(workdir):
+                                for _record_file, run_record, writer, _inherited in _runs.latest_writers(workdir):
                                     claims_cache[writer["path"]] = (run_record, writer)
                             except SnakemoltError:
                                 claims_cache = {}
@@ -588,10 +588,10 @@ def _match_moved_output(item, old_out, new_out):
     if name is not None:
         output_slice = _named_slice(new_out, name)
         if output_slice is not None:
-            n_start, n_end = output_slice
-            new_len = n_end - n_start
+            slice_start, slice_end = output_slice
+            new_len = slice_end - slice_start
             if new_len == old_len:
-                return ("ok", old_out[index], new_out[n_start + offset])
+                return ("ok", old_out[index], new_out[slice_start + offset])
             return ("length_changed", name, old_len, new_len)
         # Name dropped in the override: only match an unnamed output, never a differently named one.
         for new_index, output in enumerate(new_out):
@@ -644,14 +644,14 @@ def _make_moved_iofile(rule, item, old_item, target, *, skip_prefix: bool = Fals
     return _clone_iofile(target, rule, extra_flags=own, skip_prefix=skip_prefix)
 
 
-def _workflow_namespaces(wf, replaced: dict) -> list[dict]:
+def _workflow_namespaces(workflow, replaced: dict) -> list[dict]:
     namespaces = []
     seen: set[int] = set()
     for namespace in (
-        getattr(wf, "globals", None),
+        getattr(workflow, "globals", None),
         *(
             getattr(rule, "module_globals", None)
-            for rule in (*(getattr(wf, "rules", ()) or ()), *replaced.values())
+            for rule in (*(getattr(workflow, "rules", ()) or ()), *replaced.values())
         ),
     ):
         if isinstance(namespace, dict) and id(namespace) not in seen:
@@ -660,7 +660,7 @@ def _workflow_namespaces(wf, replaced: dict) -> list[dict]:
     return namespaces
 
 
-def _collect_proxy_refs(wf, replaced: dict, registry: dict, newest: dict[str, str],
+def _collect_proxy_refs(workflow, replaced: dict, registry: dict, newest: dict[str, str],
                         extra_proxies=()) -> dict[int, tuple]:
     """Collect exact ``Namedlist`` objects produced by ``rules.<old>.output`` and its named slices.
 
@@ -672,21 +672,21 @@ def _collect_proxy_refs(wf, replaced: dict, registry: dict, newest: dict[str, st
     """
     refs: dict[int, tuple] = {}
     all_proxies = list(extra_proxies)
-    for namespace in _workflow_namespaces(wf, replaced):
+    for namespace in _workflow_namespaces(workflow, replaced):
         proxies = getattr(namespace.get("rules"), "_rules", None)
         if isinstance(proxies, dict):
             all_proxies.extend(proxies.values())
     for proxy in all_proxies:
         old_rule = getattr(proxy, "rule", None)
-        rname = getattr(old_rule, "name", None)
-        if rname not in newest:
+        rule_name = getattr(old_rule, "name", None)
+        if rule_name not in newest:
             continue
         old_out = proxy.__dict__.get("_output")
         if old_out is None:
             old_out = proxy.__dict__.get("output")
         if old_out is None:
             continue
-        new_rule = registry[newest[rname]]
+        new_rule = registry[newest[rule_name]]
         refs[id(old_out)] = (old_rule, new_rule, None, old_out)
         for attr_name, (_start, end) in old_out._names.items():
             if end is not None:
@@ -750,10 +750,10 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
                     f"Rule '{rule.name}' takes rules.{old_rule.name}.output.{attr_name}, "
                     f"but override '{new_rule.name}' no longer defines output '{attr_name}'."
                 )
-            n_start, n_end = output_slice
+            slice_start, slice_end = output_slice
             return [
                 _clone_iofile(output, new_rule, extra_flags, skip_prefix=skip_prefix)
-                for output in new_out[n_start:n_end]
+                for output in new_out[slice_start:slice_end]
             ], True
 
         if isinstance(val, _IOFile) and getattr(val, "rule", None) is not None and val.rule.name in newest:
@@ -823,22 +823,22 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
             any_changed |= item_changed
             new_kwpaths[key] = rewritten_value
 
-        has_none_dep = None in rule.dependencies and rule.dependencies[None] in newest
+        has_unnamed_dependency = None in rule.dependencies and rule.dependencies[None] in newest
         if (
             not any_changed
-            and not has_none_dep
+            and not has_unnamed_dependency
             and not any(dependency in newest for dependency in rule.dependencies.values())
         ):
             return
         if any_changed:
-            none_dep = newest.get(rule.dependencies[None], rule.dependencies[None]) if None in rule.dependencies else None
+            unnamed_dependency = newest.get(rule.dependencies[None], rule.dependencies[None]) if None in rule.dependencies else None
             rule._input = type(rule.input)()
             rule.dependencies.clear()
             rule.set_input(*new_paths, **new_kwpaths)
-            if none_dep is not None:
-                rule.dependencies[None] = none_dep
+            if unnamed_dependency is not None:
+                rule.dependencies[None] = unnamed_dependency
             return
-        if has_none_dep:
+        if has_unnamed_dependency:
             rule.dependencies[None] = newest[rule.dependencies[None]]
             return
 
@@ -846,11 +846,11 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
     to_delete = []
     to_add = {}
     replacements: dict[str, object] = {}
-    for item, dep in list(rule.dependencies.items()):
-        if dep not in newest:
+    for item, dependency_rule in list(rule.dependencies.items()):
+        if dependency_rule not in newest:
             continue
-        new = registry[newest[dep]]
-        old = replaced.get(dep)
+        new = registry[newest[dependency_rule]]
+        old = replaced.get(dependency_rule)
         if item is None or old is None:
             to_add[item] = new.name
             continue
@@ -888,29 +888,29 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
             rule.input._set_name(n, start, end)
 
 
-def _rebind_proxies(wf, replaced: dict, registry: dict, newest: dict[str, str]) -> None:
+def _rebind_proxies(workflow, replaced: dict, registry: dict, newest: dict[str, str]) -> None:
     """Point ``rules.<old>`` and ``checkpoints.<old>`` proxies to the active override."""
-    for namespace in _workflow_namespaces(wf, replaced):
-        rules_ns = namespace.get("rules")
-        proxies = getattr(rules_ns, "_rules", None)
+    for namespace in _workflow_namespaces(workflow, replaced):
+        rules_namespace = namespace.get("rules")
+        proxies = getattr(rules_namespace, "_rules", None)
         if isinstance(proxies, dict):
             for key, proxy in list(proxies.items()):
-                rname = getattr(getattr(proxy, "rule", None), "name", None)
-                if rname in newest:
-                    proxies[key] = type(proxy)(registry[newest[rname]])
-        cp_ns = namespace.get("checkpoints")
-        if cp_ns is not None and hasattr(cp_ns, "__dict__"):
-            for attr, val in list(vars(cp_ns).items()):
-                rname = getattr(getattr(val, "rule", None), "name", None)
-                if rname in newest and hasattr(val, "checkpoints"):
-                    target = registry[newest[rname]]
+                rule_name = getattr(getattr(proxy, "rule", None), "name", None)
+                if rule_name in newest:
+                    proxies[key] = type(proxy)(registry[newest[rule_name]])
+        checkpoints_namespace = namespace.get("checkpoints")
+        if checkpoints_namespace is not None and hasattr(checkpoints_namespace, "__dict__"):
+            for attr, val in list(vars(checkpoints_namespace).items()):
+                rule_name = getattr(getattr(val, "rule", None), "name", None)
+                if rule_name in newest and hasattr(val, "checkpoints"):
+                    target = registry[newest[rule_name]]
                     target.is_checkpoint = True
-                    setattr(cp_ns, attr, type(val)(target, val.checkpoints))
-                    if not hasattr(cp_ns, target.name):
-                        setattr(cp_ns, target.name, type(val)(target, val.checkpoints))
+                    setattr(checkpoints_namespace, attr, type(val)(target, val.checkpoints))
+                    if not hasattr(checkpoints_namespace, target.name):
+                        setattr(checkpoints_namespace, target.name, type(val)(target, val.checkpoints))
                     for old_name, new_name in newest.items():
-                        if new_name == target.name and not hasattr(cp_ns, old_name):
-                            setattr(cp_ns, old_name, type(val)(target, val.checkpoints))
+                        if new_name == target.name and not hasattr(checkpoints_namespace, old_name):
+                            setattr(checkpoints_namespace, old_name, type(val)(target, val.checkpoints))
 
 
 def _shared_envs(workflow, project: Project) -> None:

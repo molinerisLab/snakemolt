@@ -76,62 +76,62 @@ _CONSTRAINT_KEYS = frozenset({
 _KNOWN_TOP_KEYS = _META_KEYS | _MERGED_KEYS | _CONSTRAINT_KEYS
 
 
-def _translate_dependencies(obj: Any, src: str) -> Any:
+def _translate_dependencies(schema_node: Any, source_label: str) -> Any:
     """Translate Draft-7 ``dependencies`` keywords into Draft 2020-12 equivalents."""
-    if not isinstance(obj, dict):
-        return obj
-    translated = dict(obj)
+    if not isinstance(schema_node, dict):
+        return schema_node
+    translated = dict(schema_node)
     if "dependencies" in translated:
-        deps = translated.pop("dependencies")
-        if not isinstance(deps, dict):
-            raise SnakemoltError(f"{src}: 'dependencies' must be a mapping.")
-        raw_req = translated.get("dependentRequired")
-        if raw_req is not None and not isinstance(raw_req, dict):
-            raise SnakemoltError(f"{src}: 'dependentRequired' must be a mapping.")
-        raw_sch = translated.get("dependentSchemas")
-        if raw_sch is not None and not isinstance(raw_sch, dict):
-            raise SnakemoltError(f"{src}: 'dependentSchemas' must be a mapping.")
-        dep_req = dict(raw_req) if raw_req is not None else {}
-        dep_sch = dict(raw_sch) if raw_sch is not None else {}
-        for key, dependency in deps.items():
+        dependencies = translated.pop("dependencies")
+        if not isinstance(dependencies, dict):
+            raise SnakemoltError(f"{source_label}: 'dependencies' must be a mapping.")
+        raw_dependent_required = translated.get("dependentRequired")
+        if raw_dependent_required is not None and not isinstance(raw_dependent_required, dict):
+            raise SnakemoltError(f"{source_label}: 'dependentRequired' must be a mapping.")
+        raw_dependent_schemas = translated.get("dependentSchemas")
+        if raw_dependent_schemas is not None and not isinstance(raw_dependent_schemas, dict):
+            raise SnakemoltError(f"{source_label}: 'dependentSchemas' must be a mapping.")
+        dependent_required = dict(raw_dependent_required) if raw_dependent_required is not None else {}
+        dependent_schemas = dict(raw_dependent_schemas) if raw_dependent_schemas is not None else {}
+        for key, dependency in dependencies.items():
             if isinstance(dependency, list):
                 if not all(isinstance(item, str) for item in dependency):
                     raise SnakemoltError(
-                        f"{src}: 'dependencies' entry for {key!r} must contain only property-name strings."
+                        f"{source_label}: 'dependencies' entry for {key!r} must contain only property-name strings."
                     )
-                prev = dep_req.get(key, [])
-                if not isinstance(prev, list) or not all(isinstance(item, str) for item in prev):
+                existing = dependent_required.get(key, [])
+                if not isinstance(existing, list) or not all(isinstance(item, str) for item in existing):
                     raise SnakemoltError(
-                        f"{src}: 'dependentRequired' entry for {key!r} must be a list of property names."
+                        f"{source_label}: 'dependentRequired' entry for {key!r} must be a list of property names."
                     )
-                dep_req[key] = list(dict.fromkeys([*prev, *dependency]))
+                dependent_required[key] = list(dict.fromkeys([*existing, *dependency]))
             elif isinstance(dependency, (dict, bool)):
-                if key in dep_sch:
-                    dep_sch[key] = {"allOf": [dep_sch[key], dependency]}
+                if key in dependent_schemas:
+                    dependent_schemas[key] = {"allOf": [dependent_schemas[key], dependency]}
                 else:
-                    dep_sch[key] = dependency
+                    dependent_schemas[key] = dependency
             else:
                 raise SnakemoltError(
-                    f"{src}: invalid 'dependencies' entry for {key!r} "
+                    f"{source_label}: invalid 'dependencies' entry for {key!r} "
                     "(expected a list of property names or a schema)."
                 )
-        if dep_req:
-            translated["dependentRequired"] = dep_req
-        if dep_sch:
-            translated["dependentSchemas"] = dep_sch
+        if dependent_required:
+            translated["dependentRequired"] = dependent_required
+        if dependent_schemas:
+            translated["dependentSchemas"] = dependent_schemas
     for map_key in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
         if isinstance(translated.get(map_key), dict):
             translated[map_key] = {
-                key: _translate_dependencies(dependency, src)
+                key: _translate_dependencies(dependency, source_label)
                 for key, dependency in translated[map_key].items()
             }
     for sub_key in ("if", "then", "else", "not", "items", "additionalProperties", "propertyNames", "contains",
                     "unevaluatedProperties", "unevaluatedItems", "additionalItems", "contentSchema"):
         if isinstance(translated.get(sub_key), dict):
-            translated[sub_key] = _translate_dependencies(translated[sub_key], src)
+            translated[sub_key] = _translate_dependencies(translated[sub_key], source_label)
     for list_key in ("allOf", "anyOf", "oneOf", "prefixItems"):
         if isinstance(translated.get(list_key), list):
-            translated[list_key] = [_translate_dependencies(item, src) for item in translated[list_key]]
+            translated[list_key] = [_translate_dependencies(item, source_label) for item in translated[list_key]]
     return translated
 
 
@@ -140,8 +140,8 @@ def compose(project: Project) -> dict:
     owner: dict[str, str] = {"snakemolt": "snakemolt"}
     pattern_props: dict[str, Any] = {}
     pattern_owner: dict[str, str] = {}
-    defs: dict[str, dict[str, Any]] = {"$defs": {}, "definitions": {}}  # kept under their own key,
-    defs_owner: dict[tuple[str, str], str] = {}  # so "#/definitions/x" refs still resolve
+    definitions: dict[str, dict[str, Any]] = {"$defs": {}, "definitions": {}}  # kept under their own key,
+    definition_owners: dict[tuple[str, str], str] = {}  # so "#/definitions/x" refs still resolve
     required: set[str] = set()
     constraints: list[dict[str, Any]] = []
     for path in schema_files(project):
@@ -183,14 +183,16 @@ def compose(project: Project) -> dict:
                 )
             pattern_props[key_name] = property_schema
             pattern_owner[key_name] = schema_source
-        for key in defs:
+        for key in definitions:
             for key_name, property_schema in (schema_fragment.get(key) or {}).items():
-                if key_name in defs[key] and not yamlio.values_equal(defs[key][key_name], property_schema):
+                if key_name in definitions[key] and not yamlio.values_equal(
+                    definitions[key][key_name], property_schema
+                ):
                     raise SnakemoltError(
-                        f"Schema definition {key_name!r} differs between {defs_owner[key, key_name]} and {schema_source}."
+                        f"Schema definition {key_name!r} differs between {definition_owners[key, key_name]} and {schema_source}."
                     )
-                defs[key][key_name] = property_schema
-                defs_owner[key, key_name] = schema_source
+                definitions[key][key_name] = property_schema
+                definition_owners[key, key_name] = schema_source
         if "required" in schema_fragment:
             required_keys = schema_fragment["required"]
             if not isinstance(required_keys, list) or not all(
@@ -216,7 +218,7 @@ def compose(project: Project) -> dict:
         schema["patternProperties"] = pattern_props
     if constraints:
         schema["allOf"] = constraints
-    for key, found in defs.items():
+    for key, found in definitions.items():
         if found:
             schema[key] = found
     from jsonschema import Draft202012Validator
@@ -236,12 +238,12 @@ def problems(config: dict, schema: dict, defaults: dict | None = None) -> list[s
 
     messages = []
     try:
-        errs = list(Draft202012Validator(schema).iter_errors(config))
+        validation_errors = list(Draft202012Validator(schema).iter_errors(config))
     except Unresolvable as e:
         cause = getattr(e, "cause", e)
         detail = str(cause).split(" does not exist within ", 1)[0]
         raise SnakemoltError(f"Configuration schema has an unresolved $ref: {detail}") from None
-    for err in errs:
+    for err in validation_errors:
         path = tuple(err.absolute_path)
         if err.validator == "required" and isinstance(err.instance, dict):
             for key in err.validator_value:

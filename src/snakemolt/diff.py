@@ -11,13 +11,7 @@ from pathlib import Path
 from . import overrides, runs, scripts, yamlio
 from .errors import SnakemoltError
 from .project import Project
-from .resolve import pointer, resolve
-
-MISSING = object()
-
-
-def _show(value) -> str:
-    return "(unset)" if value is MISSING else json.dumps(value, default=str)
+from .resolve import MISSING, format_config_value, pointer, resolve
 
 
 def _config_leaves(data, path=()):
@@ -28,8 +22,8 @@ def _config_leaves(data, path=()):
         yield path, data
 
 
-def config_diff(a: dict, b: dict) -> list[tuple[str, object, object]]:
-    left_leaves, right_leaves = dict(_config_leaves(a)), dict(_config_leaves(b))
+def config_diff(left: dict, right: dict) -> list[tuple[str, object, object]]:
+    left_leaves, right_leaves = dict(_config_leaves(left)), dict(_config_leaves(right))
     changes = []
     for path in sorted(set(left_leaves) | set(right_leaves), key=lambda p: [str(segment) for segment in p]):
         left_value, right_value = left_leaves.get(path, MISSING), right_leaves.get(path, MISSING)
@@ -38,7 +32,7 @@ def config_diff(a: dict, b: dict) -> list[tuple[str, object, object]]:
     return changes
 
 
-def _rules_now(project: Project, name: str) -> tuple[dict[str, list[list[str]]], dict[str, str]]:
+def _current_rule_state(project: Project, name: str) -> tuple[dict[str, list[list[str]]], dict[str, str]]:
     """(override versions, added rules) of an analysis as its files define them now."""
     plan = overrides.plan(project, resolve(project, name))
     versions = {
@@ -51,11 +45,11 @@ def _rules_now(project: Project, name: str) -> tuple[dict[str, list[list[str]]],
     }
 
 
-def rules_diff(a: dict, b: dict, compare_text: bool = True) -> list[tuple[str, str, str]]:
+def rules_diff(left: dict, right: dict, compare_text: bool = True) -> list[tuple[str, str, str]]:
     """(rule, how A uses it, how B uses it) where the version chains or their texts differ."""
     changes = []
-    for root in sorted(set(a) | set(b)):
-        left_versions, right_versions = a.get(root) or [], b.get(root) or []
+    for root in sorted(set(left) | set(right)):
+        left_versions, right_versions = left.get(root) or [], right.get(root) or []
         if [left_version[0] for left_version in left_versions] != [
             right_version[0] for right_version in right_versions
         ]:
@@ -75,33 +69,35 @@ def rules_diff(a: dict, b: dict, compare_text: bool = True) -> list[tuple[str, s
     return changes
 
 
-def added_diff(a: dict | None, b: dict | None, compare_text: bool = True) -> list[tuple[str, str, str]]:
+def added_diff(left: dict | None, right: dict | None, compare_text: bool = True) -> list[tuple[str, str, str]]:
     """(rule, A, B) for rules that only one side adds, or that both add with different text.
 
     None stands for a run record older than added-rule fingerprints: nothing is compared.
     """
-    if a is None or b is None:
+    if left is None or right is None:
         return []
     changes = []
-    for name in sorted(set(a) | set(b)):
-        if name not in b:
+    for name in sorted(set(left) | set(right)):
+        if name not in right:
             changes.append((name, "added", "(none)"))
-        elif name not in a:
+        elif name not in left:
             changes.append((name, "(none)", "added"))
-        elif compare_text and a[name] != b[name]:
+        elif compare_text and left[name] != right[name]:
             changes.append((name, "added", "added, different text"))
     return changes
 
 
-def _fingerprint_note(title_a: str, title_b: str, ver_a: int | None, ver_b: int | None) -> tuple[bool, str | None]:
+def _fingerprint_note(
+    title_a: str, title_b: str, left_version: int | None, right_version: int | None
+) -> tuple[bool, str | None]:
     """Return ``(compare_text, note)`` for two records' ``fingerprint_version`` values.
 
     Records without a ``fingerprint_version`` were produced by incompatible unversioned
     algorithms and are never compared by hash, even against each other.
     """
-    if ver_a is not None and ver_a == ver_b:
+    if left_version is not None and left_version == right_version:
         return True, None
-    missing = [t for t, v in ((title_a, ver_a), (title_b, ver_b)) if v is None]
+    missing = [title for title, version in ((title_a, left_version), (title_b, right_version)) if version is None]
     if missing:
         return False, (
             f"Note: the run record of {' and '.join(missing)} predates versioned rule fingerprints; "
@@ -109,11 +105,11 @@ def _fingerprint_note(title_a: str, title_b: str, ver_a: int | None, ver_b: int 
         )
     return False, (
         f"Note: the run records of {title_a} and {title_b} use different rule-fingerprint "
-        f"formats ({ver_a} vs {ver_b}); rule names are compared, but rule text hashes are not."
+        f"formats ({left_version} vs {right_version}); rule names are compared, but rule text hashes are not."
     )
 
 
-def _fmt_script(info: dict | None, show_digest: bool = True) -> str:
+def _format_script(info: dict | None, show_digest: bool = True) -> str:
     if not isinstance(info, dict):
         return "(none)"
     owner = info.get("owner") or "unknown"
@@ -124,24 +120,24 @@ def _fmt_script(info: dict | None, show_digest: bool = True) -> str:
     return f"{owner} ({path})"
 
 
-def scripts_diff(a: dict | None, b: dict | None, compare_digest: bool = True) -> list[tuple[str, str, str]]:
+def scripts_diff(left: dict | None, right: dict | None, compare_digest: bool = True) -> list[tuple[str, str, str]]:
     """(rule, A, B) where effective script path, owner, or content digest differ."""
-    if a is None or b is None:
+    if left is None or right is None:
         return []
     changes = []
-    for root in sorted(set(a) | set(b)):
-        left_script, right_script = a.get(root), b.get(root)
+    for root in sorted(set(left) | set(right)):
+        left_script, right_script = left.get(root), right.get(root)
         if left_script is None or right_script is None:
             changes.append(
-                (root, _fmt_script(left_script, compare_digest), _fmt_script(right_script, compare_digest))
+                (root, _format_script(left_script, compare_digest), _format_script(right_script, compare_digest))
             )
             continue
-        same_loc = left_script.get("path") == right_script.get("path") and left_script.get(
+        same_location = left_script.get("path") == right_script.get("path") and left_script.get(
             "owner"
         ) == right_script.get("owner")
-        if not same_loc:
+        if not same_location:
             changes.append(
-                (root, _fmt_script(left_script, compare_digest), _fmt_script(right_script, compare_digest))
+                (root, _format_script(left_script, compare_digest), _format_script(right_script, compare_digest))
             )
         elif compare_digest and left_script.get("sha256") != right_script.get("sha256"):
             left_digest = (left_script.get("sha256") or "?")[:12]
@@ -157,25 +153,43 @@ def scripts_diff(a: dict | None, b: dict | None, compare_digest: bool = True) ->
 
 
 def _script_fingerprint_note(
-    title_a: str, title_b: str, sa: dict | None, sb: dict | None, va: int | None, vb: int | None,
+    title_a: str,
+    title_b: str,
+    left_scripts: dict | None,
+    right_scripts: dict | None,
+    left_digest_version: int | None,
+    right_digest_version: int | None,
 ) -> tuple[bool, bool, str | None]:
-    if not isinstance(sa, dict) or not isinstance(sb, dict):
-        missing = [t for t, s in ((title_a, sa), (title_b, sb)) if not isinstance(s, dict)]
+    if not isinstance(left_scripts, dict) or not isinstance(right_scripts, dict):
+        missing = [
+            title
+            for title, scripts in ((title_a, left_scripts), (title_b, right_scripts))
+            if not isinstance(scripts, dict)
+        ]
         return False, False, (
             f"Note: the run record of {' and '.join(missing)} predates script identity records; "
             "script identities are unknown and not compared."
         )
-    if va is not None and va == vb:
+    if left_digest_version is not None and left_digest_version == right_digest_version:
         return True, True, None
-    missing = [t for t, v in ((title_a, va), (title_b, vb)) if v is None]
+    missing = [
+        title
+        for title, digest_version in ((title_a, left_digest_version), (title_b, right_digest_version))
+        if digest_version is None
+    ]
     if missing:
         return True, False, (
             f"Note: the run record of {' and '.join(missing)} predates versioned script digests; "
             "script paths and owners are compared, but content digests are not."
         )
-    return True, False, (
-        f"Note: the run records of {title_a} and {title_b} use different script-fingerprint "
-        f"formats ({va} vs {vb}); script paths and owners are compared, but content digests are not."
+    return (
+        True,
+        False,
+        (
+            f"Note: the run records of {title_a} and {title_b} use different script-fingerprint "
+            f"formats ({left_digest_version} vs {right_digest_version}); script paths and owners are compared, but "
+            f"content digests are not."
+        ),
     )
 
 
@@ -212,7 +226,7 @@ def _render_comparison(
     if config_changes:
         lines.append(f"Configuration ({title_a} | {title_b}):")
         lines += [
-            f"  {config_pointer}: {_show(left_value)} | {_show(right_value)}"
+            f"  {config_pointer}: {format_config_value(left_value)} | {format_config_value(right_value)}"
             for config_pointer, left_value, right_value in config_changes
         ]
     if rule_changes:
@@ -243,31 +257,31 @@ def _render_comparison(
     return "\n".join(lines) + "\n"
 
 
-def _record_header(label: str, rec: dict, extra: str = "") -> str:
-    bits = [f"run {rec.get('id')}", str(rec.get("outcome")), str(rec.get("start"))]
-    git = rec.get("git") or {}
-    if git.get("commit"):
-        dirty = git.get("dirty") or any(submodule.get("dirty") for submodule in git.get("modules") or [])
-        bits.append(f"commit {git['commit'][:10]}" + (" + uncommitted changes" if dirty else ""))
-    if rec.get("divergent"):
-        bits.append(f"divergent: {json.dumps(rec.get('cli_overrides'))}")
-    return f"{label}: " + ", ".join(bits) + extra
+def _record_header(label: str, run_record: dict, extra: str = "") -> str:
+    header_parts = [f"run {run_record.get('id')}", str(run_record.get("outcome")), str(run_record.get("start"))]
+    git_info = run_record.get("git") or {}
+    if git_info.get("commit"):
+        dirty = git_info.get("dirty") or any(submodule.get("dirty") for submodule in git_info.get("modules") or [])
+        header_parts.append(f"commit {git_info['commit'][:10]}" + (" + uncommitted changes" if dirty else ""))
+    if run_record.get("divergent"):
+        header_parts.append(f"divergent: {json.dumps(run_record.get('cli_overrides'))}")
+    return f"{label}: " + ", ".join(header_parts) + extra
 
 
-def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
-    if project.exists(a) and project.exists(b):
+def diff(project: Project, left_name: str, right_name: str, recorded: bool = False) -> str:
+    if project.exists(left_name) and project.exists(right_name):
         if not recorded:
-            left_analysis, right_analysis = resolve(project, a), resolve(project, b)
+            left_analysis, right_analysis = resolve(project, left_name), resolve(project, right_name)
             (left_versions, left_added), (right_versions, right_added) = (
-                _rules_now(project, a),
-                _rules_now(project, b),
+                _current_rule_state(project, left_name),
+                _current_rule_state(project, right_name),
             )
-            rule_catalog, _amb = scripts.shared_rules_catalog(project)
+            rule_catalog, _ambiguous = scripts.shared_rules_catalog(project)
             left_scripts = scripts.effective_summary(project, left_analysis, catalog=rule_catalog)
             right_scripts = scripts.effective_summary(project, right_analysis, catalog=rule_catalog)
             return _render_comparison(
-                a,
-                b,
+                left_name,
+                right_name,
                 left_analysis.config,
                 right_analysis.config,
                 left_versions,
@@ -278,7 +292,7 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
                 scripts_b=right_scripts,
             )
         records = {}
-        for analysis_name in (a, b):
+        for analysis_name in (left_name, right_name):
             files = runs.list_records(project.workdir(analysis_name))
             if not files:
                 raise SnakemoltError(
@@ -286,30 +300,33 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
                 )
             records[analysis_name] = runs.load_record(files[-1])
         compare_text, fingerprint_note = _fingerprint_note(
-            a, b, records[a].get("fingerprint_version"), records[b].get("fingerprint_version")
+            left_name,
+            right_name,
+            records[left_name].get("fingerprint_version"),
+            records[right_name].get("fingerprint_version"),
         )
         compare_scripts, compare_digests, script_note = _script_fingerprint_note(
-            a,
-            b,
-            records[a].get("scripts"),
-            records[b].get("scripts"),
-            records[a].get("script_fingerprint_version"),
-            records[b].get("script_fingerprint_version"),
+            left_name,
+            right_name,
+            records[left_name].get("scripts"),
+            records[right_name].get("scripts"),
+            records[left_name].get("script_fingerprint_version"),
+            records[right_name].get("script_fingerprint_version"),
         )
         return _render_comparison(
-            a,
-            b,
-            records[a].get("config") or {},
-            records[b].get("config") or {},
-            records[a].get("rule_versions") or {},
-            records[b].get("rule_versions") or {},
-            records[a].get("added_rules"),
-            records[b].get("added_rules"),
-            header=[_record_header(a, records[a]), _record_header(b, records[b])],
+            left_name,
+            right_name,
+            records[left_name].get("config") or {},
+            records[right_name].get("config") or {},
+            records[left_name].get("rule_versions") or {},
+            records[right_name].get("rule_versions") or {},
+            records[left_name].get("added_rules"),
+            records[right_name].get("added_rules"),
+            header=[_record_header(left_name, records[left_name]), _record_header(right_name, records[right_name])],
             compare_text=compare_text,
             fingerprint_note=fingerprint_note,
-            scripts_a=records[a].get("scripts"),
-            scripts_b=records[b].get("scripts"),
+            scripts_a=records[left_name].get("scripts"),
+            scripts_b=records[right_name].get("scripts"),
             compare_scripts=compare_scripts,
             compare_script_digest=compare_digests,
             script_note=script_note,
@@ -317,7 +334,7 @@ def diff(project: Project, a: str, b: str, recorded: bool = False) -> str:
     if recorded:
         raise SnakemoltError("--recorded compares two analyses' last runs; give two analysis names.")
     found = []
-    for output_path in (a, b):
+    for output_path in (left_name, right_name):
         output_trace = find_writer(project, output_path)
         if output_trace.record is None or output_trace.problem:
             raise SnakemoltError(f"Cannot confirm the producer of {output_path}:\n" + trace(project, output_path))
@@ -455,21 +472,22 @@ def trace(project: Project, path: str) -> str:
         lines.append(f"  record: {project.rel(output_trace.record_path)}")
         if record.get("nolock"):
             lines.append("  note: the run used --nolock.")
-        git = record.get("git") or {}
-        if git.get("patch"):
+        git_info = record.get("git") or {}
+        if git_info.get("patch"):
             lines.append(
-                f"  uncommitted changes at run time: {project.rel(output_trace.record_path.with_name(git['patch']))}"
+                f"  uncommitted changes at run time: "
+                f"{project.rel(output_trace.record_path.with_name(git_info['patch']))}"
             )
         versions = record.get("versions") or {}
         lines.append(
             f"  Snakemake {versions.get('snakemake')}, Snakemolt {versions.get('snakemolt')}"
             + ("" if versions.get("checked", True) else " (version check skipped)")
         )
-        if git.get("patch_truncated"):
+        if git_info.get("patch_truncated"):
             lines.append("  warning: project patch exceeds the capture limit.")
-        if git.get("patch_error"):
-            lines.append(f"  warning: failed to capture project patch: {git['patch_error']}")
-        for module in git.get("modules", []):
+        if git_info.get("patch_error"):
+            lines.append(f"  warning: failed to capture project patch: {git_info['patch_error']}")
+        for module in git_info.get("modules", []):
             if module.get("patch"):
                 patch = project.rel(output_trace.record_path.with_name(module["patch"]))
                 lines.append(f"  uncommitted changes in {module['path']}: {patch}")

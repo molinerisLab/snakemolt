@@ -84,9 +84,9 @@ def init(dest: Path, example: bool = False, name: str | None = None) -> Outcome:
     )
 
 
-def _copy_tree(src: Path, dest: Path, values: dict) -> None:
-    for source_path in sorted(src.rglob("*")):
-        rel = source_path.relative_to(src)
+def _copy_tree(source: Path, dest: Path, values: dict) -> None:
+    for source_path in sorted(source.rglob("*")):
+        rel = source_path.relative_to(source)
         if "__pycache__" in rel.parts or source_path.name == ".DS_Store":
             continue
         target = dest / rel
@@ -108,10 +108,10 @@ def _copy_tree(src: Path, dest: Path, values: dict) -> None:
 # --- helpers -----------------------------------------------------------------------------
 
 
-def link_workdir(project: Project, name: str, d: Path) -> None:
+def link_workdir(project: Project, name: str, destination: Path) -> None:
     """Entry points of a working directory (they are links, never copies of the definition)."""
     for entry, target in project.workdir_links(name).items():
-        (d / entry).symlink_to(target)
+        (destination / entry).symlink_to(target)
 
 
 def ensure_unused(project: Project, name: str) -> None:
@@ -195,14 +195,14 @@ def _restore_results(project: Project, wanted: list[str], method: str,
         validate()  # after crash recovery, before staging any analysis
         for name in wanted:
             stage = transaction.stage_workdir(name)
-            info = transfer(project, name, name, stage)
+            reuse_info = transfer(project, name, name, stage)
             link_workdir(project, name, stage)
-            notes.append(f"Created results/{name}/ by {method} ({info['files']} files, "
-                         f"{reuse.human(info['bytes'])}, {info['metadata_records']} metadata records).")
-            if info.get("note"):
-                notes.append(info["note"])
-            if info.get("warning"):
-                notes.append("Warning: " + info["warning"])
+            notes.append(f"Created results/{name}/ by {method} ({reuse_info['files']} files, "
+                         f"{reuse.human(reuse_info['bytes'])}, {reuse_info['metadata_records']} metadata records).")
+            if reuse_info.get("note"):
+                notes.append(reuse_info["note"])
+            if reuse_info.get("warning"):
+                notes.append("Warning: " + reuse_info["warning"])
     return Outcome("Restored " + ", ".join(wanted) + ".", notes=notes + _worktree_notes(project))
 
 
@@ -340,8 +340,8 @@ def _leaf_pointers(data, path=()) -> list[str]:
     return [pointer(path)] if path else []
 
 
-def snapshot_text(name: str, res: Resolved, date: str) -> str:
-    source = f"from {res.parent}" if res.parent else "from config/defaults.yaml"
+def snapshot_text(name: str, resolved: Resolved, date: str) -> str:
+    source = f"from {resolved.parent}" if resolved.parent else "from config/defaults.yaml"
     head = (
         f"# Frozen snapshot of analysis {name}, taken {date} {source}.\n"
         "# It holds the full configuration: defaults and parent changes no longer apply.\n"
@@ -350,7 +350,7 @@ def snapshot_text(name: str, res: Resolved, date: str) -> str:
     )
     from . import yamlio
 
-    return head + yamlio.dumps({"frozen_from": res.parent, **res.config})
+    return head + yamlio.dumps({"frozen_from": resolved.parent, **resolved.config})
 
 
 def live_children(project: Project, name: str, *, strict: bool = False) -> list[str]:
@@ -379,11 +379,11 @@ class FreezeChanges:
     stats: dict = field(default_factory=dict)  # Path -> {"mode", "mtime_ns"} of copied scripts
 
 
-def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> FreezeChanges:
+def freeze_changes(project: Project, name: str, resolved: Resolved, plan, analysis_file) -> FreezeChanges:
     """What freezing ``name`` writes, computed from its current (pre-change) state."""
-    writes = {project.analysis_file(name): snapshot_text(name, res, lineage.today())}
-    files = overrides.chain_files(project, res)
-    rules_text = overrides.frozen_rules_text(project, name, files, res.parent)
+    writes = {project.analysis_file(name): snapshot_text(name, resolved, lineage.today())}
+    files = overrides.chain_files(project, resolved)
+    rules_text = overrides.frozen_rules_text(project, name, files, resolved.parent)
     if rules_text is not None:
         rules_path = project.rules_file(name)
         broken = overrides.analyze([(name, rules_path)], project=project, texts={rules_path: rules_text}).problems
@@ -394,11 +394,11 @@ def freeze_changes(project: Project, name: str, res: Resolved, plan, own) -> Fre
                 + f"\nCheck how {project.rel(rules_path)} is laid out (its '#: @module:' block, then the rules)."
             )
         writes[rules_path] = rules_text
-    script_writes, copied_scripts, script_stats = scripts.freeze_script_changes(project, name, res)
+    script_writes, copied_scripts, script_stats = scripts.freeze_script_changes(project, name, resolved)
     writes.update(script_writes)
     event = dict(
-        frozen_from=res.parent,
-        keys=_leaf_pointers(own.data),
+        frozen_from=resolved.parent,
+        keys=_leaf_pointers(analysis_file.data),
         rules=sorted(
             {
                 version.name
@@ -517,8 +517,8 @@ def delete(project: Project, name: str, workdir: bool = False) -> Outcome:
             for tracked_path in (config_path, rules, lineage_path)
             if tracked_path.exists() or tracked_path.is_symlink()
         ] + managed_scripts
-        transaction.require_clean(files, why="deleted files must be recoverable from Git", follow_links=False)
-        transaction.require_committed(files, why="deleted files must be recoverable from Git")
+        transaction.require_clean(files, reason="deleted files must be recoverable from Git", follow_links=False)
+        transaction.require_committed(files, reason="deleted files must be recoverable from Git")
         transaction.require_not_running([name])
         for tracked_path in files:
             transaction.delete(tracked_path)
@@ -587,7 +587,7 @@ def override(project: Project, analysis: str, rule: str, *, script: bool = False
                 for owner, rules_path in overrides.candidate_files(project, resolved)
                 if owner != analysis
             ],
-            why="the stub extends the newest committed version of the rule",
+            reason="the stub extends the newest committed version of the rule",
         )
         plan = overrides.plan(project, resolved)
         overrides.require_clean(plan)
@@ -662,10 +662,10 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
             if superseded_version is None or superseded_version.analysis not in chain_positions:
                 continue
             base_v = by_name.get(version.extends)
-            base_pos = chain_positions[base_v.analysis] if (base_v and base_v.analysis in chain_positions) else -1
+            base_position = chain_positions[base_v.analysis] if (base_v and base_v.analysis in chain_positions) else -1
             bypassed.update(
                 range(
-                    base_pos + 1,
+                    base_position + 1,
                     min(chain_positions[version.analysis], chain_positions[superseded_version.analysis] + 1),
                 )
             )
@@ -702,7 +702,7 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
         )
         transaction.require_clean(
             clean_inputs,
-            why="the private script copy records the committed version it was copied from",
+            reason="the private script copy records the committed version it was copied from",
         )
         transaction.require_not_running([analysis])
         rel_in_dir = f"{root}/{src_path.name}"

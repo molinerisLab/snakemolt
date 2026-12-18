@@ -117,7 +117,7 @@ def head(root: Path) -> str | None:
     return out or None
 
 
-def _lit(rel: str) -> str:
+def _literal_pathspec(rel: str) -> str:
     """Wrap a path as a Git literal pathspec so glob characters (``[``, ``*``, ``?``, ``:``) match literally."""
     return f":(literal){rel}"
 
@@ -134,7 +134,7 @@ def _enclosing_repo(path: Path) -> Path | None:
 
 def _gitlink_commit(top: Path, sub_rel: str) -> str | None:
     """Committed submodule SHA (mode 160000) at ``sub_rel`` in ``top``'s HEAD, or None."""
-    entry = git(top, "ls-tree", "-z", "HEAD", "--", _lit(sub_rel), check=False).split("\0")[0]
+    entry = git(top, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(sub_rel), check=False).split("\0")[0]
     if entry.startswith("160000 commit "):
         return entry.split()[2].split("\t")[0]
     return None
@@ -142,7 +142,7 @@ def _gitlink_commit(top: Path, sub_rel: str) -> str | None:
 
 def _is_registered_submodule(top: Path, sub_rel: str) -> bool:
     """Whether ``sub_rel`` is a submodule gitlink (mode 160000) in ``top``'s HEAD or index."""
-    staged = git(top, "ls-files", "-z", "--stage", "--", _lit(sub_rel), check=False).split("\0")[0]
+    staged = git(top, "ls-files", "-z", "--stage", "--", _literal_pathspec(sub_rel), check=False).split("\0")[0]
     if staged.startswith("160000 "):
         return True
     return head(top) is not None and _gitlink_commit(top, sub_rel) is not None
@@ -186,33 +186,33 @@ def resolve_chain(top: Path, path: Path, max_hops: int = 40) -> tuple[list[Path]
     """
     top_real = top.resolve()
     # Anchor relative paths without os.path.abspath collapsing '..' before directory symlinks are walked.
-    raw_p = Path(path) if os.path.isabs(path) else Path.cwd() / path
+    raw_path = Path(path) if os.path.isabs(path) else Path.cwd() / path
     top_abs = Path(os.path.abspath(top))
     rel: Path | None = None
     for base in (top_abs, top_real):
         try:
-            rel = raw_p.relative_to(base)
+            rel = raw_path.relative_to(base)
             break
         except ValueError:
             pass
     if rel is None:
-        prefix = Path(raw_p.anchor)
-        for component_index, comp in enumerate(raw_p.parts[1:], start=1):
-            if comp == "..":
+        prefix = Path(raw_path.anchor)
+        for component_index, path_component in enumerate(raw_path.parts[1:], start=1):
+            if path_component == "..":
                 prefix = prefix.parent
             else:
-                nxt_pre = prefix / comp
-                if not os.path.lexists(nxt_pre):
+                next_prefix = prefix / path_component
+                if not os.path.lexists(next_prefix):
                     break
-                resolved_pre = _safe_resolve(nxt_pre)
-                if resolved_pre is None or not os.path.exists(resolved_pre):
+                resolved_prefix = _safe_resolve(next_prefix)
+                if resolved_prefix is None or not os.path.exists(resolved_prefix):
                     break
-                prefix = resolved_pre
+                prefix = resolved_prefix
             if prefix == top_real:
-                rel = Path(*raw_p.parts[component_index + 1:])
+                rel = Path(*raw_path.parts[component_index + 1:])
                 break
     if rel is None:
-        return [raw_p], None, "outside"
+        return [raw_path], None, "outside"
 
     def under_top(entry_path: Path) -> bool:
         return entry_path == top_real or top_real in entry_path.parents
@@ -234,20 +234,20 @@ def resolve_chain(top: Path, path: Path, max_hops: int = 40) -> tuple[list[Path]
             entries.append(entry_path)
 
     while parts:
-        comp = parts.pop(0)
+        path_component = parts.pop(0)
         from_symlink = symlink_remaining > 0
         if symlink_remaining:
             symlink_remaining -= 1
-        if comp in ("", "."):
+        if path_component in ("", "."):
             continue
-        if comp == "..":
+        if path_component == "..":
             current_path = current_path.parent
             continue
-        next_path = current_path / comp
+        next_path = current_path / path_component
         if not os.path.lexists(next_path):
             if from_symlink:
                 return entries, None, "broken"
-            tail = Path(current_path, comp, *parts)
+            tail = Path(current_path, path_component, *parts)
             if not under_top(current_path):
                 return entries, tail, "outside"
             record(tail)
@@ -268,11 +268,11 @@ def resolve_chain(top: Path, path: Path, max_hops: int = 40) -> tuple[list[Path]
             if os.path.isabs(raw):
                 link_target = Path(raw)
                 current_path = Path(link_target.anchor)
-                tparts = list(link_target.parts[1:])
+                target_parts = list(link_target.parts[1:])
             else:
-                tparts = list(Path(raw).parts)
-            parts = tparts + parts
-            symlink_remaining += len(tparts)
+                target_parts = list(Path(raw).parts)
+            parts = target_parts + parts
+            symlink_remaining += len(target_parts)
             continue
         current_path = next_path
 
@@ -337,7 +337,7 @@ def _diff_temp_index(top: Path, args: list[str], paths: list[str]) -> bytes:
             *args,
             "--ignore-submodules=dirty",
             "--",
-            *(_lit(pathspec) for pathspec in paths),
+            *(_literal_pathspec(pathspec) for pathspec in paths),
         ]
         git_result = subprocess.run(git_command, env=env, capture_output=True)
         if git_result.returncode != 0:
@@ -386,7 +386,7 @@ def flagged_paths(root: Path, paths: list[Path]) -> list[tuple[str, str]]:
 def link_matches_head(root: Path, path: Path) -> bool:
     """Whether symlink ``path`` is committed in HEAD as a symlink with the same target string."""
     rel = relpath(root, path)
-    entry = git(root, "ls-tree", "-z", "HEAD", "--", _lit(rel), check=False).split("\0")[0]
+    entry = git(root, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(rel), check=False).split("\0")[0]
     if not entry.startswith("120000 blob "):
         return False
     committed = entry.split()[2].split("\t")[0]
@@ -408,10 +408,10 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
     problems: list[str] = []
     seen: set[str] = set()
 
-    def add(key: str, msg: str) -> None:
+    def add(key: str, message: str) -> None:
         if key not in seen:
             seen.add(key)
-            problems.append(msg)
+            problems.append(message)
 
     to_check: list[Path] = []
     seen_paths: set[str] = set()
@@ -453,7 +453,7 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
         rels = [relpath(top, candidate_path) for candidate_path in in_repo]
         # --ignored + -z: handles accented/quoted names and files Git ignores; :(literal) disables globs
         out = git(top, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored",
-                  "--", *(_lit(pathspec) for pathspec in rels))
+                  "--", *(_literal_pathspec(pathspec) for pathspec in rels))
         for code, path in _parse_porcelain_z(out):
             suffix = " (ignored by Git, so in no commit)" if code == "!!" else ""
             add(path, path + suffix)
@@ -469,10 +469,10 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
         parent_key = str(candidate_path.parent.resolve())
         if parent_key not in repo_cache:
             repo_cache[parent_key] = _enclosing_repo(candidate_path.parent)
-        p_top = repo_cache[parent_key]
-        if p_top is not None and p_top != top_real and in_tree(top_real, p_top):
+        parent_repo_top = repo_cache[parent_key]
+        if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
             parent_r = top_real
-            for child_r in _nested_repo_chain(top_real, p_top):
+            for child_r in _nested_repo_chain(top_real, parent_repo_top):
                 sub_rel = child_r.relative_to(parent_r).as_posix()
                 shown_sub = child_r.relative_to(top_real).as_posix()
                 expected_sha = _gitlink_commit(parent_r, sub_rel) if head(parent_r) is not None else None
@@ -484,8 +484,8 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
                     break
                 parent_r = child_r
             else:
-                if dirty_paths(p_top, [candidate_path], follow_links=False):
-                    shown_sub = p_top.relative_to(top_real).as_posix()
+                if dirty_paths(parent_repo_top, [candidate_path], follow_links=False):
+                    shown_sub = parent_repo_top.relative_to(top_real).as_posix()
                     add(rel, f"{rel} (uncommitted changes in submodule {shown_sub})")
             continue
         if has_head and (candidate_path.is_file() or candidate_path.is_symlink() or rel in flagged):
@@ -520,12 +520,12 @@ def ignored_entries(root: Path, paths: list[Path], *, follow_links: bool = False
     seen: set[str] = set()
     for candidate_path in paths:
         candidate_path = Path(candidate_path)
-        cands = resolve_chain(top, candidate_path)[0] if follow_links else [candidate_path]
-        for cand in cands:
-            resolved_parent = _safe_resolve(cand.parent)
+        candidate_paths = resolve_chain(top, candidate_path)[0] if follow_links else [candidate_path]
+        for candidate in candidate_paths:
+            resolved_parent = _safe_resolve(candidate.parent)
             if resolved_parent is None or not (resolved_parent == top_real or top_real in resolved_parent.parents):
                 continue
-            key = str(resolved_parent / cand.name)
+            key = str(resolved_parent / candidate.name)
             if key not in seen:
                 seen.add(key)
                 expanded.append(Path(key))
@@ -535,13 +535,13 @@ def ignored_entries(root: Path, paths: list[Path], *, follow_links: bool = False
     # registered submodule, while untracked/ignored nested repos are checked cleanly by ``top``.
     by_repo: dict[Path, list[str]] = {}
     owner_cache: dict[str, Path] = {}
-    for cand in expanded:
-        parent_key = str(cand.parent)
+    for candidate in expanded:
+        parent_key = str(candidate.parent)
         owner = owner_cache.get(parent_key)
         if owner is None:
-            owner = owning_repo(top_real, cand.parent)
+            owner = owning_repo(top_real, candidate.parent)
             owner_cache[parent_key] = owner
-        by_repo.setdefault(owner, []).append(relpath(owner, cand))
+        by_repo.setdefault(owner, []).append(relpath(owner, candidate))
     prefix = project_prefix(root)
     found: list[tuple[str, Path, str]] = []
     for owner, rels in by_repo.items():
@@ -553,12 +553,12 @@ def ignored_entries(root: Path, paths: list[Path], *, follow_links: bool = False
         raw_verbose = git(owner, "check-ignore", "-v", "--stdin", "-z", ok_codes=(0, 1), stdin="\0".join(hidden) + "\0")
         fields = raw_verbose.split("\0")
         owner_prefix = "" if owner == top_real else owner.relative_to(top_real).as_posix() + "/"
-        for i in range(0, len(fields) - 3, 4):
-            source, linenum, pattern, path = fields[i : i + 4]
+        for field_index in range(0, len(fields) - 3, 4):
+            source, line_number, pattern, path = fields[field_index : field_index + 4]
             if not path:
                 continue
             full_rel = owner_prefix + path
-            rule = f"{owner_prefix if source and not os.path.isabs(source) else ''}{source}:{linenum}:{pattern}"
+            rule = f"{owner_prefix if source and not os.path.isabs(source) else ''}{source}:{line_number}:{pattern}"
             display = full_rel[len(prefix) + 1:] if prefix and full_rel.startswith(prefix + "/") else full_rel
             found.append((display, owner / path, rule))
     return found
@@ -607,7 +607,7 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
     if top_real == Path(root).resolve():
         return []
     has_head = head(top) is not None
-    cands: list[str] = []
+    candidate_paths: list[str] = []
     nested_untracked: list[Path] = []
     repo_cache: dict[str, Path | None] = {}
     for candidate_path in paths:
@@ -618,24 +618,24 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
                 parent_key = str(step.parent.resolve())
                 if parent_key not in repo_cache:
                     repo_cache[parent_key] = _enclosing_repo(step.parent)
-                s_top = repo_cache[parent_key]
-                if s_top is not None and s_top != top_real and in_tree(top_real, s_top):
-                    outer_sub = _nested_repo_chain(top_real, s_top)[0]
+                parent_repo_top = repo_cache[parent_key]
+                if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
+                    outer_sub = _nested_repo_chain(top_real, parent_repo_top)[0]
                     sub_rel = outer_sub.relative_to(top_real).as_posix()
                     if (not has_head or _gitlink_commit(top, sub_rel) is None) and outer_sub not in nested_untracked:
                         nested_untracked.append(outer_sub)
                     continue
                 rel = relpath(top, step)
-                if rel not in cands:
-                    cands.append(rel)
+                if rel not in candidate_paths:
+                    candidate_paths.append(rel)
     found: list[Path] = []
-    if cands:
+    if candidate_paths:
         out = git(top, "status", "--porcelain", "-z", "--untracked-files=all",
-                  "--", *(_lit(pathspec) for pathspec in cands), check=False)
+                  "--", *(_literal_pathspec(pathspec) for pathspec in candidate_paths), check=False)
         found = [top_real / path for code, path in _parse_porcelain_z(out) if code == "??"]
-    for sub in nested_untracked:
-        if sub not in found:
-            found.append(sub)
+    for nested_path in nested_untracked:
+        if nested_path not in found:
+            found.append(nested_path)
     return found
 
 
@@ -657,12 +657,12 @@ def is_committed(root: Path, path: Path) -> bool:
     if not candidate_path.is_file():
         return False
     rel = relpath(root, candidate_path)
-    entry = git(root, "ls-tree", "-z", "HEAD", "--", _lit(rel), check=False).split("\0")[0]
+    entry = git(root, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(rel), check=False).split("\0")[0]
     if not entry or entry.startswith("120000 ") or entry.startswith("160000 "):
         return False
     top_rel = relpath(top, candidate_path)
     status = git(top, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored",
-                 "--", _lit(top_rel))
+                 "--", _literal_pathspec(top_rel))
     return not status and not _diff_temp_index(top, ["--name-only", "-z"], [top_rel])
 
 
@@ -710,17 +710,17 @@ def _symlink_add_patch(top: Path, rel: str, target_bytes: bytes) -> bytes:
     directory; using an isolated scratch index and object directory handles every symlink cleanly.
     """
     with tempfile.TemporaryDirectory(prefix="snakemolt-link-") as scratch:
-        objs = os.path.join(scratch, "objs")
-        os.makedirs(objs)
-        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(scratch, "idx"), "GIT_OBJECT_DIRECTORY": objs}
+        objects_dir = os.path.join(scratch, "objs")
+        os.makedirs(objects_dir)
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(scratch, "idx"), "GIT_OBJECT_DIRECTORY": objects_dir}
 
         def run_git(*cmd: str, input_bytes: bytes | None = None) -> bytes:
             git_result = subprocess.run(
                 ["git", "-C", str(top), *cmd], input=input_bytes, env=env, capture_output=True
             )
             if git_result.returncode != 0:
-                msg = git_result.stderr.decode(errors="replace").strip() or f"git {cmd[0]} failed"
-                raise SnakemoltError(msg)
+                error_message = git_result.stderr.decode(errors="replace").strip() or f"git {cmd[0]} failed"
+                raise SnakemoltError(error_message)
             return git_result.stdout
 
         sha = run_git("hash-object", "-w", "--stdin", input_bytes=target_bytes).decode().strip()
@@ -737,7 +737,7 @@ def untracked(root: Path) -> list[str]:
     ]
 
 
-def patch(root: Path, cap: int = PATCH_CAP_BYTES, extra: list[Path | str] = ()) -> dict | None:
+def patch(root: Path, max_bytes: int = PATCH_CAP_BYTES, extra: list[Path | str] = ()) -> dict | None:
     """Uncommitted changes, untracked files inside ``root`` included; None when clean.
 
     All paths in the generated patch are relative to the Git repository root so ``git apply``
@@ -776,7 +776,7 @@ def patch(root: Path, cap: int = PATCH_CAP_BYTES, extra: list[Path | str] = ()) 
                 in_head = [
                     tracked_file
                     for tracked_file in flagged
-                    if git(top, "ls-tree", "-z", "HEAD", "--", _lit(tracked_file), check=False).strip()
+                    if git(top, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(tracked_file), check=False).strip()
                 ]
                 not_in_head = [
                     tracked_file
@@ -813,14 +813,14 @@ def patch(root: Path, cap: int = PATCH_CAP_BYTES, extra: list[Path | str] = ()) 
                 with source_path.open("rb") as source_stream:
                     size, sha = source_path.stat().st_size, hashlib.file_digest(source_stream, "sha256").hexdigest()
             files.append({"path": rel, "sha256": sha, "size": size})
-            if over or output.tell() + size > cap:  # don't encode a file that cannot fit
+            if over or output.tell() + size > max_bytes:  # don't encode a file that cannot fit
                 over = True
                 continue
             if link_bytes is not None:
                 output.write(_symlink_add_patch(top, rel, link_bytes))
             else:
                 append_diff("--no-index", "--", "/dev/null", rel, ok=(0, 1))
-        truncated = over or output.tell() > cap
+        truncated = over or output.tell() > max_bytes
         output.seek(0)
         return {"truncated": truncated, "untracked": files, "data": None if truncated else output.read()}
 
@@ -829,7 +829,7 @@ def submodules(root: Path) -> list[dict]:
     if not is_repo(root):
         return []
     out = git(root, "submodule", "status", "--recursive", check=False)
-    subs = []
+    submodule_paths = []
     for line in out.splitlines():
         if not line.strip():
             continue
@@ -838,5 +838,5 @@ def submodules(root: Path) -> list[dict]:
         if flag != "-" and path.endswith(")"):
             path = path.rsplit(" (", 1)[0]
         dirty = is_dirty(Path(root) / path) if flag != "-" else None
-        subs.append({"path": path, "commit": sha, "state": {" ": "ok", "+": "differs", "-": "uninitialized", "U": "conflict"}.get(flag, flag), "dirty": dirty})
-    return subs
+        submodule_paths.append({"path": path, "commit": sha, "state": {" ": "ok", "+": "differs", "-": "uninitialized", "U": "conflict"}.get(flag, flag), "dirty": dirty})
+    return submodule_paths

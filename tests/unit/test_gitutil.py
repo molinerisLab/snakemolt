@@ -29,7 +29,7 @@ def test_patch_lists_an_untracked_repository_without_reading_it(tmp_path):
 def test_patch_does_not_encode_a_file_over_the_cap(tmp_path):
     root = create_repository(tmp_path / "p")
     (root / "big.bin").write_bytes(b"\0" * 4096)
-    patch = gitutil.patch(root, cap=1000)
+    patch = gitutil.patch(root, max_bytes=1000)
     assert patch["truncated"] and patch["data"] is None
     assert patch["untracked"][0]["size"] == 4096
 
@@ -94,10 +94,10 @@ def test_nested_project_excludes_unrelated_sibling_untracked_files(tmp_path):
     (outer / "other/notes.txt").write_text("secret outside project\n")
     (outer / "other/big.bin").write_bytes(b"\0" * 8192)
     assert not gitutil.is_dirty(demo)
-    assert gitutil.patch(demo, cap=2048) is None
+    assert gitutil.patch(demo, max_bytes=2048) is None
     (outer / ".git/info/exclude").write_text("demo/ignored.smk\n")
     (demo / "ignored.smk").write_text("# small\n")
-    patch = gitutil.patch(demo, cap=2048, extra=["ignored.smk"])
+    patch = gitutil.patch(demo, max_bytes=2048, extra=["ignored.smk"])
     assert patch and not patch["truncated"] and patch["data"]
     assert b"other/notes.txt" not in patch["data"] and b"other/big.bin" not in patch["data"]
     assert b"demo/ignored.smk" in patch["data"]

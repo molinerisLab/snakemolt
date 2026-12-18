@@ -45,12 +45,12 @@ def fault(point: str) -> None:
 
 def rmtree(path: Path) -> None:
     """``shutil.rmtree`` that also removes read-only directories (protected outputs)."""
-    def retry(func, p, _exc):
+    def retry(failed_function, failed_path, _exc):
         try:
-            os.chmod(os.path.dirname(p), 0o700)
-            if os.path.isdir(p) and not os.path.islink(p):
-                os.chmod(p, 0o700)
-            func(p)
+            os.chmod(os.path.dirname(failed_path), 0o700)
+            if os.path.isdir(failed_path) and not os.path.islink(failed_path):
+                os.chmod(failed_path, 0o700)
+            failed_function(failed_path)
         except OSError:
             pass
 
@@ -147,7 +147,7 @@ class Transaction:
                 "commits: run 'git init' and commit the project first."
             )
 
-    def require_clean(self, paths, why: str = "Snakemolt records the commit these files come from",
+    def require_clean(self, paths, reason: str = "Snakemolt records the commit these files come from",
                       *, follow_links: bool = True) -> None:
         self.require_repo()
         # missing paths too: an uncommitted deletion of a tracked file is a change
@@ -156,10 +156,10 @@ class Transaction:
             listing = "\n".join(f"  {dirty_path}" for dirty_path in dirty)
             raise SnakemoltError(
                 f"'{self.operation}' reads or writes files with uncommitted changes:\n{listing}\n"
-                f"Commit them first ({why})."
+                f"Commit them first ({reason})."
             )
 
-    def require_committed(self, paths, why: str) -> None:
+    def require_committed(self, paths, reason: str) -> None:
         """Every path is in the last commit with exactly its current content."""
         self.require_repo()
         missing = [
@@ -171,7 +171,7 @@ class Transaction:
             listing = "\n".join(f"  {missing_path}" for missing_path in missing)
             raise SnakemoltError(
                 f"'{self.operation}' needs files whose current content is not committed (Git may "
-                f"ignore them, or be told to overlook their changes):\n{listing}\nCommit them first ({why})."
+                f"ignore them, or be told to overlook their changes):\n{listing}\nCommit them first ({reason})."
             )
 
     def require_not_running(self, names) -> None:
@@ -263,7 +263,7 @@ class Transaction:
         if flagged:
             listing = "\n".join(f"  {path} ({flag})" for path, flag in flagged)
             hints = " or ".join(
-                f"git update-index --no-{flag} <file>" for flag in sorted({flag for _p, flag in flagged})
+                f"git update-index --no-{flag} <file>" for flag in sorted({flag for _path, flag in flagged})
             )
             raise SnakemoltError(
                 f"'{self.operation}' would modify or delete files with Git index flags that prevent "
@@ -352,15 +352,15 @@ class Transaction:
                     break
                 current_dir = current_dir.parent
         fault("before-move")
-        for orig, trash in self.trash:
-            os.rename(orig, trash)
-            fault(f"after-trash:{orig.name}")
+        for original_path, trash in self.trash:
+            os.rename(original_path, trash)
+            fault(f"after-trash:{original_path.name}")
         for stage, final in self.stages:
             os.rename(stage, final)
             fault(f"after-move:{final.name}")
         self._write_journal("done", plan)
         fault("after-done")
-        for _orig, trash in self.trash:
+        for _original_path, trash in self.trash:
             rmtree(trash)
         shutil.rmtree(self.journal, ignore_errors=True)
 
@@ -377,7 +377,7 @@ def rollback(project: Project, journal: Path) -> None:
     plan = json.loads((journal / "plan.json").read_text())
     state = plan.get("state")
     if state == "done":  # everything applied; only cleanup was missing
-        for _orig, trash in plan.get("trash", []):
+        for _original_rel, trash in plan.get("trash", []):
             rmtree(root / trash)
         shutil.rmtree(journal, ignore_errors=True)
         return
@@ -415,8 +415,8 @@ def rollback(project: Project, journal: Path) -> None:
         if final_path.exists() and not stage_path.exists():
             os.rename(final_path, stage_path)
         rmtree(stage_path)
-    for orig, trash in plan.get("trash", []):
-        original_path, trash_path = root / orig, root / trash
+    for original_rel, trash in plan.get("trash", []):
+        original_path, trash_path = root / original_rel, root / trash
         if trash_path.exists() and not original_path.exists():
             os.rename(trash_path, original_path)
     for rel in reversed(plan.get("created_dirs", [])):

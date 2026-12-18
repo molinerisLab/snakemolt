@@ -85,9 +85,9 @@ def test_values_equal_and_render_preserving_distinguish_bool_and_int_dict_keys()
 
 
 def test_inspection_flow_preserves_trailing_ellipsis():
-    from snakemolt.inspection import _flow
+    from snakemolt.inspection import _yaml_flow
 
-    assert _flow("wait...") == "wait..."
-    assert _flow("...") == "'...'"
-    assert _flow(None) == "null"
-    assert _flow(42) == "42"
+    assert _yaml_flow("wait...") == "wait..."
+    assert _yaml_flow("...") == "'...'"
+    assert _yaml_flow(None) == "null"
+    assert _yaml_flow(42) == "42"

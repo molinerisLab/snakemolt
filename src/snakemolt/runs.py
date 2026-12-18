@@ -122,7 +122,7 @@ def output_stamp(path: Path) -> dict | None:
         return None
 
 
-def writer_problem(path: Path, writer: dict, meta: dict | None) -> str | None:
+def writer_problem(path: Path, writer: dict, metadata: dict | None) -> str | None:
     """Shared evidence policy for trace and output comparisons."""
     state = writer.get("state")
     if state != "recorded":
@@ -131,16 +131,16 @@ def writer_problem(path: Path, writer: dict, meta: dict | None) -> str | None:
             "unconfirmed": ("the run was killed, and a write in its time window may have come from "
                             "another run without Snakemolt's hooks"),
         }.get(state, "the writer is incomplete")
-    if not meta:
+    if not metadata:
         return "missing or unreadable Snakemake metadata"
-    if meta.get("incomplete"):
+    if metadata.get("incomplete"):
         return "Snakemake marks this output incomplete"
     if not writer.get("metadata_sha256"):
         return "legacy record lacks a metadata fingerprint"
-    if metadata_digest(meta) != writer["metadata_sha256"]:
-        if (isinstance(meta.get("starttime"), (float, int))
+    if metadata_digest(metadata) != writer["metadata_sha256"]:
+        if (isinstance(metadata.get("starttime"), (float, int))
                 and isinstance(writer.get("start_epoch"), (float, int))
-                and meta["starttime"] > writer["start_epoch"]):
+                and metadata["starttime"] > writer["start_epoch"]):
             return "Snakemake's metadata shows a later write that no run record covers"
         return "Snakemake metadata differs from the recorded writer"
     if not writer.get("output_stamp") or output_stamp(path) != writer["output_stamp"]:
@@ -221,9 +221,9 @@ def load_record(path: Path) -> dict:
 
 
 def _write_run_record(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(yamlio.dumps(data))
-    os.replace(tmp, path)
+    temporary_path = path.with_suffix(".yaml.tmp")
+    temporary_path.write_text(yamlio.dumps(data))
+    os.replace(temporary_path, path)
 
 
 def _sha256(path: Path) -> str | None:
@@ -233,15 +233,15 @@ def _sha256(path: Path) -> str | None:
         return None
 
 
-def _jsonable(obj):
+def _jsonable(value):
     """Config values as plain YAML-able data."""
-    return json.loads(json.dumps(obj, default=str))
+    return json.loads(json.dumps(value, default=str))
 
 
 class RunRecorder:
-    def __init__(self, ctx):
-        self.ctx = ctx
-        self.workflow = ctx.workflow
+    def __init__(self, context):
+        self.ctx = context
+        self.workflow = context.workflow
         self.path: Path | None = None
         self.record: dict | None = None
 
@@ -313,12 +313,12 @@ class RunRecorder:
         own = {os.path.abspath(lock_file) for lock_file in own.values()} if isinstance(own, dict) else set()
         return any(os.path.abspath(lock_file) not in own for lock_file in locks_dir.iterdir())
 
-    def _still_running(self, rec: dict) -> bool:
+    def _still_running(self, run_record: dict) -> bool:
         """A record left 'running' belongs to a live run if its process exists. On another
         machine (a shared filesystem), or for a record without a process id, a lock held by
         another Snakemake run means it may still be running."""
-        pid = rec.get("pid")
-        if isinstance(pid, int) and rec.get("host") == socket.gethostname():
+        pid = run_record.get("pid")
+        if isinstance(pid, int) and run_record.get("host") == socket.gethostname():
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
@@ -384,7 +384,7 @@ class RunRecorder:
         modules = gitutil.submodules(root) if repo else []
         ignored = self._ignored_inputs() if repo else []
         outside = self._outside_inputs() if repo else []
-        ext_untracked = self._external_untracked_inputs() if repo else []
+        external_untracked = self._external_untracked_inputs() if repo else []
         prefix = gitutil.project_prefix(root) if repo else None
         resolved = context.resolved
         self.record = {
@@ -438,7 +438,7 @@ class RunRecorder:
             },
             "git": {
                 "commit": gitutil.head(root) if repo else None,
-                "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(ext_untracked))
+                "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(external_untracked))
                 if repo
                 else None,
                 "modules": modules,
@@ -461,7 +461,7 @@ class RunRecorder:
         if self._planned_start is not None:  # removed when the run ends: used to close a killed run
             self.record["planned_outputs"] = sorted(self._planned_start)
         self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"),
-                         extra=[*[abs_p for _disp, abs_p, _rule in ignored], *ext_untracked])
+                         extra=[*[abs_p for _display_path, abs_p, _rule in ignored], *external_untracked])
         saved = bool(self.record["git"].get("patch")) and not self.record["git"].get("patch_truncated") and not self.record["git"].get("patch_error")
         for path, _abs_p, rule in ignored:
             tail = ("the run's patch keeps its content." if saved
@@ -510,14 +510,14 @@ class RunRecorder:
             return []
 
     @staticmethod
-    def _save_patch(root: Path, info: dict, destination: Path, extra: list[str] = ()) -> None:
-        info.update(patch=None, patch_truncated=False, untracked=[])
-        if not info.get("dirty"):
+    def _save_patch(root: Path, git_info: dict, destination: Path, extra: list[str] = ()) -> None:
+        git_info.update(patch=None, patch_truncated=False, untracked=[])
+        if not git_info.get("dirty"):
             return
         try:
             patch = gitutil.patch(root, extra=list(extra))
             if patch:
-                info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
+                git_info.update(patch_truncated=patch["truncated"], untracked=patch["untracked"])
                 base = None
                 for untracked_file in patch["untracked"]:
                     if untracked_file.get("repository"):
@@ -532,9 +532,9 @@ class RunRecorder:
                     print(f"Snakemolt: patch for {root} exceeds 5 MiB. Changes cannot be restored.", file=sys.stderr)
                 elif patch["data"]:
                     destination.write_bytes(patch["data"])
-                    info["patch"] = destination.name
+                    git_info["patch"] = destination.name
         except (OSError, SnakemoltError, UnicodeError) as e:
-            info["patch_error"] = str(e)
+            git_info["patch_error"] = str(e)
             print(f"Snakemolt: could not capture changes in {root}: {e}", file=sys.stderr)
 
     def _finish(self, outcome: str) -> None:
@@ -550,13 +550,13 @@ class RunRecorder:
         planned = None if start is None and end_ is None else (start or set()) | (end_ or set())
         self.record.pop("planned_outputs", None)
         kept = writers if planned is None else [writer for writer in writers if writer["path"] in planned]
-        rec_scripts = self.record.get("scripts") or {}
+        recorded_scripts = self.record.get("scripts") or {}
         for writer in kept:
             rname = writer.get("rule")
             if rname:
-                sinfo = rec_scripts.get(self.ctx.override_plan.root_of(rname))
-                if sinfo is not None:
-                    writer["script"] = dict(sinfo)
+                script_info = recorded_scripts.get(self.ctx.override_plan.root_of(rname))
+                if script_info is not None:
+                    writer["script"] = dict(script_info)
         self.record["writers"] = kept
         _write_run_record(self.path, self.record)
 
