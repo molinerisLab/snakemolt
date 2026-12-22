@@ -157,6 +157,14 @@ def _rename(text: str, renames: dict[str, str]) -> str:
     return "".join(lines)
 
 
+def _name_clashes(project: Project, analysis: str, redefined: dict[str, str], changed: str) -> list[str]:
+    return [
+        f"{project.rel(project.rules_file(analysis))} defines {name!r} differently than {file}: {changed} could "
+        "use the wrong one. Rename it in one file or make both definitions equal, commit, then promote."
+        for name, file in redefined.items()
+    ]
+
+
 def _script_changes(before: dict, after: dict) -> list[tuple[str, str, str]]:
     show = lambda script: f"{script['owner']}:{(script.get('sha256') or '?')[:12]}" if script else "(none)"  # noqa: E731
     return [(root, show(before.get(root)), show(after.get(root)))
@@ -292,6 +300,12 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             if not old.endswith("\n"):
                 old += "\n"
             moved = _rename(body.strip("\n"), plan.renames)
+            try:
+                redefined = overrides.redefined_names(project, resolved_child, {child_rules_path: moved})
+            except SnakemoltError as e:
+                plan.blocked.append(str(e))
+            else:
+                plan.blocked += _name_clashes(project, child, redefined, f"{parent}'s other rules")
             plan.writes[parent_rules_path] = (
                 f"{old}\n# Promoted from {child} on {lineage.today()[:10]}:\n{moved}\n"
             )
@@ -520,6 +534,15 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         after_plan = overrides.plan(project, after, texts)
         before_plan = overrides.plan(project, before)
         impact = _compute_promotion_impact(name, before.config, after.config, before_plan, after_plan)
+        try:
+            known = overrides.redefined_names(project, before)
+            redefined = overrides.redefined_names(project, after, texts)
+        except SnakemoltError:
+            pass  # an unreadable rule file of another analysis: 'check' reports it
+        else:
+            new = {redefined_name: project.rel(child_rules_path) for redefined_name in redefined
+                   if redefined_name not in known}
+            plan.blocked += _name_clashes(project, name, new, f"the rules promoted from {child}, in {name},")
         if catalog is not None:
             try:
                 impact.scripts = _script_changes(

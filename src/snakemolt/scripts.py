@@ -539,36 +539,19 @@ def shared_rules_catalog(
     project: Project,
     *,
     files_map: dict[str, str] | None = None,
-    analysis_names: set[str] | None = None,
 ) -> tuple[dict[str, RuleScriptInfo], set[str]]:
     """Statically index shared workflow & module rules (never executes Python).
 
     Returns ``(catalog, ambiguous_names)`` where keys are canonical workflow rule names.
     When ``files_map`` is given, maps project-relative POSIX path -> text instead of reading disk.
     """
-    analyses = set(project.analyses()) if analysis_names is None else set(analysis_names)
-    sources: dict[str, str] = {}
     if files_map is not None:
         sources = dict(files_map)
     else:
-        workflow_dir = project.workflow_dir
-        if workflow_dir.is_dir():
-            for source_path in sorted(workflow_dir.rglob("*")):
-                workflow_relative_path = source_path.relative_to(workflow_dir)
-                if (
-                    not source_path.is_file()
-                    or any(part.startswith(".") for part in workflow_relative_path.parts)
-                    or workflow_relative_path.parts[0] in ("profiles", "analysis_scripts")
-                ):
-                    continue
-                if (
-                    workflow_relative_path.parts[0] == "rules"
-                    and len(workflow_relative_path.parts) == 2
-                    and source_path.stem in analyses
-                ):
-                    continue
-                if source_path.name == "Snakefile" or source_path.suffix in (".smk", ".snakefile"):
-                    sources[source_path.relative_to(project.root).as_posix()] = source_path.read_text()
+        sources = {
+            source_path.relative_to(project.root).as_posix(): source_path.read_text()
+            for source_path in project.shared_rule_files()
+        }
 
     imports: list[tuple[str, str, str | None]] = []  # (module_name, base_pattern, new_pattern)
     alias: dict[str, list[str]] = {}  # module_dir_name -> module names (one directory may back several)
@@ -770,9 +753,9 @@ def effective_summary(
 
 
 def shared_rules_evidence(project: Project, *, files_map: dict[str, str] | None = None,
-                          bytes_reader=None, analysis_names: set[str] | None = None) -> dict[str, dict]:
+                          bytes_reader=None) -> dict[str, dict]:
     """Capture ``{root: {file, fingerprint, script}}`` for lineage baseline evidence."""
-    catalog, ambiguous = shared_rules_catalog(project, files_map=files_map, analysis_names=analysis_names)
+    catalog, ambiguous = shared_rules_catalog(project, files_map=files_map)
     out: dict[str, dict] = {}
     for root, info in sorted(catalog.items()):
         if root in ambiguous:

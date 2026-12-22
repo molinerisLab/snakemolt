@@ -370,7 +370,7 @@ def reconstruct_commit_evidence(
             return None if read_error else data
 
         shared_evidence = scripts.shared_rules_evidence(
-            project, files_map=files_map, bytes_reader=_bytes_reader, analysis_names=analyses_at_commit,
+            project, files_map=files_map, bytes_reader=_bytes_reader,
         )
 
     ancestor_state = snapshot_ancestor_state(

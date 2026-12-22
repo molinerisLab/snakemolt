@@ -232,6 +232,10 @@ class Transaction:
             "create": [rel(file_path) for file_path in self.writes if not os.path.lexists(file_path)],
             "modify": [rel(file_path) for file_path in self.writes if os.path.lexists(file_path)],
             "delete": [rel(file_path) for file_path in self.deletes if os.path.lexists(file_path)],
+            "written": {
+                rel(file_path): hashlib.sha256(text if isinstance(text, bytes) else text.encode()).hexdigest()
+                for file_path, text in self.writes.items()
+            },
             "created_dirs": list(created_dirs or []),
             "stages": [[rel(stage_path), rel(final_path)] for stage_path, final_path in self.stages],
             "trash": [[rel(original_path), rel(trash_path)] for original_path, trash_path in self.trash],
@@ -375,13 +379,28 @@ class Transaction:
                 rmtree(stage)
 
 
+# From these states on, every tracked file of an operation has been written.
+_ALL_WRITTEN = ("moving", "done")
+
+
+def _read_plan(journal: Path) -> dict:
+    try:
+        return json.loads((journal / "plan.json").read_text())
+    except ValueError:  # for example, emptied by a power failure
+        raise SnakemoltError(
+            f"Cannot read {journal / 'plan.json'}, left by an interrupted command. Compare your files with "
+            f"the originals in its backup directory, if any, then delete {journal}."
+        ) from None
+
+
 def finish(project: Project, journal: Path) -> None:
     """Complete an operation whose tracked files were all written: remaining moves and cleanup."""
     root = project.root
-    plan = json.loads((journal / "plan.json").read_text())
+    plan = _read_plan(journal)
     for stage, final in plan.get("stages", []):
         stage_path, final_path = root / stage, root / final
-        if stage_path.exists() and not os.path.lexists(final_path):
+        # without its definition, the user has discarded the analysis since
+        if stage_path.exists() and not os.path.lexists(final_path) and project.exists(final_path.name):
             os.rename(stage_path, final_path)
         rmtree(stage_path)
     for _original_rel, trash in plan.get("trash", []):
@@ -389,9 +408,19 @@ def finish(project: Project, journal: Path) -> None:
     shutil.rmtree(journal, ignore_errors=True)
 
 
+def _edited_files(root: Path, journal: Path, plan: dict) -> list[str]:
+    """Files of a partly written operation that have neither their old nor their new content."""
+    edited = []
+    for rel in plan.get("create", []) + plan.get("modify", []) + plan.get("delete", []):
+        known = (None, file_digest(journal / "backup" / rel), plan.get("written", {}).get(rel))
+        if file_digest(root / rel) not in known:
+            edited.append(rel)
+    return edited
+
+
 def rollback(project: Project, journal: Path) -> None:
     root = project.root
-    plan = json.loads((journal / "plan.json").read_text())
+    plan = _read_plan(journal)
     state = plan.get("state")
     if state == "done":  # everything applied; only cleanup was missing
         finish(project, journal)
@@ -403,6 +432,13 @@ def rollback(project: Project, journal: Path) -> None:
             rmtree(root / stage)
         shutil.rmtree(journal, ignore_errors=True)
         return
+    edited = _edited_files(root, journal, plan)
+    if edited:
+        listing = "\n".join(f"  {rel}" for rel in edited)
+        raise SnakemoltError(
+            f"Cannot undo '{plan.get('operation', '?')}': these files changed after it was interrupted:\n{listing}\n"
+            "Move them out of the project, run 'snakemolt restore', then put your changes back."
+        )
     for rel in plan.get("create", []):
         file_path = root / rel
         if os.path.lexists(file_path):
@@ -448,16 +484,17 @@ def recover(project: Project) -> list[str]:
     """Finish or roll back operations interrupted by a crash. Returns a message for each.
 
     From state ``moving`` on, the project looks complete and the user may have committed or run the
-    new analysis, so undoing the operation could delete their work.
+    new analysis, so undoing the operation could delete their work. Before that, undoing it is refused
+    if one of its files was edited since.
     """
     journal_root = project.state_dir / "journal"
     done = []
     if journal_root.is_dir():
         for journal in sorted(journal_root.iterdir()):
             if (journal / "plan.json").is_file():
-                plan = json.loads((journal / "plan.json").read_text())
+                plan = _read_plan(journal)
                 operation = plan.get("operation", "?")
-                if plan.get("state") in ("moving", "done"):
+                if plan.get("state") in _ALL_WRITTEN:
                     finish(project, journal)
                     done.append(f"finished the interrupted operation '{operation}'.")
                 else:
@@ -478,9 +515,16 @@ def interrupted_operations(project: Project) -> list[str]:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
-        return [
-            f"'{json.loads(plan.read_text()).get('operation', '?')}' was interrupted before it completed. "
-            "Run 'snakemolt restore' to recover it."
-            for plan in plans
-            if plan.is_file()
-        ]
+        return [_interruption(path.parent) for path in plans if path.is_file()]
+
+
+def _interruption(journal: Path) -> str:
+    try:
+        plan = _read_plan(journal)
+    except SnakemoltError as error:
+        return str(error)
+    action = "finish" if plan.get("state") in _ALL_WRITTEN else "undo"
+    return (
+        f"'{plan.get('operation', '?')}' was interrupted before it completed. "
+        f"Run 'snakemolt restore' to {action} it."
+    )

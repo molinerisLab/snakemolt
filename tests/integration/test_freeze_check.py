@@ -235,6 +235,93 @@ def test_derive_crash_while_writing_is_rolled_back(example):
     assert not (project.root / "results/b").exists() and not (project.root / "config/b.yaml").exists()
 
 
+def crash(project, point, *command):
+    command_result = project.snakemolt(
+        *command, check=False, extra_env={"SNAKEMOLT_FAULT_AT": point, "SNAKEMOLT_FAULT_MODE": "crash"}
+    )
+    assert command_result.returncode == 99
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize(
+    "point, command, edited",
+    [
+        ("after-write:config/par.yaml", ("promote", "kid"), "config/par.yaml"),  # already written
+        ("after-write:config/par.yaml", ("promote", "kid"), "config/kid.yaml"),  # not written yet
+        ("after-write:config/new.yaml", ("derive", "par", "new"), "config/new.yaml"),  # created
+    ],
+)
+def test_undoing_a_crashed_command_keeps_later_edits(example, tmp_path, point, command, edited, committed):
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.append("config/kid.yaml", "count:\n  min_length: 3\n")
+    project.commit()
+    path = project.root / edited
+    before = path.read_text() if path.exists() else None
+    crash(project, point, *command)
+    project.append(edited, "# edited after the crash\n")
+    if committed:
+        project.commit()
+    mine = path.read_text()
+
+    refused = project.snakemolt("restore", check=False)
+    assert path.exists() and path.read_text() == mine
+    assert refused.returncode == 2
+    assert "changed after it was interrupted" in refused.stderr and f"  {edited}\n" in refused.stderr
+    assert "Run 'snakemolt restore' to undo it" in project.snakemolt("tree").stderr
+
+    path.rename(tmp_path / "mine.yaml")
+    assert f"rolled back the unfinished operation '{' '.join(command)}'" in project.snakemolt("restore").stderr
+    assert (path.read_text() if path.exists() else None) == before
+    assert transaction_state(project)[1:] == ([], [])
+
+
+def test_warning_says_that_a_complete_command_will_be_finished(example):
+    project = example
+    create_parent_and_child(project)
+    crash(project, "before-move", "derive", "par", "new")
+    assert "Run 'snakemolt restore' to finish it" in project.snakemolt("tree").stderr
+
+
+def test_recovery_does_not_bring_back_a_discarded_analysis(example):
+    project = example
+    create_parent_and_child(project)
+    crash(project, "before-move", "derive", "par", "new")
+    (project.root / "config/new.yaml").unlink()
+    (project.root / "config/lineage/new.yaml").unlink()
+    project.snakemolt("restore")
+    assert not (project.root / "results/new").exists()
+    assert transaction_state(project) == ("", [], [])
+
+
+def test_restore_uses_the_analyses_left_after_recovery(example):
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    crash(project, "after-write:config/new.yaml", "derive", "par", "new")
+    project.snakemolt("restore")
+    assert not (project.root / "config/new.yaml").exists() and not (project.root / "results/new").exists()
+
+    crash(project, "after-delete:config/par.yaml", "delete", "par")  # no analysis is left
+    assert "rolled back the unfinished operation 'delete par'" in project.snakemolt("restore").stderr
+    assert (project.root / "config/par.yaml").is_file()
+    assert transaction_state(project) == ("", [], [])
+
+
+@pytest.mark.parametrize("command", [("tree",), ("check",), ("run", "par", "-n"), ("restore",)])
+def test_unreadable_journal_is_reported(example, command):
+    project = example
+    create_parent_and_child(project)
+    project.write(".snakemolt/journal/abcd/plan.json", "")
+    command_result = project.snakemolt(*command, check=False)
+    output = command_result.stdout + command_result.stderr
+    assert ".snakemolt/journal/abcd" in output and "Traceback" not in output
+    assert command_result.returncode == {"tree": 0, "check": 1}.get(command[0], 2)
+    assert (project.root / ".snakemolt/journal/abcd").is_dir()
+
+
 def test_journal_of_a_running_command_is_not_reported(example):
     import fcntl
 

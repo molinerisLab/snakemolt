@@ -207,6 +207,31 @@ def check_workdirs(project: Project, analyses: list[str]) -> list[Problem]:
     return problems_found
 
 
+def check_redefined_names(project: Project, analyses: list[str]) -> list[Problem]:
+    problems_found = []
+    for name in analyses:
+        where = project.rel(project.rules_file(name))
+        try:
+            resolved = resolve(project, name)
+        except SnakemoltError:
+            continue  # reported by check_analysis
+        try:
+            redefined = overrides.redefined_names(project, resolved)
+        except SnakemoltError as e:
+            problems_found.append(Problem(where, f"could not compare its Python names: {e}", "warning"))
+            continue
+        problems_found += [
+            Problem(
+                where,
+                f"defines {redefined_name!r} differently than {file}. In {name}, rules from that file may use "
+                "this definition. Rename it if that is not intended.",
+                "warning",
+            )
+            for redefined_name, file in redefined.items()
+        ]
+    return problems_found
+
+
 def check_orphan_lineage(project: Project, analyses: list[str]) -> list[Problem]:
     if not project.lineage_dir.is_dir():
         return []
@@ -338,6 +363,7 @@ def check(project: Project) -> list[Problem]:
     analyses = project.analyses()
     for name in analyses:
         problems_found += check_analysis(project, name, composed, defaults)
+    problems_found += check_redefined_names(project, analyses)
     problems_found += check_orphan_lineage(project, analyses)
     problems_found += check_orphan_scripts(project, analyses)
     problems_found += check_workdirs(project, analyses)

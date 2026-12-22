@@ -121,6 +121,22 @@ class Project:
             names.append(config_path.stem)
         return names
 
+    def shared_rule_files(self) -> list[Path]:
+        """The Snakefile and every rule file under ``workflow/`` (modules too) that belongs to no analysis."""
+        analyses = set(self.analyses())
+        shared = []
+        for path in sorted(self.workflow_dir.rglob("*")) if self.workflow_dir.is_dir() else []:
+            parts = path.relative_to(self.workflow_dir).parts
+            if not path.is_file() or any(part.startswith(".") for part in parts):
+                continue
+            if parts[0] in ("profiles", "analysis_scripts"):
+                continue
+            if parts[0] == "rules" and len(parts) == 2 and path.stem in analyses:
+                continue
+            if path.name == "Snakefile" or path.suffix in (".smk", ".snakefile"):
+                shared.append(path)
+        return shared
+
     def exact_exists(self, path: Path) -> bool:
         """Whether ``path`` exists with exact case spelling for every component under ``self.root``."""
         candidate_path = Path(path)

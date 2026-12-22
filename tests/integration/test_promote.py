@@ -380,3 +380,85 @@ def test_full_promotion_still_sees_a_parent_change_after_a_selective_promotion(e
     command_result = project.snakemolt("promote", "kid", check=False)
     assert command_result.returncode == 2
     assert "/count/min_length: baseline 2, par now 3, kid 1" in command_result.stderr
+
+
+def add_override_with_constant(project, analysis, rule, minimum):
+    """Override ``rule`` with a parameter that reads MIN only when the job is planned."""
+    project.snakemolt("override", analysis, rule)
+    path = f"workflow/rules/{analysis}.smk"
+    header, separator, stub = project.read(path).partition("use rule")
+    project.write(
+        path, f"{header}{minimum}\n\n{separator}{stub}    params:\n        min_length=lambda wildcards: MIN\n"
+    )
+
+
+def counting_minimum(project, analysis):
+    planned = project.snakemake(analysis, "-n", "-p", "-F").stdout
+    return planned.partition("awk -v m=")[2].split()[0]
+
+
+@pytest.mark.parametrize("defined_in", ["parent", "shared"])
+def test_promote_refuses_to_redefine_a_name_that_existing_rules_read(example, defined_in):
+    project = example
+    project.snakemolt("new", "par")
+    if defined_in == "parent":
+        add_override_with_constant(project, "par", "count_words", "MIN = 2")
+        path = "workflow/rules/par.smk"
+    else:
+        path = "workflow/rules/count.smk"
+        project.write(path, "MIN = 2\n" + project.read(path).replace(
+            'min_length=config["count"]["min_length"]', "min_length=lambda wildcards: MIN"))
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.commit()
+    add_override_with_constant(project, "kid", "stats_top_words", "MIN = 9")
+    project.commit()
+    # the child already runs the inherited rule with its own value: 'check' says so
+    assert (counting_minimum(project, "par"), counting_minimum(project, "kid")) == ("2", "9")
+    check_result = project.snakemolt("check")
+    warnings = [line for line in (check_result.stdout + check_result.stderr).splitlines() if "MIN" in line]
+    assert len(warnings) == 1 and "workflow/rules/kid.smk" in warnings[0] and path in warnings[0]
+
+    clash = f"workflow/rules/kid.smk defines 'MIN' differently than {path}"
+    assert clash in project.snakemolt("promote", "kid", "--preview").stdout
+    refused = project.snakemolt("promote", "kid", check=False)
+    assert refused.returncode == 2 and clash in refused.stdout + refused.stderr
+    assert transaction_state(project) == ("", [], [])
+
+    project.write("workflow/rules/kid.smk", project.read("workflow/rules/kid.smk").replace("MIN", "MIN_KID"))
+    project.commit()
+    assert "MIN" not in project.snakemolt("check").stdout
+    project.snakemolt("promote", "kid")
+    assert counting_minimum(project, "par") == "2"
+
+
+def test_promote_accepts_a_name_with_the_same_definition(example):
+    project = example
+    project.snakemolt("new", "par")
+    add_override_with_constant(project, "par", "count_words", "from pathlib import Path\nMIN = 2")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.commit()
+    add_override_with_constant(project, "kid", "stats_top_words", "from pathlib import Path, PurePath\nMIN = 2")
+    project.commit()
+    assert "MIN" not in project.snakemolt("check").stdout
+    project.snakemolt("promote", "kid")
+    assert counting_minimum(project, "par") == "2"
+
+
+def test_promote_refuses_a_name_that_a_sibling_defines_differently(example):
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    for name in ("kid", "sib"):
+        project.snakemolt("derive", "par", name)
+    project.commit()
+    add_override_with_constant(project, "kid", "count_words", "MIN = 9")
+    add_override_with_constant(project, "sib", "stats_top_words", "MIN = 4")
+    project.commit()
+    assert "MIN" not in project.snakemolt("check").stdout  # neither includes the other's file
+    # sib would inherit kid's rule but run it with its own MIN
+    refused = project.snakemolt("promote", "kid", check=False)
+    assert refused.returncode == 2
+    assert "workflow/rules/sib.smk defines 'MIN' differently than workflow/rules/kid.smk" in refused.stderr
+    assert transaction_state(project) == ("", [], [])

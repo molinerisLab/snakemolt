@@ -686,7 +686,7 @@ def test_live_run_without_a_lock_is_protected(example):
         """
 rule slow:
     output: "results/slow.txt"
-    shell: "touch ready && while [ ! -f release ]; do sleep 0.1; done && echo slow > {output}"
+    shell: "touch ready && for i in $(seq 300); do [ -f release ] && break; sleep 0.1; done && echo slow > {output}"
 """,
     )
     project.snakemolt("new", "base")

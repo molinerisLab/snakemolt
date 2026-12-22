@@ -69,7 +69,7 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 
 **Handlers.**
 - Snakemake keeps one `onstart`, `onsuccess` and `onerror`. Once the whole Snakefile is loaded, Snakemolt replaces each with one that calls the project's handler and its own. The project's `onstart` goes first, so a run that it stops has no record. At the end the record goes first, so a failing handler cannot leave it open. (Until 2026-12-22 the two silently replaced each other.)
-- The static scanner refuses `onstart:`, `onsuccess:` and `onerror:` inside `workflow/rules/*.smk`. The run stops at load and names the file.
+- The static scanner refuses `onstart:`, `onsuccess:` and `onerror:` in an analysis's rule file, `workflow/rules/<analysis>.smk`. Shared rule files can define them. The run stops at load and names the file.
 
 **Which outputs a run wrote.**
 - **Main source: Snakemake's metadata.** At the end of the run, list the `.snakemake/metadata/` records whose file mtime is at or after the run start. Decode each output path and read the record.
@@ -103,7 +103,7 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 Every lifecycle command runs inside `snakemolt.txn` and follows these steps:
 
 1. **Lock.** Take a `fcntl.flock` on `.snakemolt/lock`. The lock is released automatically if the process dies. `.snakemolt/` is ignored by Git.
-2. **Recover.** If `.snakemolt/journal/` exists, first recover the interrupted operation, then continue. If all its tracked files were written (state `moving`), finish it: the user may have committed or run the result since. Otherwise roll it back. An interrupted `delete --workdir` always rolls back until it is done, which keeps the results. `run`, `check` and `tree` report an interrupted operation without changing it.
+2. **Recover.** If `.snakemolt/journal/` exists, first recover the interrupted operation, then continue. If all its tracked files were written (state `moving`), finish it: the user may have committed or run the result since. Otherwise roll it back, unless one of its files has neither its old nor its new content: the user edited it since, so stop, name the file and change nothing. An interrupted `delete --workdir` always rolls back until it is done, which keeps the results. `run`, `check` and `tree` report an interrupted operation without changing it.
 3. **Preconditions.** Name valid, Git clean (item 5), no Snakemake locks (item 6). Nothing has been written yet.
 4. **Prepare.** Compute every new file's content in memory. Write `journal/<id>/plan.json`, listing the paths to create, modify and delete and the working directory to stage. Copy every file to be modified into `journal/<id>/backup/`.
 5. **Stage.** Build any new working directory in `results/.snakemolt-stage-<id>/`. `delete` instead moves the old directory to `results/.snakemolt-trash-<id>/`.
@@ -277,5 +277,7 @@ Explicit `derive --worktree` creates a branch and a sibling checkout from a clea
 ## Selective promotion moves settings only (2026-12-22)
 
 `promote --rule` and `--script` are removed. Moving part of a rule file needs every name the rule uses, and Python gives no reliable static answer: a rule using a constant from `LOW, HIGH = 2, 4` was moved without it, was reported as free of conflicts, and broke both analyses. A setting has no such dependencies, so `promote --config` stays, with `--to`. Rules and private scripts move with full promotion, which transfers the whole rule file, or by hand.
+
+Moving the whole file avoids missing names, not colliding ones. All rule files are included into one namespace, so with `MIN = 2` in the parent and `MIN = 9` in the child, a parent rule that reads `MIN` in a `lambda` already uses 9 in the child, and would in the parent after a promotion. Promotion therefore stops if the child's file defines a Python name differently than a file included before it, or if another live analysis would do so to the promoted rules. `check` warns about it in the child. Snakemake's own parser (`snakemake.parser.parse`) finds the names. Equal definitions, such as the same import, are fine.
 
 Full promotion compares each setting with the value the child last promoted selectively, if any, instead of the one at derivation. Otherwise the child's own transfer looks like a change made by the parent.

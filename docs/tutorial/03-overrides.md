@@ -146,6 +146,10 @@ To treat one analysis differently, add an entry with the full name of its overri
 
 `--batch` and `--consider-ancient` accept the shared rule name in the same way. An input that you name in `--consider-ancient` is matched against the inputs of the override.
 
+### Constants and helper functions
+
+Shared rule files and the rule files of an analysis and its ancestors share one Python namespace. Give a constant or helper function that you add to `workflow/rules/no_stopwords.smk` a name of its own, such as `MIN_LENGTH_no_stopwords`. If it has the name of something defined in another of these files, inherited rules that read that name in a `lambda` or a shell command use your definition too. `snakemolt check` warns about this, and `snakemolt promote` stops until you rename one of them.
+
 ## Override a rule's script privately
 
 The summary rule runs a Python file. To change the text in the table header for this variant, first ask Snakemolt for a private copy. Use the imported rule name you saw in the main Snakefile.

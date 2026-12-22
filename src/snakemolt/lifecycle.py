@@ -176,23 +176,37 @@ def _worktree_notes(project: Project) -> list[str]:
     return notes
 
 
-def _restore_results(project: Project, wanted: list[str], method: str,
+_NO_ANALYSES = "No analyses yet: create one with 'snakemolt new <name>'."
+
+
+def _analyses_to_restore(project: Project, names: list[str] | None) -> list[str]:
+    for name in names or []:
+        check_name(name)
+        if not project.exists(name):
+            raise SnakemoltError(f"Analysis {name!r} does not exist (no {project.rel(project.analysis_file(name))}).")
+    return list(dict.fromkeys(names or project.analyses()))
+
+
+def _restore_results(project: Project, names: list[str] | None, method: str,
                      source: Project, dry_run: bool) -> Outcome:
     from . import reuse
 
-    def validate():
+    def select() -> list[str]:
+        wanted = _analyses_to_restore(project, names)
         for name in wanted:
             if os.path.lexists(project.workdir(name)):
                 raise SnakemoltError(f"results/{name} already exists. Restore with reuse needs a fresh directory.")
             reuse.require_source(project, name, source)
+        return wanted
 
     if dry_run:
-        validate()
-        return Outcome("\n".join(reuse.report(project, analysis_name, method, source) for analysis_name in wanted))
+        wanted = select()
+        reports = [reuse.report(project, analysis_name, method, source) for analysis_name in wanted]
+        return Outcome("\n".join(reports) or _NO_ANALYSES)
     notes = []
     transfer = reuse.make_reuse(method, source)
-    with Transaction(project, "restore " + " ".join(wanted)) as transaction:
-        validate()  # after crash recovery, before staging any analysis
+    with Transaction(project, " ".join(["restore", *(names or [])])) as transaction:
+        wanted = select()  # after crash recovery, before staging any analysis
         for name in wanted:
             stage = transaction.stage_workdir(name)
             reuse_info = transfer(project, name, name, stage)
@@ -203,6 +217,8 @@ def _restore_results(project: Project, wanted: list[str], method: str,
                 notes.append(reuse_info["note"])
             if reuse_info.get("warning"):
                 notes.append("Warning: " + reuse_info["warning"])
+    if not wanted:
+        return Outcome(_NO_ANALYSES)
     return Outcome("Restored " + ", ".join(wanted) + ".", notes=notes + _worktree_notes(project))
 
 
@@ -214,25 +230,19 @@ def restore(project: Project, names: list[str] | None = None, *, method: str | N
     directories. Plain restore only repairs links. Reuse requires absent targets
     and stages all selected analyses together.
     """
-    for analysis_name in names or []:
-        check_name(analysis_name)
-        if not project.exists(analysis_name):
-            raise SnakemoltError(
-                f"Analysis {analysis_name!r} does not exist (no {project.rel(project.analysis_file(analysis_name))})."
-            )
-    wanted = list(dict.fromkeys(names or project.analyses()))
-    if not wanted:
-        return Outcome("No analyses yet: create one with 'snakemolt new <name>'.")
     if method or source_project or dry_run:
         if not method or not source_project or source_project.root.samefile(project.root):
             raise SnakemoltError("Restoring results needs a reuse mode and --from DIR in a different checkout.")
-        return _restore_results(project, wanted, method, source_project, dry_run)
+        return _restore_results(project, names, method, source_project, dry_run)
     created, relinked = [], []
-    with Transaction(project, "restore " + " ".join(wanted)) as transaction:  # recovers a crashed operation first
+    with Transaction(project, " ".join(["restore", *(names or [])])) as transaction:
+        wanted = _analyses_to_restore(project, names)  # after crash recovery, which can add or remove some
         for analysis_name in wanted:
             if not project.workdir(analysis_name).exists() and not project.workdir(analysis_name).is_symlink():
                 link_workdir(project, analysis_name, transaction.stage_workdir(analysis_name))
                 created.append(analysis_name)
+    if not wanted:
+        return Outcome(_NO_ANALYSES)
     for analysis_name in wanted:
         workdir = project.workdir(analysis_name)
         if analysis_name in created or not workdir.is_dir():

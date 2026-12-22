@@ -276,7 +276,7 @@ snake	3
 Selective promotion moves settings only. Full promotion moves a child's rules and private scripts together with its settings. To send a single rule override up while the child stays live, edit the two rule files:
 
 1. Cut the rule, and any constant or helper it uses, from `workflow/rules/C.smk`.
-2. Paste it into `workflow/rules/B.smk` and change the suffix of its name from `_C` to `_B`.
+2. Paste it into `workflow/rules/B.smk` and change the suffix of its name from `_C` to `_B`. Rename a constant or helper whose name `B` already uses.
 3. Run `snakemolt restore` to add any missing link, then `snakemolt check`, and look at `snakemolt run B -n` before you commit.
 
 For a private script, run `snakemolt override B <rule> --script`, then replace the content of the new file with `C`'s version.

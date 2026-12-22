@@ -21,7 +21,7 @@ from pathlib import Path
 from .errors import SnakemoltError
 from .project import Project
 from .resolve import Resolved
-from .scan import scan_file, scan_text
+from .scan import defined_names, scan_file, scan_text
 
 
 def stub_hint(root: str) -> list[str]:
@@ -119,6 +119,37 @@ def chain_files(project: Project, resolved: Resolved,
         elif rules_path.is_file():
             rule_files.append((analysis_name, rules_path))
     return rule_files
+
+
+def redefined_names(project: Project, resolved: Resolved,
+                    texts: dict[Path, str | None] | None = None) -> dict[str, str]:
+    """Python names that the analysis's own rule file defines differently than a file included before it.
+
+    Returns the last such file for each name. Rule files share one namespace: a rule that reads a
+    name only when it runs, as in a lambda or a shell command, gets the definition included last.
+    """
+    rule_files = chain_files(project, resolved, texts)
+    if resolved.frozen or not rule_files or rule_files[-1][0] != resolved.name:
+        return {}
+    texts = texts or {}
+
+    def names_in(rules_path: Path) -> dict[str, set[str]]:
+        text = texts[rules_path] if rules_path in texts else rules_path.read_text()
+        return defined_names(text, project.rel(rules_path))
+
+    modules = project.workflow_dir / "modules"  # each module has its own namespace
+    included_before = [path for path in project.shared_rule_files() if modules not in path.parents]
+    included_before += [rules_path for _analysis, rules_path in rule_files[:-1]]
+    effective = {
+        name: (definitions, project.rel(rules_path))
+        for rules_path in included_before
+        for name, definitions in names_in(rules_path).items()
+    }
+    return {
+        name: effective[name][1]
+        for name, definitions in names_in(rule_files[-1][1]).items()
+        if name in effective and definitions != effective[name][0]
+    }
 
 
 def plan(project: Project, resolved: Resolved, texts: dict[Path, str | None] | None = None) -> OverridePlan:

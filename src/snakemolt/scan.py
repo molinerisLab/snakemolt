@@ -1,14 +1,22 @@
 """A small static reader of Snakefiles: never evaluates Python.
 
 Shared by override handling (``use rule … as … with:`` lines, rule names, forbidden handler
-directives) and the documentation generator (``#:`` comment blocks).
+directives, Python names) and the documentation generator (``#:`` comment blocks).
 """
 
 from __future__ import annotations
 
+import ast
+import io
 import re
+import symtable
+import tokenize
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
+
+from .errors import SnakemoltError
 
 USE_RULE_RE = re.compile(
     r"^(?P<indent>\s*)use\s+rule\s+(?P<base>[^\s]+(?:\s*,\s*[^\s]+)*)\s+"
@@ -113,3 +121,35 @@ def scan_text(text: str, path: Path | str = "<string>") -> ScanResult:
 
 def scan_file(path: Path) -> ScanResult:
     return scan_text(Path(path).read_text(), path)
+
+
+@lru_cache(maxsize=None)
+def defined_names(text: str, path: Path | str = "<string>") -> dict[str, set[str]]:
+    """The global Python names a Snakefile defines, each with the statements that define it.
+
+    Snakemake's own parser translates the file to Python, so every way to bind a name is seen,
+    except ``import *``. Layout and comments do not matter when two definitions are compared.
+    """
+    from snakemake import parser
+
+    source = SimpleNamespace(get_path_or_uri=lambda secret_free: str(path))
+    workflow = SimpleNamespace(sourcecache=SimpleNamespace(open=lambda _source: io.StringIO(text)))
+    try:
+        code, _rule_count = parser.parse(source, workflow, {})
+        statements = ast.parse(code).body
+    except (SyntaxError, tokenize.TokenError) as e:
+        raise SnakemoltError(f"Snakemake cannot parse {path}: {e}") from None
+    definitions: dict[str, set[str]] = {}
+    for statement in statements:
+        if isinstance(statement, ast.Import):  # one definition per imported name
+            parts = [ast.Import([alias]) for alias in statement.names]
+        elif isinstance(statement, ast.ImportFrom):
+            parts = [ast.ImportFrom(statement.module, [alias], statement.level) for alias in statement.names]
+        else:
+            parts = [statement]
+        for definition in map(ast.unparse, parts):
+            for symbol in symtable.symtable(definition, str(path), "exec").get_symbols():
+                is_rule = symbol.get_name().startswith(("__rule_", "__userule_"))  # functions made by the parser
+                if (symbol.is_assigned() or symbol.is_imported()) and not is_rule:
+                    definitions.setdefault(symbol.get_name(), set()).add(definition)
+    return definitions

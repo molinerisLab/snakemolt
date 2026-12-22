@@ -112,12 +112,16 @@ def test_touch_run_marks_outputs_unknown(example):
 
 
 def test_restore_after_a_clone(example, tmp_path):
+    import shutil
     import subprocess
 
     from .conftest import WorkflowProject
 
     project = example
     assert project.snakemolt("restore").stdout.startswith("No analyses yet:")
+    reuse = ("--from", str(shutil.copytree(project.root, tmp_path / "other", symlinks=True)), "--copy")
+    for options in (reuse, (*reuse, "--dry-run")):
+        assert project.snakemolt("restore", *options).stdout.startswith("No analyses yet:")
     project.snakemolt("new", "a")
     project.commit()
     project.snakemolt("derive", "a", "b")
