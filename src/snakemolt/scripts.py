@@ -253,11 +253,11 @@ def check_supersedes_compat(override_plan: overrides.OverridePlan, bindings: dic
                 and superseded_version.analysis in chain_positions
                 and chain_positions[superseded_version.analysis] >= owner_position
             ):
-                # Check whether the binding's owner is strictly above the base v extends from.
-                base_v = by_name.get(version.extends)
+                # Check whether the binding's owner is strictly above the base ``version`` extends.
+                base_version = by_name.get(version.extends)
                 base_position = (
-                    chain_positions[base_v.analysis]
-                    if (base_v and base_v.analysis in chain_positions)
+                    chain_positions[base_version.analysis]
+                    if (base_version and base_version.analysis in chain_positions)
                     else -1
                 )
                 if owner_position > base_position:
@@ -590,7 +590,7 @@ def _module_files_in(text: str) -> dict[str, str]:
     """Map module name -> snakefile path (relative to workflow/) from a Snakefile."""
     module_files: dict[str, str] = {}
     current_module: str | None = None
-    cur_indent = 0
+    current_indent = 0
     for line in text.splitlines():
         stripped_line = line.strip()
         if not stripped_line or stripped_line.startswith("#"):
@@ -599,10 +599,10 @@ def _module_files_in(text: str) -> dict[str, str]:
         module_match = _MODULE_RE.match(line)
         if module_match:
             current_module = module_match.group("name")
-            cur_indent = indent
+            current_indent = indent
             continue
         if current_module is not None:
-            if indent <= cur_indent:
+            if indent <= current_indent:
                 current_module = None
             else:
                 snakefile_match = _SNAKEFILE_RE.search(line)
@@ -904,8 +904,8 @@ def freeze_script_changes(
             continue
         data = read_binding_bytes(project, binding)
         file_name = Path(binding.rel_path).name
-        rel_in_dir = f"{root}/{file_name}"
-        destination_path = project.scripts_dir(name) / rel_in_dir
+        script_relative_path = f"{root}/{file_name}"
+        destination_path = project.scripts_dir(name) / script_relative_path
         if os.path.lexists(destination_path) and destination_path not in writes:
             raise SnakemoltError(
                 f"Cannot freeze {name}: destination {project.rel(destination_path)} already exists."
@@ -913,7 +913,7 @@ def freeze_script_changes(
         writes[destination_path] = data
         stats[destination_path] = file_stat(binding.abs_path)
         entries[root] = {
-            "path": rel_in_dir,
+            "path": script_relative_path,
             "source_owner": binding.owner,
             "source_path": project.rel(binding.abs_path),
             "base_sha256": sha256_bytes(data),

@@ -404,8 +404,8 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             )
             continue
         file_name = Path(child_binding.rel_path).name
-        rel_in_dir = f"{root}/{file_name}"
-        destination_path = project.scripts_dir(parent) / rel_in_dir
+        script_relative_path = f"{root}/{file_name}"
+        destination_path = project.scripts_dir(parent) / script_relative_path
         if os.path.lexists(destination_path):
             plan.blocked.append(
                 f"Cannot copy private script for {root!r}: {project.rel(destination_path)} already exists."
@@ -414,7 +414,7 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         plan.writes[destination_path] = child_script_bytes
         plan.stats[destination_path] = child_file_stat
         parent_entries[root] = {
-            "path": rel_in_dir,
+            "path": script_relative_path,
             "source_owner": child,
             "source_path": project.rel(child_binding.abs_path),
             "base_sha256": child_sha,

@@ -186,14 +186,14 @@ def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
     project.commit("setup with downstream")
 
     project.snakemolt("override", "par", "stats_top_words", "--script")
-    par_script = "workflow/analysis_scripts/par/stats_top_words/top_words.py"
-    project.write(par_script, 'open(snakemake.output.top, "w").write("V1\\n")\n')
+    parent_script = "workflow/analysis_scripts/par/stats_top_words/top_words.py"
+    project.write(parent_script, 'open(snakemake.output.top, "w").write("V1\\n")\n')
     project.commit("par script v1")
     project.snakemake("par")
 
-    par_meta_before = directory_hashes(project.root / "results/par/.snakemake/metadata")
-    par_out_before = project.read("results/par/results/downstream/summary.txt")
-    assert par_out_before == "results/stats/top_words.tsv::V1\n"
+    parent_metadata_before = directory_hashes(project.root / "results/par/.snakemake/metadata")
+    parent_output_before = project.read("results/par/results/downstream/summary.txt")
+    assert parent_output_before == "results/stats/top_words.tsv::V1\n"
 
     # Derive child with --copy (reuses parent outputs and metadata).
     project.snakemolt("derive", "par", "kid", "--copy")
@@ -217,8 +217,8 @@ def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
     assert "script content changed" in workflow_result.stderr
     assert project.read("results/kid/results/downstream/summary.txt") == "results/stats/top_words.tsv::V2\n"
     # Parent bytes and metadata are completely untouched.
-    assert project.read("results/par/results/downstream/summary.txt") == par_out_before
-    assert directory_hashes(project.root / "results/par/.snakemake/metadata") == par_meta_before
+    assert project.read("results/par/results/downstream/summary.txt") == parent_output_before
+    assert directory_hashes(project.root / "results/par/.snakemake/metadata") == parent_metadata_before
 
     # Live, recorded, and output-based diffs show script differences (owner, path, digest).
     for args in (
@@ -248,13 +248,13 @@ def test_t13_reused_child_same_mtime_edit_downstream_params_and_diff(example):
     assert project.read("results/kid/results/downstream/summary.txt") == "results/stats/custom_top.tsv::V2\n"
 
     # Legacy run record lacking `scripts` remains readable with an unknown note (no silent hash comparison).
-    rec_path = sorted((project.root / "results/par/.runs").glob("*.yaml"))[-1]
-    run_record = yamlio.load(rec_path)
+    record_path = sorted((project.root / "results/par/.runs").glob("*.yaml"))[-1]
+    run_record = yamlio.load(record_path)
     run_record.pop("scripts", None)
     run_record.pop("script_fingerprint_version", None)
-    rec_path.write_text(yamlio.dumps(run_record))
-    out_leg = project.snakemolt("diff", "--recorded", "par", "kid").stdout
-    assert "predates script identity records" in out_leg
+    record_path.write_text(yamlio.dumps(run_record))
+    legacy_record_diff = project.snakemolt("diff", "--recorded", "par", "kid").stdout
+    assert "predates script identity records" in legacy_record_diff
 
 
 def test_t14_full_promotion_with_scripts_and_supersedes_check(example):

@@ -192,13 +192,13 @@ def test_ignored_and_txn_refuse_ignored_file_in_missing_parent_dir(tmp_path):
     (root / ".gitignore").write_text("config/lineage/\n*.smk\n")
     run_git(root, "add", ".gitignore")
     run_git(root, "commit", "-qm", "ignore")
-    new_lin = root / "config/lineage/kid.yaml"
+    new_lineage_file = root / "config/lineage/kid.yaml"
     new_rule = root / "workflow/rules/kid.smk"
-    found = dict(gitutil.ignored(root, [new_lin, new_rule]))
+    found = dict(gitutil.ignored(root, [new_lineage_file, new_rule]))
     assert set(found) == {"config/lineage/kid.yaml", "workflow/rules/kid.smk"}
     with pytest.raises(SnakemoltError, match=r"ignored by Git"):
         with Transaction(Project(root), "derive") as transaction:
-            transaction.write(new_lin, "analysis: kid\n")
+            transaction.write(new_lineage_file, "analysis: kid\n")
 
 
 def test_resolve_chain_symlinked_prefix_and_dotdot_after_dir_symlink(tmp_path):
@@ -217,8 +217,8 @@ def test_resolve_chain_symlinked_prefix_and_dotdot_after_dir_symlink(tmp_path):
     outside.mkdir(parents=True)
     (root / "sub").mkdir()
     os.symlink(outside, root / "sub/link2")
-    _e, _f, err_out = gitutil.resolve_chain(root, root / "sub/link2/../secret.yaml")
-    assert err_out == "outside"
+    _e, _f, outside_link_error = gitutil.resolve_chain(root, root / "sub/link2/../secret.yaml")
+    assert outside_link_error == "outside"
 
 
 def test_patch_flagged_path_when_parent_dir_replaced_by_symlink(tmp_path):
@@ -293,13 +293,13 @@ def test_lineage_content_blob_returns_none_on_outside_links(tmp_path):
     from snakemolt import lineage
 
     root = create_repository(tmp_path / "p")
-    ext_file = tmp_path / "outside.yaml"
-    ext_file.write_text("x: 1\n")
-    ext_dir = tmp_path / "outside_dir"
-    ext_dir.mkdir()
-    (ext_dir / "f.yaml").write_text("y: 2\n")
-    os.symlink(ext_file, root / "ext.yaml")
-    os.symlink(ext_dir, root / "ext_dir")
+    external_file = tmp_path / "outside.yaml"
+    external_file.write_text("x: 1\n")
+    external_dir = tmp_path / "outside_dir"
+    external_dir.mkdir()
+    (external_dir / "f.yaml").write_text("y: 2\n")
+    os.symlink(external_file, root / "ext.yaml")
+    os.symlink(external_dir, root / "ext_dir")
     run_git(root, "add", "ext.yaml", "ext_dir")
     run_git(root, "commit", "-qm", "links")
     assert lineage._content_blob(root, root / "ext.yaml") is None

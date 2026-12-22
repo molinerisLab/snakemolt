@@ -42,8 +42,8 @@ def _content_blob(root, input_path):
     """Git blob id of ``f``'s actual content (following file and directory symlinks in POSIX order)."""
     if gitutil.is_repo(root):
         top = gitutil.toplevel(root)
-        _entries, final, err = gitutil.resolve_chain(top, input_path)
-        if err is None and final is not None and gitutil.in_tree(top, final):
+        _entries, final, link_error = gitutil.resolve_chain(top, input_path)
+        if link_error is None and final is not None and gitutil.in_tree(top, final):
             owner = gitutil.owning_repo(top, final)
             return gitutil.blob_id(owner, final)
         return None
@@ -277,16 +277,16 @@ def reconstruct_commit_evidence(
 
     # Verify recorded override blobs match the committed tree.
     if isinstance(expected_override_blobs, dict):
-        for rel, want_sha in expected_override_blobs.items():
+        for rel, expected_sha in expected_override_blobs.items():
             read_error = has_submodule_or_symlink_prefix(rel)
             if read_error:
                 return None, read_error
             entry = tree.get(rel)
-            got_sha = entry[1] if entry is not None else None
-            if want_sha is None or got_sha != want_sha:
+            committed_sha = entry[1] if entry is not None else None
+            if expected_sha is None or committed_sha != expected_sha:
                 return None, (
                     f"override file {rel} at commit {commit[:12]} does not match recorded blob "
-                    f"(expected {want_sha}, found {got_sha})"
+                    f"(expected {expected_sha}, found {committed_sha})"
                 )
 
     rule_texts: dict[Path, str | None] = {}

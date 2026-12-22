@@ -148,18 +148,18 @@ class _TrackedFlagList(list):
         return len(self) == len(self._snakemolt_items) and all(a is b for a, b in zip(self, self._snakemolt_items))
 
 
-def _freeze_iterators(val):
+def _freeze_iterators(value):
     """Materialize one-shot iterators in ``ruleinfo.input`` while preserving ``Namedlist`` identity."""
-    if isinstance(val, Iterator):
-        return [_freeze_iterators(item) for item in val]
-    if isinstance(val, _TrackedFlagList):
+    if isinstance(value, Iterator):
+        return [_freeze_iterators(item) for item in value]
+    if isinstance(value, _TrackedFlagList):
         # Mutated collections are rebuilt element by element, including any new iterators.
-        return val if val.is_intact() else [_freeze_iterators(item) for item in val]
-    if type(val) is list:
-        return [_freeze_iterators(item) for item in val]
-    if type(val) is tuple:
-        return tuple(_freeze_iterators(item) for item in val)
-    return val
+        return value if value.is_intact() else [_freeze_iterators(item) for item in value]
+    if type(value) is list:
+        return [_freeze_iterators(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_freeze_iterators(item) for item in value)
+    return value
 
 
 def _install_flag_tracker(workflow=None) -> None:
@@ -226,8 +226,8 @@ class Context:
     def _install_input_freezer(self) -> None:
         """Materialize one-shot iterators in ``ruleinfo.input`` before Snakemake consumes them."""
         workflow = self.workflow
-        orig_rule = getattr(workflow, "rule", None)
-        if not callable(orig_rule) or getattr(orig_rule, "_snakemolt_wrapped", False):
+        original_rule = getattr(workflow, "rule", None)
+        if not callable(original_rule) or getattr(original_rule, "_snakemolt_wrapped", False):
             return
 
         def freeze_ruleinfo_input(target) -> None:
@@ -259,7 +259,7 @@ class Context:
                     input_spec.kwpaths = new_kwpaths
 
         def wrapped_rule(*args, **kwargs):
-            decorate = orig_rule(*args, **kwargs)
+            decorate = original_rule(*args, **kwargs)
 
             def wrapped_decorate(ruleinfo):
                 freeze_ruleinfo_input(ruleinfo)
@@ -274,17 +274,19 @@ class Context:
     def _install_proxy_tracker(self) -> None:
         """Retain overwritten ``RuleProxy`` objects when ``use rule`` copies a ``name:`` directive."""
         rules_namespace = (getattr(self.workflow, "globals", None) or {}).get("rules")
-        orig = getattr(rules_namespace, "_register_rule", None)
+        original_register_rule = getattr(rules_namespace, "_register_rule", None)
         proxies = getattr(rules_namespace, "_rules", None)
-        if not (callable(orig) and isinstance(proxies, dict)) or getattr(orig, "_snakemolt_wrapped", False):
+        if not (callable(original_register_rule) and isinstance(proxies, dict)) or getattr(
+            original_register_rule, "_snakemolt_wrapped", False
+        ):
             return
         seen = self._seen_proxies
 
         def tracked_register(name, proxy):
-            prev = proxies.get(name)
-            if prev is not None and prev is not proxy:
-                seen[id(prev)] = prev
-            return orig(name, proxy)
+            previous_proxy = proxies.get(name)
+            if previous_proxy is not None and previous_proxy is not proxy:
+                seen[id(previous_proxy)] = previous_proxy
+            return original_register_rule(name, proxy)
 
         tracked_register._snakemolt_wrapped = True
         rules_namespace._register_rule = tracked_register
@@ -337,20 +339,20 @@ class Context:
         scheduler readiness—both on initial DAG build and after checkpoint updates.
         """
         workflow = self.workflow
-        orig_build = getattr(workflow, "_build_dag", None)
-        if not callable(orig_build):
+        original_build_dag = getattr(workflow, "_build_dag", None)
+        if not callable(original_build_dag):
             return
 
         def wrap_dag(dag) -> None:
             if dag is None or getattr(dag, "_snakemolt_guarded", False):
                 return
-            orig_update = getattr(dag, "update_needrun", None)
-            if not callable(orig_update):
+            original_update_needrun = getattr(dag, "update_needrun", None)
+            if not callable(original_update_needrun):
                 return
             warned: set[tuple[str, tuple[str, ...]]] = set()
 
             async def wrapped_update_needrun(create_inventory=False):
-                await orig_update(create_inventory=create_inventory)
+                await original_update_needrun(create_inventory=create_inventory)
                 persistence = getattr(workflow, "persistence", None)
                 if persistence is None:
                     return
@@ -387,8 +389,8 @@ class Context:
                     # rebinding to an older file slips past.
                     if check_scripts:
                         root = self.override_plan.root_of(job.rule.name)
-                        cur_script = self.effective_scripts.get(root)
-                        if cur_script is None:
+                        current_script = self.effective_scripts.get(root)
+                        if current_script is None:
                             continue
                         if claims_cache is None:
                             claims_cache = {}
@@ -398,19 +400,19 @@ class Context:
                             except SnakemoltError:
                                 claims_cache = {}
                             meta_cache = dict(_runs.metadata_records(workdir))
-                        is_managed = cur_script.get("owner") != "shared"
-                        reason_msg = None
+                        is_managed = current_script.get("owner") != "shared"
+                        rerun_reason = None
                         for output_path in job.output:
-                            out_str = str(output_path)
-                            claim = claims_cache.get(out_str)
+                            output_name = str(output_path)
+                            claim = claims_cache.get(output_name)
                             if claim is None:
                                 if is_managed:
-                                    reason_msg = "no run record with script identity for private script binding"
+                                    rerun_reason = "no run record with script identity for private script binding"
                                     break
                                 continue
                             run_record, writer = claim
-                            meta = meta_cache.get(out_str)
-                            prob = _runs.writer_problem(workdir / out_str, writer, meta)
+                            meta = meta_cache.get(output_name)
+                            prob = _runs.writer_problem(workdir / output_name, writer, meta)
                             # The claim still names the output's script when Snakemake's metadata is
                             # gone but the output is the recorded one, or after --touch ("unknown").
                             usable = (
@@ -420,28 +422,29 @@ class Context:
                                     meta is None
                                     and writer.get("state") == "recorded"
                                     and writer.get("output_stamp")
-                                    and _runs.output_stamp(workdir / out_str) == writer["output_stamp"]
+                                    and _runs.output_stamp(workdir / output_name) == writer["output_stamp"]
                                 )
                             )
                             if not usable:
                                 if is_managed:
-                                    reason_msg = f"unconfirmed writer ({prob}) for private script binding"
+                                    rerun_reason = f"unconfirmed writer ({prob}) for private script binding"
                                     break
                                 continue
-                            prev = writer.get("script") if isinstance(writer.get("script"), dict) else None
-                            if prev is None and isinstance(run_record.get("scripts"), dict):
-                                prev = run_record["scripts"].get(root)
-                            if isinstance(prev, dict) and prev.get("sha256"):
-                                if prev["sha256"] != cur_script.get("sha256"):
-                                    reason_msg = (
-                                        f"script content changed ({prev.get('path')} -> {cur_script.get('path')})"
+                            previous_script = writer.get("script") if isinstance(writer.get("script"), dict) else None
+                            if previous_script is None and isinstance(run_record.get("scripts"), dict):
+                                previous_script = run_record["scripts"].get(root)
+                            if isinstance(previous_script, dict) and previous_script.get("sha256"):
+                                if previous_script["sha256"] != current_script.get("sha256"):
+                                    rerun_reason = (
+                                        f"script content changed ({previous_script.get('path')} -> "
+                                        f"{current_script.get('path')})"
                                     )
                                     break
                             elif is_managed:
-                                reason_msg = "no recorded script identity for private script binding"
+                                rerun_reason = "no recorded script identity for private script binding"
                                 break
-                        if reason_msg is not None:
-                            script_forced.append((job, reason_msg))
+                        if rerun_reason is not None:
+                            script_forced.append((job, rerun_reason))
                 if not forced and not script_forced:
                     return
                 for job, missing_meta in forced:
@@ -456,15 +459,15 @@ class Context:
                             f"forcing rule '{job.rule.name}' because its outputs have partial metadata "
                             f"(missing metadata for {shown}); downstream jobs will also rerun."
                         )
-                for job, reason_msg in script_forced:
+                for job, rerun_reason in script_forced:
                     dag.forcefiles.update(job.output)
-                    key = ("script", job.rule.name, reason_msg)
+                    key = ("script", job.rule.name, rerun_reason)
                     if key not in warned:
                         warned.add(key)
                         _warn(
-                            f"forcing rule '{job.rule.name}' because {reason_msg}; downstream jobs will also rerun."
+                            f"forcing rule '{job.rule.name}' because {rerun_reason}; downstream jobs will also rerun."
                         )
-                await orig_update(create_inventory=False)
+                await original_update_needrun(create_inventory=False)
 
             dag.update_needrun = wrapped_update_needrun
             dag._snakemolt_guarded = True
@@ -472,7 +475,7 @@ class Context:
         def wrapped_build_dag():
             dag = getattr(workflow, "dag", None) or getattr(workflow, "_dag", None)
             wrap_dag(dag)
-            orig_build()
+            original_build_dag()
 
         workflow._build_dag = wrapped_build_dag
 
@@ -569,47 +572,47 @@ def _named_slice(outputs, name: str) -> tuple[int, int] | None:
     return (start, start + 1) if end is None else (start, end)
 
 
-def _match_moved_output(item, old_out, new_out):
-    """Map an input ``item`` from ``old_out`` to the corresponding output in ``new_out``.
+def _match_moved_output(item, old_outputs, new_outputs):
+    """Map an input ``item`` from ``old_outputs`` to the corresponding output in ``new_outputs``.
 
     Named outputs match by name first (including multi-file named slices of unchanged length),
     so swapping or shifting output paths between named outputs follows the name rather than
     colliding on the old path. A named multi-file output whose length changed returns
-    ``("length_changed", name, old_len, new_len)`` unless rebound as a whole named collection
+    ``("length_changed", name, old_length, new_length)`` unless rebound as a whole named collection
     in ``_rebind_rule``. Unnamed outputs match by exact path, then by position when the
     output count is unchanged. Returns ``("ok", old_item, target)`` or an error tuple/None.
     """
-    index = next((old_index for old_index, output in enumerate(old_out) if str(output) == str(item)), None)
+    index = next((old_index for old_index, output in enumerate(old_outputs) if str(output) == str(item)), None)
     if index is None:
-        if any(str(output) == str(item) for output in new_out):
+        if any(str(output) == str(item) for output in new_outputs):
             return ("ok", None, item)
         return None
-    name, offset, old_len = _output_slot(old_out, index)
+    name, offset, old_length = _output_slot(old_outputs, index)
     if name is not None:
-        output_slice = _named_slice(new_out, name)
+        output_slice = _named_slice(new_outputs, name)
         if output_slice is not None:
             slice_start, slice_end = output_slice
-            new_len = slice_end - slice_start
-            if new_len == old_len:
-                return ("ok", old_out[index], new_out[slice_start + offset])
-            return ("length_changed", name, old_len, new_len)
+            new_length = slice_end - slice_start
+            if new_length == old_length:
+                return ("ok", old_outputs[index], new_outputs[slice_start + offset])
+            return ("length_changed", name, old_length, new_length)
         # Name dropped in the override: only match an unnamed output, never a differently named one.
-        for new_index, output in enumerate(new_out):
-            if str(output) == str(item) and _output_slot(new_out, new_index)[0] is None:
-                return ("ok", old_out[index], output)
-        if len(new_out) == len(old_out) and _output_slot(new_out, index)[0] is None:
-            return ("ok", old_out[index], new_out[index])
+        for new_index, output in enumerate(new_outputs):
+            if str(output) == str(item) and _output_slot(new_outputs, new_index)[0] is None:
+                return ("ok", old_outputs[index], output)
+        if len(new_outputs) == len(old_outputs) and _output_slot(new_outputs, index)[0] is None:
+            return ("ok", old_outputs[index], new_outputs[index])
         return None
-    for new_index, output in enumerate(new_out):
-        if str(output) == str(item) and _output_slot(new_out, new_index)[0] is None:
-            return ("ok", old_out[index], output)
-    if len(new_out) == len(old_out) and _output_slot(new_out, index)[0] is None:
-        return ("ok", old_out[index], new_out[index])
-    for output in new_out:
+    for new_index, output in enumerate(new_outputs):
+        if str(output) == str(item) and _output_slot(new_outputs, new_index)[0] is None:
+            return ("ok", old_outputs[index], output)
+    if len(new_outputs) == len(old_outputs) and _output_slot(new_outputs, index)[0] is None:
+        return ("ok", old_outputs[index], new_outputs[index])
+    for output in new_outputs:
         if str(output) == str(item):
-            return ("ok", old_out[index], output)
-    if len(new_out) == len(old_out):
-        return ("ok", old_out[index], new_out[index])
+            return ("ok", old_outputs[index], output)
+    if len(new_outputs) == len(old_outputs):
+        return ("ok", old_outputs[index], new_outputs[index])
     return None
 
 
@@ -640,8 +643,8 @@ def _clone_iofile(target, owner_rule, extra_flags: dict | None = None, *, skip_p
 
 def _make_moved_iofile(rule, item, old_item, target, *, skip_prefix: bool = False):
     old_flags = getattr(old_item, "flags", {}) if old_item is not None else {}
-    own = {k: v for k, v in getattr(item, "flags", {}).items() if k not in old_flags}
-    return _clone_iofile(target, rule, extra_flags=own, skip_prefix=skip_prefix)
+    own_flags = {k: v for k, v in getattr(item, "flags", {}).items() if k not in old_flags}
+    return _clone_iofile(target, rule, extra_flags=own_flags, skip_prefix=skip_prefix)
 
 
 def _workflow_namespaces(workflow, replaced: dict) -> list[dict]:
@@ -681,18 +684,18 @@ def _collect_proxy_refs(workflow, replaced: dict, registry: dict, newest: dict[s
         rule_name = getattr(old_rule, "name", None)
         if rule_name not in newest:
             continue
-        old_out = proxy.__dict__.get("_output")
-        if old_out is None:
-            old_out = proxy.__dict__.get("output")
-        if old_out is None:
+        old_outputs = proxy.__dict__.get("_output")
+        if old_outputs is None:
+            old_outputs = proxy.__dict__.get("output")
+        if old_outputs is None:
             continue
         new_rule = registry[newest[rule_name]]
-        refs[id(old_out)] = (old_rule, new_rule, None, old_out)
-        for attr_name, (_start, end) in old_out._names.items():
+        refs[id(old_outputs)] = (old_rule, new_rule, None, old_outputs)
+        for attr_name, (_start, end) in old_outputs._names.items():
             if end is not None:
-                named_outputs = getattr(old_out, attr_name, None)
+                named_outputs = getattr(old_outputs, attr_name, None)
                 if named_outputs is not None:
-                    refs[id(named_outputs)] = (old_rule, new_rule, attr_name, old_out)
+                    refs[id(named_outputs)] = (old_rule, new_rule, attr_name, old_outputs)
     return refs
 
 
@@ -717,34 +720,34 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
 
     skip_prefix = _modifies_prefixes(getattr(rule, "input_modifier", None))
 
-    def rewrite(val, *, param=False):
+    def rewrite(value, *, param=False):
         extra_flags: dict | None = None
-        source = val
-        if isinstance(val, _TrackedFlagList) and val.is_intact() and id(val._snakemolt_source) in collection_refs:
-            source = val._snakemolt_source
-            extra_flags = val._snakemolt_flags
+        source = value
+        if isinstance(value, _TrackedFlagList) and value.is_intact() and id(value._snakemolt_source) in collection_refs:
+            source = value._snakemolt_source
+            extra_flags = value._snakemolt_flags
         if id(source) in collection_refs:
-            old_rule, new_rule, attr_name, old_out = collection_refs[id(source)]
-            new_out = outputs_of(new_rule)
-            if param and extra_flags is None and (attr_name is None or attr_name in new_out._names):
+            old_rule, new_rule, attr_name, old_outputs = collection_refs[id(source)]
+            new_outputs = outputs_of(new_rule)
+            if param and extra_flags is None and (attr_name is None or attr_name in new_outputs._names):
                 # Preserve the named collection for attribute access in params.
-                return (new_out if attr_name is None else getattr(new_out, attr_name)), True
+                return (new_outputs if attr_name is None else getattr(new_outputs, attr_name)), True
             if attr_name is None:
-                if len(new_out) != len(old_out):
-                    what = (f"{old_out[0]} from rules.{old_rule.name}.output"
-                            if len(old_out) == 1 else f"rules.{old_rule.name}.output")
+                if len(new_outputs) != len(old_outputs):
+                    what = (f"{old_outputs[0]} from rules.{old_rule.name}.output"
+                            if len(old_outputs) == 1 else f"rules.{old_rule.name}.output")
                     raise SnakemoltError(
                         f"Rule '{rule.name}' takes {what}, but override '{new_rule.name}' "
-                        f"changes {old_rule.name}'s outputs from {len(old_out)} to {len(new_out)}. "
+                        f"changes {old_rule.name}'s outputs from {len(old_outputs)} to {len(new_outputs)}. "
                         f"Use an input function (lambda wc: rules.{old_rule.name}.output) to "
                         f"follow a changing output set, or select specific named outputs "
                         f"(rules.{old_rule.name}.output.<name>)."
                     )
                 return [
                     _clone_iofile(output, new_rule, extra_flags, skip_prefix=skip_prefix)
-                    for output in new_out
+                    for output in new_outputs
                 ], True
-            output_slice = _named_slice(new_out, attr_name)
+            output_slice = _named_slice(new_outputs, attr_name)
             if output_slice is None:
                 raise SnakemoltError(
                     f"Rule '{rule.name}' takes rules.{old_rule.name}.output.{attr_name}, "
@@ -753,51 +756,51 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
             slice_start, slice_end = output_slice
             return [
                 _clone_iofile(output, new_rule, extra_flags, skip_prefix=skip_prefix)
-                for output in new_out[slice_start:slice_end]
+                for output in new_outputs[slice_start:slice_end]
             ], True
 
-        if isinstance(val, _IOFile) and getattr(val, "rule", None) is not None and val.rule.name in newest:
-            old_rule = val.rule
-            old_outs = outputs_of(old_rule)
-            if not (any(str(val) == str(output) for output in old_outs) or val in old_rule.output):
-                return val, False
+        if isinstance(value, _IOFile) and getattr(value, "rule", None) is not None and value.rule.name in newest:
+            old_rule = value.rule
+            old_outputs = outputs_of(old_rule)
+            if not (any(str(value) == str(output) for output in old_outputs) or value in old_rule.output):
+                return value, False
             new_rule = registry[newest[old_rule.name]]
-            match = _match_moved_output(val, old_outs, outputs_of(new_rule))
+            match = _match_moved_output(value, old_outputs, outputs_of(new_rule))
             if match is None:
                 raise SnakemoltError(
-                    f"Rule '{rule.name}' takes {val} from rules.{old_rule.name}.output, but "
+                    f"Rule '{rule.name}' takes {value} from rules.{old_rule.name}.output, but "
                     f"override '{new_rule.name}' changes {old_rule.name}'s outputs and no "
                     f"output of '{new_rule.name}' clearly stands for it. Give the output the "
                     f"same name in both rules (output: name=...), or keep the number of outputs."
                 )
             if match[0] == "length_changed":
-                _, out_name, old_len, new_len = match
+                _, output_name, old_length, new_length = match
                 raise SnakemoltError(
-                    f"Rule '{rule.name}' takes {val} from rules.{old_rule.name}.output.{out_name}, "
-                    f"but override '{new_rule.name}' changed its length from {old_len} to {new_len}. "
+                    f"Rule '{rule.name}' takes {value} from rules.{old_rule.name}.output.{output_name}, "
+                    f"but override '{new_rule.name}' changed its length from {old_length} to {new_length}. "
                     f"Static slices or element selections cannot safely follow a resized output "
                     f"list: use an input function (e.g. lambda wc: rules.{old_rule.name}.output."
-                    f"{out_name}[:2] or lambda wc: rules.{old_rule.name}.output.{out_name})."
+                    f"{output_name}[:2] or lambda wc: rules.{old_rule.name}.output.{output_name})."
                 )
             _, old_item, target = match
             if param:
                 return target, True
-            return _make_moved_iofile(new_rule, val, old_item, target, skip_prefix=skip_prefix), True
+            return _make_moved_iofile(new_rule, value, old_item, target, skip_prefix=skip_prefix), True
 
-        if param and type(val) is dict:
-            mapped = {key: rewrite(original_value, param=True) for key, original_value in val.items()}
+        if param and type(value) is dict:
+            mapped = {key: rewrite(original_value, param=True) for key, original_value in value.items()}
             if any(changed for _, changed in mapped.values()):
                 return {key: original_value for key, (original_value, _) in mapped.items()}, True
-        if isinstance(val, (list, tuple)):
+        if isinstance(value, (list, tuple)):
             changed = False
             items = []
-            for item_value in val:
+            for item_value in value:
                 rewritten_item, item_changed = rewrite(item_value, param=param)
                 changed |= item_changed
                 items.append(rewritten_item)
             if changed:
-                return (tuple(items) if isinstance(val, tuple) else items), True
-        return val, False
+                return (tuple(items) if isinstance(value, tuple) else items), True
+        return value, False
 
     # Static params are evaluated before overrides load. Update the positional
     # entries and named attributes together, even for rules without inputs.
@@ -863,11 +866,11 @@ def _rebind_rule(rule, replaced: dict, registry: dict, newest: dict[str, str],
                 f"keep the number of outputs."
             )
         if match[0] == "length_changed":
-            _, out_name, old_len, new_len = match
+            _, output_name, old_length, new_length = match
             raise SnakemoltError(
-                f"Rule '{rule.name}' takes {item} from rules.{old.name}.output.{out_name}, but override "
-                f"'{new.name}' changed its length from {old_len} to {new_len}. Use an input function "
-                f"(lambda wc: rules.{old.name}.output.{out_name})."
+                f"Rule '{rule.name}' takes {item} from rules.{old.name}.output.{output_name}, but override "
+                f"'{new.name}' changed its length from {old_length} to {new_length}. Use an input function "
+                f"(lambda wc: rules.{old.name}.output.{output_name})."
             )
         _, old_item, target = match
         if str(target) == str(item):
@@ -900,17 +903,29 @@ def _rebind_proxies(workflow, replaced: dict, registry: dict, newest: dict[str, 
                     proxies[key] = type(proxy)(registry[newest[rule_name]])
         checkpoints_namespace = namespace.get("checkpoints")
         if checkpoints_namespace is not None and hasattr(checkpoints_namespace, "__dict__"):
-            for attr, val in list(vars(checkpoints_namespace).items()):
-                rule_name = getattr(getattr(val, "rule", None), "name", None)
-                if rule_name in newest and hasattr(val, "checkpoints"):
+            for attribute_name, checkpoint_proxy in list(vars(checkpoints_namespace).items()):
+                rule_name = getattr(getattr(checkpoint_proxy, "rule", None), "name", None)
+                if rule_name in newest and hasattr(checkpoint_proxy, "checkpoints"):
                     target = registry[newest[rule_name]]
                     target.is_checkpoint = True
-                    setattr(checkpoints_namespace, attr, type(val)(target, val.checkpoints))
+                    setattr(
+                        checkpoints_namespace,
+                        attribute_name,
+                        type(checkpoint_proxy)(target, checkpoint_proxy.checkpoints),
+                    )
                     if not hasattr(checkpoints_namespace, target.name):
-                        setattr(checkpoints_namespace, target.name, type(val)(target, val.checkpoints))
+                        setattr(
+                            checkpoints_namespace,
+                            target.name,
+                            type(checkpoint_proxy)(target, checkpoint_proxy.checkpoints),
+                        )
                     for old_name, new_name in newest.items():
                         if new_name == target.name and not hasattr(checkpoints_namespace, old_name):
-                            setattr(checkpoints_namespace, old_name, type(val)(target, val.checkpoints))
+                            setattr(
+                                checkpoints_namespace,
+                                old_name,
+                                type(checkpoint_proxy)(target, checkpoint_proxy.checkpoints),
+                            )
 
 
 def _shared_envs(workflow, project: Project) -> None:

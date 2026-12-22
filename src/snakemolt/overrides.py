@@ -232,21 +232,21 @@ def require_clean(override_plan: OverridePlan) -> None:
 def _segments(text: str, origin: str) -> list[tuple[str, list[str]]]:
     """Split a file into (origin, lines): blocks copied earlier keep their recorded origin."""
     segments: list[tuple[str, list[str]]] = []
-    cur_origin, current_lines = origin, []
+    current_origin, current_lines = origin, []
     inside = False
     for line in text.splitlines():
         if line.startswith(FROZEN_BLOCK_START):
             if current_lines:
-                segments.append((cur_origin, current_lines))
+                segments.append((current_origin, current_lines))
             words = line[len(FROZEN_BLOCK_START):].split()
-            cur_origin, current_lines, inside = (words[0] if words else origin), [], True
+            current_origin, current_lines, inside = (words[0] if words else origin), [], True
         elif line.startswith(FROZEN_BLOCK_END) and inside:
-            segments.append((cur_origin, current_lines))
-            cur_origin, current_lines, inside = origin, [], False
+            segments.append((current_origin, current_lines))
+            current_origin, current_lines, inside = origin, [], False
         else:
             current_lines.append(line)
     if current_lines:
-        segments.append((cur_origin, current_lines))
+        segments.append((current_origin, current_lines))
     return [
         (segment_origin, segment_lines)
         for segment_origin, segment_lines in segments
@@ -320,7 +320,7 @@ def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]
     depth = 0
     fdepth = 0
     at_start = True
-    last_tok_end: int | None = None
+    last_token_end: int | None = None
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type == tokenize.INDENT:
@@ -339,10 +339,10 @@ def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]
                     base_level = level
                     at_start = False
                 elif at_start and depth == 0 and fdepth == 0 and level <= base_level and token.start[0] > line:
-                    return token.start[0] - 1, last_tok_end
+                    return token.start[0] - 1, last_token_end
                 else:
                     at_start = False
-                last_tok_end = token.end[0]
+                last_token_end = token.end[0]
             else:
                 at_start = False
             if token.type == tokenize.OP:
@@ -356,7 +356,7 @@ def _statement_end(lines: list[str], line: int) -> tuple[int | None, int | None]
                 fdepth = max(0, fdepth - 1)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return None, None
-    return len(lines), last_tok_end
+    return len(lines), last_token_end
 
 
 def block_text(text: str, line: int) -> str:
@@ -378,8 +378,8 @@ def block_text(text: str, line: int) -> str:
         if source_line.startswith(FROZEN_BLOCK_END):
             break
         out.append(source_line)
-    min_len = max(1, keep_through - (line - 1)) if keep_through is not None else 0
-    while len(out) > min_len and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
+    minimum_length = max(1, keep_through - (line - 1)) if keep_through is not None else 0
+    while len(out) > minimum_length and (not out[-1].strip() or out[-1].lstrip().startswith("#")):
         out.pop()  # trailing blank lines and the next statement's comments
     return "\n".join(out) + "\n"
 

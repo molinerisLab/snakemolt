@@ -39,8 +39,8 @@ def assert_no_child_created(project, child="kid"):
 
 def test_reflink_reuse_reruns_only_what_changed(example, reflinks):
     project = run_parent_analysis(example)
-    par_top = project.root / "results/par" / TOP_WORDS_OUTPUT
-    before = (par_top.read_text(), par_top.stat().st_mtime_ns)
+    parent_top_words = project.root / "results/par" / TOP_WORDS_OUTPUT
+    before = (parent_top_words.read_text(), parent_top_words.stat().st_mtime_ns)
     derive_output = project.snakemolt("derive", "par", "kid", "--reuse-results").stdout
     assert "reusing par's results by reflink" in derive_output
     project.commit()
@@ -58,7 +58,7 @@ def test_reflink_reuse_reruns_only_what_changed(example, reflinks):
     assert scheduled_rules(project.snakemake("kid", "-n")) == ["all", "stats_top_words"]
     project.snakemake("kid")
     assert len((child_workdir / TOP_WORDS_OUTPUT).read_text().splitlines()) == 3
-    assert (par_top.read_text(), par_top.stat().st_mtime_ns) == before
+    assert (parent_top_words.read_text(), parent_top_words.stat().st_mtime_ns) == before
     assert "Nothing to be done" in project.snakemake("par", "-n").stdout
     assert "last run succeeded" in project.snakemolt("tree").stdout
 

@@ -88,7 +88,7 @@ def added_diff(left: dict | None, right: dict | None, compare_text: bool = True)
 
 
 def _fingerprint_note(
-    title_a: str, title_b: str, left_version: int | None, right_version: int | None
+    left_title: str, right_title: str, left_version: int | None, right_version: int | None
 ) -> tuple[bool, str | None]:
     """Return ``(compare_text, note)`` for two records' ``fingerprint_version`` values.
 
@@ -97,14 +97,16 @@ def _fingerprint_note(
     """
     if left_version is not None and left_version == right_version:
         return True, None
-    missing = [title for title, version in ((title_a, left_version), (title_b, right_version)) if version is None]
+    missing = [
+        title for title, version in ((left_title, left_version), (right_title, right_version)) if version is None
+    ]
     if missing:
         return False, (
             f"Note: the run record of {' and '.join(missing)} predates versioned rule fingerprints; "
             "rule names are compared, but rule text hashes are not."
         )
     return False, (
-        f"Note: the run records of {title_a} and {title_b} use different rule-fingerprint "
+        f"Note: the run records of {left_title} and {right_title} use different rule-fingerprint "
         f"formats ({left_version} vs {right_version}); rule names are compared, but rule text hashes are not."
     )
 
@@ -153,8 +155,8 @@ def scripts_diff(left: dict | None, right: dict | None, compare_digest: bool = T
 
 
 def _script_fingerprint_note(
-    title_a: str,
-    title_b: str,
+    left_title: str,
+    right_title: str,
     left_scripts: dict | None,
     right_scripts: dict | None,
     left_digest_version: int | None,
@@ -163,7 +165,7 @@ def _script_fingerprint_note(
     if not isinstance(left_scripts, dict) or not isinstance(right_scripts, dict):
         missing = [
             title
-            for title, scripts in ((title_a, left_scripts), (title_b, right_scripts))
+            for title, scripts in ((left_title, left_scripts), (right_title, right_scripts))
             if not isinstance(scripts, dict)
         ]
         return False, False, (
@@ -174,7 +176,7 @@ def _script_fingerprint_note(
         return True, True, None
     missing = [
         title
-        for title, digest_version in ((title_a, left_digest_version), (title_b, right_digest_version))
+        for title, digest_version in ((left_title, left_digest_version), (right_title, right_digest_version))
         if digest_version is None
     ]
     if missing:
@@ -186,7 +188,7 @@ def _script_fingerprint_note(
         True,
         False,
         (
-            f"Note: the run records of {title_a} and {title_b} use different script-fingerprint "
+            f"Note: the run records of {left_title} and {right_title} use different script-fingerprint "
             f"formats ({left_digest_version} vs {right_digest_version}); script paths and owners are compared, but "
             f"content digests are not."
         ),
@@ -194,8 +196,8 @@ def _script_fingerprint_note(
 
 
 def _render_comparison(
-    title_a: str,
-    title_b: str,
+    left_title: str,
+    right_title: str,
     left_config: dict,
     right_config: dict,
     left_versions: dict,
@@ -206,41 +208,41 @@ def _render_comparison(
     producers: tuple[str, str] | None = None,
     compare_text: bool = True,
     fingerprint_note: str | None = None,
-    scripts_a: dict | None = None,
-    scripts_b: dict | None = None,
+    left_scripts: dict | None = None,
+    right_scripts: dict | None = None,
     compare_scripts: bool = True,
     compare_script_digest: bool = True,
     script_note: str | None = None,
 ) -> str:
-    """``add_a``/``add_b`` are None for a run record older than the added-rule fingerprints."""
+    """``left_added``/``right_added`` are None for a run record older than the added-rule fingerprints."""
     lines = list(header or [])
     config_changes = config_diff(left_config, right_config)
     rule_changes = rules_diff(left_versions, right_versions, compare_text=compare_text)
     added_rule_changes = added_diff(left_added, right_added, compare_text=compare_text)
     script_changes = (
-        scripts_diff(scripts_a, scripts_b, compare_digest=compare_script_digest) if compare_scripts else []
+        scripts_diff(left_scripts, right_scripts, compare_digest=compare_script_digest) if compare_scripts else []
     )
     producer_changes = producers if producers and producers[0] != producers[1] else None
     if producer_changes:
-        lines.append(f"Producing rule ({title_a} | {title_b}): {producer_changes[0]} | {producer_changes[1]}")
+        lines.append(f"Producing rule ({left_title} | {right_title}): {producer_changes[0]} | {producer_changes[1]}")
     if config_changes:
-        lines.append(f"Configuration ({title_a} | {title_b}):")
+        lines.append(f"Configuration ({left_title} | {right_title}):")
         lines += [
             f"  {config_pointer}: {format_config_value(left_value)} | {format_config_value(right_value)}"
             for config_pointer, left_value, right_value in config_changes
         ]
     if rule_changes:
-        lines.append(f"Rules ({title_a} | {title_b}):")
+        lines.append(f"Rules ({left_title} | {right_title}):")
         lines += [f"  {root}: {left_value} | {right_value}" for root, left_value, right_value in rule_changes]
     if added_rule_changes:
-        lines.append(f"Added rules ({title_a} | {title_b}):")
+        lines.append(f"Added rules ({left_title} | {right_title}):")
         lines += [f"  {name}: {left_value} | {right_value}" for name, left_value, right_value in added_rule_changes]
     if script_changes:
-        lines.append(f"Scripts ({title_a} | {title_b}):")
+        lines.append(f"Scripts ({left_title} | {right_title}):")
         lines += [f"  {root}: {left_value} | {right_value}" for root, left_value, right_value in script_changes]
     if not (config_changes or rule_changes or added_rule_changes or script_changes or producer_changes):
-        lines.append(f"No differences in configuration or rule versions between {title_a} and {title_b}.")
-    old = [title for title, added in ((title_a, left_added), (title_b, right_added)) if added is None]
+        lines.append(f"No differences in configuration or rule versions between {left_title} and {right_title}.")
+    old = [title for title, added in ((left_title, left_added), (right_title, right_added)) if added is None]
     if old:
         lines.append(
             f"Note: the run record of {' and '.join(old)} predates added-rule fingerprints; "
@@ -249,7 +251,7 @@ def _render_comparison(
     if not compare_text:
         lines.append(
             fingerprint_note
-            or f"Note: the run records of {title_a} and {title_b} use different rule-fingerprint "
+            or f"Note: the run records of {left_title} and {right_title} use different rule-fingerprint "
             "formats; rule names are compared, but rule text hashes are not."
         )
     if script_note:
@@ -288,8 +290,8 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
                 right_versions,
                 left_added,
                 right_added,
-                scripts_a=left_scripts,
-                scripts_b=right_scripts,
+                left_scripts=left_scripts,
+                right_scripts=right_scripts,
             )
         records = {}
         for analysis_name in (left_name, right_name):
@@ -325,8 +327,8 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
             header=[_record_header(left_name, records[left_name]), _record_header(right_name, records[right_name])],
             compare_text=compare_text,
             fingerprint_note=fingerprint_note,
-            scripts_a=records[left_name].get("scripts"),
-            scripts_b=records[right_name].get("scripts"),
+            left_scripts=records[left_name].get("scripts"),
+            right_scripts=records[right_name].get("scripts"),
             compare_scripts=compare_scripts,
             compare_script_digest=compare_digests,
             script_note=script_note,
@@ -371,8 +373,8 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
         producers=(str(left_trace.writer.get("rule")), str(right_trace.writer.get("rule"))),
         compare_text=compare_text,
         fingerprint_note=fingerprint_note,
-        scripts_a=left_trace.record.get("scripts"),
-        scripts_b=right_trace.record.get("scripts"),
+        left_scripts=left_trace.record.get("scripts"),
+        right_scripts=right_trace.record.get("scripts"),
         compare_scripts=compare_scripts,
         compare_script_digest=compare_digests,
         script_note=script_note,

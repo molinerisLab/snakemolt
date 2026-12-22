@@ -444,7 +444,7 @@ class RunRecorder:
                 "modules": modules,
                 **({"project_prefix": prefix} if prefix else {}),
                 # analysis files Git ignores: no commit has them, so the patch carries them
-                "ignored_inputs": [path for path, _abs_p, _rule in ignored],
+                "ignored_inputs": [path for path, _absolute_path, _rule in ignored],
                 **({"outside_inputs": [path for path, _target in outside]} if outside else {}),
             },
             "software": self._software(),
@@ -460,10 +460,14 @@ class RunRecorder:
         self._planned_start = self._planned_outputs()
         if self._planned_start is not None:  # removed when the run ends: used to close a killed run
             self.record["planned_outputs"] = sorted(self._planned_start)
-        self._save_patch(root, self.record["git"], self.path.with_suffix(".patch"),
-                         extra=[*[abs_p for _display_path, abs_p, _rule in ignored], *external_untracked])
+        self._save_patch(
+            root,
+            self.record["git"],
+            self.path.with_suffix(".patch"),
+            extra=[*[absolute_path for _display_path, absolute_path, _rule in ignored], *external_untracked],
+        )
         saved = bool(self.record["git"].get("patch")) and not self.record["git"].get("patch_truncated") and not self.record["git"].get("patch_error")
-        for path, _abs_p, rule in ignored:
+        for path, _absolute_path, rule in ignored:
             tail = ("the run's patch keeps its content." if saved
                     else "the run's patch could not keep its content.")
             print(f"Snakemolt: {path} is ignored by Git ({rule}), so no commit contains it; {tail}",

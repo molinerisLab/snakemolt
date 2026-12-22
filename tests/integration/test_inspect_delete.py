@@ -446,11 +446,11 @@ def test_legacy_interrupted_record_rejected_by_trace_diff_and_reuse(example):
     project.snakemolt("new", "par")
     project.commit()
     project.snakemake("par")
-    rec_path = sorted((project.root / "results/par/.runs").glob("*.yaml"))[-1]
-    data = yamlio.load(rec_path)
+    record_path = sorted((project.root / "results/par/.runs").glob("*.yaml"))[-1]
+    data = yamlio.load(record_path)
     # Legacy interrupted record where writers still say state: recorded
     data["outcome"] = "interrupted"
-    rec_path.write_text(yamlio.dumps(data))
+    record_path.write_text(yamlio.dumps(data))
     trace_output = project.snakemolt("trace", "results/par/results/stats/top_words.tsv").stdout
     assert "writer state: unknown" in trace_output and "the run was killed" in trace_output
     command_result = project.snakemolt(

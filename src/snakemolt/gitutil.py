@@ -56,10 +56,10 @@ def project_prefix(root: Path) -> str | None:
     if not is_repo(root):
         return None
     top = toplevel(root).resolve()
-    cur = Path(root).resolve()
-    if cur == top:
+    resolved_root = Path(root).resolve()
+    if resolved_root == top:
         return None
-    return cur.relative_to(top).as_posix()
+    return resolved_root.relative_to(top).as_posix()
 
 
 def main_worktree(root: Path) -> Path | None:
@@ -132,29 +132,29 @@ def _enclosing_repo(path: Path) -> Path | None:
     return toplevel(directory).resolve() if directory.is_dir() and is_repo(directory) else None
 
 
-def _gitlink_commit(top: Path, sub_rel: str) -> str | None:
-    """Committed submodule SHA (mode 160000) at ``sub_rel`` in ``top``'s HEAD, or None."""
-    entry = git(top, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(sub_rel), check=False).split("\0")[0]
+def _gitlink_commit(top: Path, submodule_path: str) -> str | None:
+    """Committed submodule SHA (mode 160000) at ``submodule_path`` in ``top``'s HEAD, or None."""
+    entry = git(top, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(submodule_path), check=False).split("\0")[0]
     if entry.startswith("160000 commit "):
         return entry.split()[2].split("\t")[0]
     return None
 
 
-def _is_registered_submodule(top: Path, sub_rel: str) -> bool:
-    """Whether ``sub_rel`` is a submodule gitlink (mode 160000) in ``top``'s HEAD or index."""
-    staged = git(top, "ls-files", "-z", "--stage", "--", _literal_pathspec(sub_rel), check=False).split("\0")[0]
+def _is_registered_submodule(top: Path, submodule_path: str) -> bool:
+    """Whether ``submodule_path`` is a submodule gitlink (mode 160000) in ``top``'s HEAD or index."""
+    staged = git(top, "ls-files", "-z", "--stage", "--", _literal_pathspec(submodule_path), check=False).split("\0")[0]
     if staged.startswith("160000 "):
         return True
-    return head(top) is not None and _gitlink_commit(top, sub_rel) is not None
+    return head(top) is not None and _gitlink_commit(top, submodule_path) is not None
 
 
 def _nested_repo_chain(top_real: Path, inner_top: Path) -> list[Path]:
     """Nested Git repositories strictly inside ``top_real`` down to ``inner_top``, outermost first."""
     chain: list[Path] = []
-    cur: Path | None = inner_top
-    while cur is not None and cur != top_real and in_tree(top_real, cur):
-        chain.append(cur)
-        cur = _enclosing_repo(cur.parent)
+    current_repo: Path | None = inner_top
+    while current_repo is not None and current_repo != top_real and in_tree(top_real, current_repo):
+        chain.append(current_repo)
+        current_repo = _enclosing_repo(current_repo.parent)
     chain.reverse()
     return chain
 
@@ -165,9 +165,9 @@ def owning_repo(top: Path, path: Path) -> Path:
     owner = top_real
     enclosing_repo = _enclosing_repo(path if path.is_dir() else path.parent)
     if enclosing_repo is not None and enclosing_repo != top_real and in_tree(top_real, enclosing_repo):
-        for child_r in _nested_repo_chain(top_real, enclosing_repo):
-            if _is_registered_submodule(owner, child_r.relative_to(owner).as_posix()):
-                owner = child_r
+        for child_repo in _nested_repo_chain(top_real, enclosing_repo):
+            if _is_registered_submodule(owner, child_repo.relative_to(owner).as_posix()):
+                owner = child_repo
             else:
                 break
     return owner
@@ -428,13 +428,13 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
     for candidate_path in paths:
         candidate_path = Path(candidate_path)
         if follow_links:
-            entries, final, err = resolve_chain(top, candidate_path)
+            entries, final, link_error = resolve_chain(top, candidate_path)
             rel = relpath(top, candidate_path) if in_tree(top, candidate_path.parent) else str(candidate_path)
-            if err == "broken":
+            if link_error == "broken":
                 add(rel, f"{rel} (broken symlink)")
-            elif err == "loop":
+            elif link_error == "loop":
                 add(rel, f"{rel} (symlink loop)")
-            elif err == "outside":
+            elif link_error == "outside":
                 add(f"outside:{rel}", f"{rel} (symlink points outside the Git repository: {final})")
             for entry in entries:
                 if in_tree(top, entry.parent):
@@ -471,22 +471,22 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
             repo_cache[parent_key] = _enclosing_repo(candidate_path.parent)
         parent_repo_top = repo_cache[parent_key]
         if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
-            parent_r = top_real
-            for child_r in _nested_repo_chain(top_real, parent_repo_top):
-                sub_rel = child_r.relative_to(parent_r).as_posix()
-                shown_sub = child_r.relative_to(top_real).as_posix()
-                expected_sha = _gitlink_commit(parent_r, sub_rel) if head(parent_r) is not None else None
+            parent_repo = top_real
+            for child_repo in _nested_repo_chain(top_real, parent_repo_top):
+                submodule_path = child_repo.relative_to(parent_repo).as_posix()
+                displayed_submodule = child_repo.relative_to(top_real).as_posix()
+                expected_sha = _gitlink_commit(parent_repo, submodule_path) if head(parent_repo) is not None else None
                 if expected_sha is None:
                     add(rel, f"{rel} (inside an untracked Git repository)")
                     break
-                if head(child_r) != expected_sha:
-                    add(rel, f"{rel} (submodule {shown_sub} commit differs from superproject HEAD)")
+                if head(child_repo) != expected_sha:
+                    add(rel, f"{rel} (submodule {displayed_submodule} commit differs from superproject HEAD)")
                     break
-                parent_r = child_r
+                parent_repo = child_repo
             else:
                 if dirty_paths(parent_repo_top, [candidate_path], follow_links=False):
-                    shown_sub = parent_repo_top.relative_to(top_real).as_posix()
-                    add(rel, f"{rel} (uncommitted changes in submodule {shown_sub})")
+                    displayed_submodule = parent_repo_top.relative_to(top_real).as_posix()
+                    add(rel, f"{rel} (uncommitted changes in submodule {displayed_submodule})")
             continue
         if has_head and (candidate_path.is_file() or candidate_path.is_symlink() or rel in flagged):
             verify.append(rel)
@@ -577,8 +577,8 @@ def link_problems(root: Path, paths: list[Path]) -> list[tuple[str, str, str | N
     out: list[tuple[str, str, str | None]] = []
     for candidate_path in paths:
         candidate_path = Path(candidate_path)
-        _entries, final, err = resolve_chain(top, candidate_path)
-        if err is not None:
+        _entries, final, link_error = resolve_chain(top, candidate_path)
+        if link_error is not None:
             shown = (
                 relpath(root, candidate_path)
                 if candidate_path.parent.exists() and in_tree(root, candidate_path.parent)
@@ -589,7 +589,7 @@ def link_problems(root: Path, paths: list[Path]) -> list[tuple[str, str, str | N
                 if final is not None
                 else (os.readlink(candidate_path) if candidate_path.is_symlink() else None)
             )
-            out.append((shown, err, detail))
+            out.append((shown, link_error, detail))
     return out
 
 
@@ -612,7 +612,7 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
     repo_cache: dict[str, Path | None] = {}
     for candidate_path in paths:
         candidate_path = Path(candidate_path)
-        entries, _final, _err = resolve_chain(top, candidate_path)
+        entries, _final, _link_error = resolve_chain(top, candidate_path)
         for step in entries:
             if step.parent.exists() and in_tree(top, step.parent) and not in_tree(root, step.parent):
                 parent_key = str(step.parent.resolve())
@@ -620,10 +620,12 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
                     repo_cache[parent_key] = _enclosing_repo(step.parent)
                 parent_repo_top = repo_cache[parent_key]
                 if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
-                    outer_sub = _nested_repo_chain(top_real, parent_repo_top)[0]
-                    sub_rel = outer_sub.relative_to(top_real).as_posix()
-                    if (not has_head or _gitlink_commit(top, sub_rel) is None) and outer_sub not in nested_untracked:
-                        nested_untracked.append(outer_sub)
+                    outermost_nested_repo = _nested_repo_chain(top_real, parent_repo_top)[0]
+                    submodule_path = outermost_nested_repo.relative_to(top_real).as_posix()
+                    if (
+                        not has_head or _gitlink_commit(top, submodule_path) is None
+                    ) and outermost_nested_repo not in nested_untracked:
+                        nested_untracked.append(outermost_nested_repo)
                     continue
                 rel = relpath(top, step)
                 if rel not in candidate_paths:

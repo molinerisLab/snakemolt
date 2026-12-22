@@ -661,8 +661,12 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
             superseded_version = by_name.get(version.supersedes)
             if superseded_version is None or superseded_version.analysis not in chain_positions:
                 continue
-            base_v = by_name.get(version.extends)
-            base_position = chain_positions[base_v.analysis] if (base_v and base_v.analysis in chain_positions) else -1
+            base_version = by_name.get(version.extends)
+            base_position = (
+                chain_positions[base_version.analysis]
+                if (base_version and base_version.analysis in chain_positions)
+                else -1
+            )
             bypassed.update(
                 range(
                     base_position + 1,
@@ -681,15 +685,15 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
         if inherited_binding is not None:
             where = project.rel(project.scripts_manifest(inherited_binding.owner))
             scripts._check_contained_regular(project, inherited_binding.owner, inherited_binding.abs_path, where)
-            src_path = inherited_binding.abs_path
-            src_owner = inherited_binding.owner
-            src_rel = project.rel(src_path)
-            scripts.check_supported_script(src_path)
+            source_path = inherited_binding.abs_path
+            source_owner = inherited_binding.owner
+            source_relative_path = project.rel(source_path)
+            scripts.check_supported_script(source_path)
         else:
-            src_path = scripts.resolve_shared_script(project, root, override_plan=plan)
-            src_owner = "shared"
-            src_rel = project.rel(src_path)
-            scripts.check_supported_script(src_path)
+            source_path = scripts.resolve_shared_script(project, root, override_plan=plan)
+            source_owner = "shared"
+            source_relative_path = project.rel(source_path)
+            scripts.check_supported_script(source_path)
 
         clean_inputs = (
             [
@@ -698,15 +702,15 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
                 if owner != analysis
             ]
             + [project.scripts_manifest(owner) for owner in chain[:-1]]
-            + [src_path]
+            + [source_path]
         )
         transaction.require_clean(
             clean_inputs,
             reason="the private script copy records the committed version it was copied from",
         )
         transaction.require_not_running([analysis])
-        rel_in_dir = f"{root}/{src_path.name}"
-        destination_path = project.scripts_dir(analysis) / rel_in_dir
+        script_relative_path = f"{root}/{source_path.name}"
+        destination_path = project.scripts_dir(analysis) / script_relative_path
         scripts._check_no_symlinks_under(
             project.analysis_scripts_dir, destination_path, project.rel(destination_path)
         )
@@ -719,28 +723,29 @@ def override_script(project: Project, analysis: str, rule: str) -> Outcome:
             scripts._check_no_symlinks_under(
                 project.analysis_scripts_dir, manifest_path, project.rel(manifest_path)
             )
-        data = src_path.read_bytes()
-        src_stat = scripts.file_stat(src_path)
+        data = source_path.read_bytes()
+        source_file_stat = scripts.file_stat(source_path)
         entries = {rule_name: scripts.binding_to_entry(binding) for rule_name, binding in own_manifest.items()}
         entries[root] = {
-            "path": rel_in_dir,
-            "source_owner": src_owner,
-            "source_path": src_rel,
+            "path": script_relative_path,
+            "source_owner": source_owner,
+            "source_path": source_relative_path,
             "base_sha256": scripts.sha256_bytes(data),
             "base_rule": plan.newest(root),
         }
         # Same bytes and mtime as the source: Snakemake's script-mtime check does not rerun
         # anything until the copy is edited.
-        transaction.write(destination_path, data, **src_stat)
+        transaction.write(destination_path, data, **source_file_stat)
         transaction.write(manifest_path, scripts.dump_manifest(analysis, entries))
     notes = [
-        f"Edit {project.rel(destination_path)} directly; {src_rel} was left unchanged.",
+        f"Edit {project.rel(destination_path)} directly; {source_relative_path} was left unchanged.",
         f"This copy is private to {analysis} and its live descendants (whole-file replacement; "
         f"later edits to the source script do not merge automatically). Direct edits to shared "
         f"files under workflow/ remain project-wide.",
     ]
     return Outcome(
-        f"Copied private script for {root!r} (from {src_owner}: {src_rel}) to {project.rel(destination_path)}.",
+        f"Copied private script for {root!r} (from {source_owner}: {source_relative_path}) to "
+        f"{project.rel(destination_path)}.",
         changed=[destination_path, manifest_path],
         commit_message=f"{analysis}: private script for {root}",
         notes=notes,

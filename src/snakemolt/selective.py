@@ -106,16 +106,16 @@ def build_request(
         check_name(target, "target analysis")
 
     selected: list[Selector] = []
-    cfg_paths: list[tuple[str, ...]] = []
+    config_paths: list[tuple[str, ...]] = []
     for raw in configs:
         path = parse_pointer(raw)
         norm = pointer(path)
-        for existing_path in cfg_paths:
+        for existing_path in config_paths:
             if path == existing_path:
                 raise SnakemoltError(f"Duplicate config selector {norm!r}.")
             if path[:len(existing_path)] == existing_path or existing_path[:len(path)] == path:
                 raise SnakemoltError(f"Overlapping config selectors {pointer(existing_path)!r} and {norm!r}.")
-        cfg_paths.append(path)
+        config_paths.append(path)
         selected.append(Selector("config", raw, norm, path))
 
     seen_rules: set[str] = set()
@@ -907,26 +907,26 @@ class SelectivePlan:
 
 class _BaselineResolver:
     def __init__(self, project: Project, source: str, target: str, edge_chain: list[str],
-                 source_lin: dict, target_lin: dict):
+                 source_lineage: dict, target_lineage: dict):
         self.project = project
         self.source = source
         self.target = target
         self.edge_chain = edge_chain
-        self.source_lin = source_lin
-        self.target_lin = target_lin
-        self.derived = source_lin.get("derived") or {}
+        self.source_lineage = source_lineage
+        self.target_lineage = target_lineage
+        self.derived = source_lineage.get("derived") or {}
         self.baseline_record = self.derived.get("baseline") or {}
         self._legacy_cache: dict[bool, tuple[dict | None, str | None]] = {}
 
     def _from_paired_transfer(self, kind: SelectorKind, key: str) -> tuple[dict | None, str | None]:
         target_events = {
             event.get("transfer_id"): event
-            for event in (self.target_lin.get("events") or [])
+            for event in (self.target_lineage.get("events") or [])
             if isinstance(event, dict)
             and event.get("type") == "selective_promoted_into"
             and event.get("transfer_id")
         }
-        for event in reversed(self.source_lin.get("events") or []):
+        for event in reversed(self.source_lineage.get("events") or []):
             if not isinstance(event, dict) or event.get("type") != "selective_promote":
                 continue
             if event.get("into") != self.target:
@@ -1193,14 +1193,14 @@ def _validate_target_and_chain(
         raise SnakemoltError(
             f"Source analysis {source!r} does not exist (no exact match for {project.rel(project.analysis_file(source))})."
         )
-    own = read_analysis(project, source)
-    if own.frozen:
+    source_analysis_file = read_analysis(project, source)
+    if source_analysis_file.frozen:
         raise SnakemoltError(f"{source!r} is frozen; only live analyses can be selectively promoted.")
-    if own.parent is None:
+    if source_analysis_file.parent is None:
         raise SnakemoltError(
             f"{source!r} has no parent. Promoting into config/defaults.yaml is not supported."
         )
-    target = requested_target if requested_target is not None else own.parent
+    target = requested_target if requested_target is not None else source_analysis_file.parent
     if target in RESERVED_NAMES:
         raise SnakemoltError(f"Cannot selectively promote into reserved target {target!r}.")
     if target == source:
@@ -1254,7 +1254,7 @@ def _validate_target_and_chain(
             f"Cannot traverse frozen analysis ({', '.join(frozen_names)}) between {source!r} and {target!r}."
         )
     # Verify every traversed live edge against recorded parentage.
-    source_lin: dict | None = None
+    source_lineage: dict | None = None
     for analysis_file in edge_chain[1:]:
         lineage_path = project.lineage_file(analysis_file.name)
         if not project.exact_exists(lineage_path):
@@ -1262,21 +1262,21 @@ def _validate_target_and_chain(
                 f"Cannot verify live edge {analysis_file.parent} -> {analysis_file.name}: missing {project.rel(lineage_path)} "
                 "(only analyses created with 'snakemolt derive' have recorded parentage)."
             )
-        source_lineage = lineage.load(project, analysis_file.name)
-        if not isinstance(source_lineage, dict) or source_lineage.get("analysis") != analysis_file.name:
+        edge_lineage = lineage.load(project, analysis_file.name)
+        if not isinstance(edge_lineage, dict) or edge_lineage.get("analysis") != analysis_file.name:
             raise SnakemoltError(
                 f"Lineage file {project.rel(lineage_path)} does not match analysis {analysis_file.name!r}."
             )
-        derivation = source_lineage.get("derived") or {}
+        derivation = edge_lineage.get("derived") or {}
         if derivation.get("parent") != analysis_file.parent:
             raise SnakemoltError(
                 f"Cannot verify live edge {analysis_file.parent} -> {analysis_file.name}: {project.rel(project.analysis_file(analysis_file.name))} "
                 f"sets parent {analysis_file.parent!r}, but {project.rel(lineage_path)} records derived parent {derivation.get('parent')!r}."
             )
         if analysis_file.name == source:
-            source_lin = source_lineage
-    target_lin = lineage.load(project, target) or {}
-    return own, target, edge_chain, source_lin or {}, target_lin
+            source_lineage = edge_lineage
+    target_lineage = lineage.load(project, target) or {}
+    return source_analysis_file, target, edge_chain, source_lineage or {}, target_lineage
 
 
 # --- planning -----------------------------------------------------------------------------
@@ -1294,10 +1294,10 @@ def _check_exact_dest(project: Project, path: Path) -> str | None:
     return None
 
 
-def _compute_unified_diff(project: Project, path: Path, new_val: str | bytes | None) -> str:
+def _compute_unified_diff(project: Project, path: Path, new_content: str | bytes | None) -> str:
     rel = project.rel(path)
     existed = path.is_file()
-    if new_val is None:
+    if new_content is None:
         if not existed:
             return ""
         raw = path.read_bytes()
@@ -1306,14 +1306,14 @@ def _compute_unified_diff(project: Project, path: Path, new_val: str | bytes | N
         except UnicodeDecodeError:
             return f"--- a/{rel}\n+++ /dev/null\n(binary file deleted, {len(raw)} bytes)\n"
         return "".join(difflib.unified_diff(old_lines, [], fromfile=f"a/{rel}", tofile="/dev/null"))
-    if isinstance(new_val, bytes):
+    if isinstance(new_content, bytes):
         try:
-            new_text = new_val.decode("utf-8")
+            new_text = new_content.decode("utf-8")
         except UnicodeDecodeError:
-            old_len = path.stat().st_size if existed else 0
-            return f"--- {'a/' + rel if existed else '/dev/null'}\n+++ b/{rel}\n(binary file, {old_len} -> {len(new_val)} bytes)\n"
+            old_size = path.stat().st_size if existed else 0
+            return f"--- {'a/' + rel if existed else '/dev/null'}\n+++ b/{rel}\n(binary file, {old_size} -> {len(new_content)} bytes)\n"
     else:
-        new_text = new_val
+        new_text = new_content
     old_lines: list[str] = []
     if existed:
         try:
@@ -1474,7 +1474,7 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                 continue
 
             # Shape-change checks on target delta and effective target config.
-            shape_err = None
+            shape_error = None
             for segment_index in range(len(path) - 1):
                 prefix = path[: segment_index + 1]
                 raw_value = get_path(target_config, prefix, MISSING)
@@ -1482,27 +1482,30 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                 if (raw_value is not MISSING and not isinstance(raw_value, dict)) or (
                     effective_value is not MISSING and not isinstance(effective_value, dict)
                 ):
-                    shape_err = f"Promoting {norm!r} would replace non-mapping value at {pointer(prefix)!r} in {target}."
+                    shape_error = (
+                        f"Promoting {norm!r} would replace non-mapping value at {pointer(prefix)!r} "
+                        f"in {target}."
+                    )
                     break
-            if shape_err is None:
-                cur_raw = get_path(target_config, path, MISSING)
+            if shape_error is None:
+                current_raw_value = get_path(target_config, path, MISSING)
                 current_effective_value = get_path(resolved_target.config, path, MISSING)
-                if isinstance(cur_raw, dict) or isinstance(current_effective_value, dict):
-                    shape_err = (
+                if isinstance(current_raw_value, dict) or isinstance(current_effective_value, dict):
+                    shape_error = (
                         f"Promoting {norm!r} would replace mapping at {norm!r} in {target} with a non-mapping value."
                     )
-            if shape_err is not None:
-                plan.units.append(UnitPlan(selector, norm, "blocked", shape_err, config_path=path))
+            if shape_error is not None:
+                plan.units.append(UnitPlan(selector, norm, "blocked", shape_error, config_path=path))
                 continue
 
-            now_val = get_path(resolved_target.config, path, MISSING)
-            now_origin = resolved_target.origins.get(path) if now_val is not MISSING else None
-            now_state = {
-                "present": now_val is not MISSING,
-                "value": None if now_val is MISSING else copy.deepcopy(now_val),
-                "origin": now_origin,
+            target_current_value = get_path(resolved_target.config, path, MISSING)
+            target_current_origin = resolved_target.origins.get(path) if target_current_value is not MISSING else None
+            target_current_state = {
+                "present": target_current_value is not MISSING,
+                "value": None if target_current_value is MISSING else copy.deepcopy(target_current_value),
+                "origin": target_current_origin,
             }
-            if now_val is not MISSING and yamlio.values_equal(source_value, now_val):
+            if target_current_value is not MISSING and yamlio.values_equal(source_value, target_current_value):
                 plan.units.append(
                     UnitPlan(
                         selector,
@@ -1512,8 +1515,8 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         f"local pin untouched.",
                         config_path=path,
                         source_value=source_value,
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                     )
                 )
                 continue
@@ -1528,16 +1531,16 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         f"{norm}: {baseline_error}",
                         config_path=path,
                         source_value=source_value,
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                     )
                 )
                 continue
             baseline_value = baseline_state["value"] if baseline_state.get("present") else MISSING
             baseline_origin = baseline_state.get("origin")
-            val_same = yamlio.values_equal(now_val, baseline_value)
-            origin_same = (baseline_origin is None) or (now_origin == baseline_origin)
-            if val_same and origin_same:
+            same_value = yamlio.values_equal(target_current_value, baseline_value)
+            same_origin = (baseline_origin is None) or (target_current_origin == baseline_origin)
+            if same_value and same_origin:
                 plan.units.append(
                     UnitPlan(
                         selector,
@@ -1546,11 +1549,11 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         baseline_source=baseline_source,
                         config_path=path,
                         source_value=copy.deepcopy(source_value),
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                         base_value=baseline_value,
                         base_origin=baseline_origin,
-                        before_target_state=now_state,
+                        before_target_state=target_current_state,
                         after_target_state={
                             "present": True,
                             "value": copy.deepcopy(source_value),
@@ -1558,19 +1561,21 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         },
                     )
                 )
-            elif val_same and not origin_same:
+            elif same_value and not same_origin:
                 plan.units.append(
                     UnitPlan(
                         selector,
                         norm,
                         "blocked",
-                        f"Conflict at {norm}: ownership in {target} changed from {baseline_origin!r} to {now_origin!r} "
-                        f"since baseline ({baseline_source}) even though value stayed {format_config_value(now_val)}.",
+                        f"Conflict at {norm}: ownership in {target} changed from {baseline_origin!r} to "
+                        f"{target_current_origin!r} "
+                        f"since baseline ({baseline_source}) even though value stayed "
+                        f"{format_config_value(target_current_value)}.",
                         baseline_source=baseline_source,
                         config_path=path,
                         source_value=source_value,
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                         base_value=baseline_value,
                         base_origin=baseline_origin,
                     )
@@ -1583,12 +1588,12 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         "blocked",
                         f"Stale reversal at {norm}: {source} has baseline value {format_config_value(source_value)}, "
                         f"while {target} "
-                        f"changed it to {format_config_value(now_val)} (since {baseline_source}).",
+                        f"changed it to {format_config_value(target_current_value)} (since {baseline_source}).",
                         baseline_source=baseline_source,
                         config_path=path,
                         source_value=source_value,
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                         base_value=baseline_value,
                         base_origin=baseline_origin,
                     )
@@ -1600,13 +1605,13 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         norm,
                         "blocked",
                         f"Conflict at {norm}: baseline {format_config_value(baseline_value)} ({baseline_source}), "
-                        f"{target} now {format_config_value(now_val)}, "
+                        f"{target} now {format_config_value(target_current_value)}, "
                         f"{source} proposes {format_config_value(source_value)}.",
                         baseline_source=baseline_source,
                         config_path=path,
                         source_value=source_value,
-                        target_before=now_val,
-                        target_before_origin=now_origin,
+                        target_before=target_current_value,
+                        target_before_origin=target_current_origin,
                         base_value=baseline_value,
                         base_origin=baseline_origin,
                     )
@@ -1881,7 +1886,7 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                     )
                 ]
                 now_shared = shared_evidence_now.get(matched_root)
-                now_state = {"kind": "override", "versions": now_versions, "shared": now_shared}
+                target_current_state = {"kind": "override", "versions": now_versions, "shared": now_shared}
                 baseline_state, baseline_source, baseline_error = baselines.rule_baseline(
                     matched_root, "override", new_name
                 )
@@ -1965,7 +1970,7 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                         span=span,
                         target_span=target_span,
                         merged_body=merged_body,
-                        before_target_state=now_state,
+                        before_target_state=target_current_state,
                     )
                 )
 
@@ -2257,25 +2262,28 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
             if masker is not None:
                 continue
             fname = Path(source_binding.rel_path).name
-            dst_rel_in_dir = f"{root}/{fname}"
-            dst_abs = project.scripts_dir(target) / dst_rel_in_dir
+            script_relative_path = f"{root}/{fname}"
+            script_destination = project.scripts_dir(target) / script_relative_path
             try:
-                scripts._check_no_symlinks_under(project.analysis_scripts_dir, dst_abs, project.rel(dst_abs))
+                scripts._check_no_symlinks_under(
+                    project.analysis_scripts_dir, script_destination, project.rel(script_destination)
+                )
             except SnakemoltError as e:
                 plan.units.append(UnitPlan(selector, root, "blocked", str(e)))
                 continue
-            if os.path.lexists(dst_abs):
-                destination_error = _check_exact_dest(project, dst_abs)
+            if os.path.lexists(script_destination):
+                destination_error = _check_exact_dest(project, script_destination)
                 if destination_error:
                     plan.units.append(UnitPlan(selector, root, "blocked", destination_error))
                     continue
-                if not (root in target_manifest and target_manifest[root].abs_path == dst_abs):
+                if not (root in target_manifest and target_manifest[root].abs_path == script_destination):
                     plan.units.append(
                         UnitPlan(
                             selector,
                             root,
                             "blocked",
-                            f"Destination {project.rel(dst_abs)} already exists and is not {target}'s binding for {root!r}.",
+                            f"Destination {project.rel(script_destination)} already exists and is not {target}'s "
+                            f"binding for {root!r}.",
                         )
                     )
                     continue
@@ -2301,14 +2309,14 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                     "move",
                     baseline_source=baseline_source,
                     old_script_path=project.rel(source_binding.abs_path),
-                    new_script_path=project.rel(dst_abs),
+                    new_script_path=project.rel(script_destination),
                     old_sha256=source_digest,
                     new_sha256=source_digest,
                     target_before_script=target_state,
                     before_target_state=target_state,
                     after_target_state={
                         "owner": target,
-                        "path": project.rel(dst_abs),
+                        "path": project.rel(script_destination),
                         "sha256": source_digest,
                     },
                 )
@@ -2318,11 +2326,11 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
         plan.shared_touched_note = True
 
     # --- 2. Apply config moves to VirtualFS (first, so rule config-dep check sees them) ---
-    cfg_moves = [unit for unit in plan.moves if unit.selector.kind == "config"]
-    if cfg_moves:
+    config_moves = [unit for unit in plan.moves if unit.selector.kind == "config"]
+    if config_moves:
         new_target_config = copy.deepcopy(target_config)
         new_source_config = copy.deepcopy(source_config)
-        for unit in cfg_moves:
+        for unit in config_moves:
             assert unit.config_path is not None
             _set_path(new_target_config, unit.config_path, unit.source_value)
             _delete_and_prune(new_source_config, unit.config_path, pre_existing_empty)
@@ -2541,19 +2549,19 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
             root = unit.canonical_key
             source_binding = source_manifest[root]
             data = scripts.read_binding_bytes(project, source_binding)
-            src_stat = scripts.file_stat(source_binding.abs_path)
+            source_file_stat = scripts.file_stat(source_binding.abs_path)
             fname = Path(source_binding.rel_path).name
-            dst_rel_in_dir = f"{root}/{fname}"
-            dst_abs = project.scripts_dir(target) / dst_rel_in_dir
-            _record_hash(hashes, dst_abs)
+            script_relative_path = f"{root}/{fname}"
+            script_destination = project.scripts_dir(target) / script_relative_path
+            _record_hash(hashes, script_destination)
             _record_hash(hashes, source_binding.abs_path)
-            if root in target_manifest and target_manifest[root].abs_path != dst_abs:
-                old_t_abs = target_manifest[root].abs_path
-                _record_hash(hashes, old_t_abs)
-                proposed_files.delete(old_t_abs)
-            proposed_files.write_bytes(dst_abs, data, **src_stat)
+            if root in target_manifest and target_manifest[root].abs_path != script_destination:
+                replaced_script_path = target_manifest[root].abs_path
+                _record_hash(hashes, replaced_script_path)
+                proposed_files.delete(replaced_script_path)
+            proposed_files.write_bytes(script_destination, data, **source_file_stat)
             target_entries[root] = {
-                "path": dst_rel_in_dir,
+                "path": script_relative_path,
                 "source_owner": source,
                 "source_path": project.rel(source_binding.abs_path),
                 "base_sha256": unit.new_sha256,
@@ -2634,11 +2642,11 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
                 )
 
     # Check source retains all unselected config values.
-    moved_cfg_paths = {
+    moved_config_paths = {
         unit.config_path for unit in plan.moves if unit.selector.kind == "config" and unit.config_path
     }
     for path, source_value in _leaf_map(resolved_source.config).items():
-        if path in moved_cfg_paths:
+        if path in moved_config_paths:
             continue
         if not yamlio.values_equal(get_path(source_after.config, path, MISSING), source_value):
             plan.blocked.append(
@@ -2888,8 +2896,8 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
         if in_target and not in_source and name != target:
             for unit in plan.moves:
                 if unit.selector.kind == "config" and unit.config_path:
-                    orig = after_resolved.origins.get(unit.config_path)
-                    if orig and orig != f"analysis:{target}":
+                    effective_origin = after_resolved.origins.get(unit.config_path)
+                    if effective_origin and effective_origin != f"analysis:{target}":
                         overridden_items.append(unit.canonical_key)
                 elif unit.selector.kind == "rule" and unit.rule_kind == "override":
                     if after_override_plan.newest(unit.canonical_key) != unit.new_name:
@@ -2929,8 +2937,8 @@ def make_selective_plan(project: Project, request: SelectiveRequest) -> Selectiv
         )
 
     # --- 7. Retained private items in source & diffs --------------------------------------
-    after_own_cfg = loader(project, source)
-    for leaf_path, _v in _leaves(after_own_cfg.data):
+    source_file_after = loader(project, source)
+    for leaf_path, _v in _leaves(source_file_after.data):
         plan.retained_private.append(pointer(leaf_path))
     for root, versions in sorted(source_plan_after.versions.items()):
         for version in versions:
@@ -3069,10 +3077,11 @@ def render_selective(project: Project, plan: SelectivePlan, *, preview: bool = T
                 lines.append(f"  [blocked] rule {unit.canonical_key}: {unit.reason}")
         elif unit.selector.kind == "script":
             if unit.status == "move":
-                tb = unit.target_before_script or {}
+                target_script_before = unit.target_before_script or {}
                 lines.append(
-                    f"  [move] script {unit.canonical_key}: {tb.get('owner', '?')} "
-                    f"({(tb.get('sha256') or '?')[:12]}) -> {target} ({(unit.new_sha256 or '?')[:12]}); "
+                    f"  [move] script {unit.canonical_key}: {target_script_before.get('owner', '?')} "
+                    f"({(target_script_before.get('sha256') or '?')[:12]}) -> {target} "
+                    f"({(unit.new_sha256 or '?')[:12]}); "
                     f"baseline {unit.baseline_source}"
                 )
             elif unit.status == "redundant":
