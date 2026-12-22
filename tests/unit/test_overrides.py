@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from snakemolt.overrides import analyze
+from snakemolt.overrides import OverridePlan, Version, analyze
 from snakemolt.scan import scan_text
 
 
@@ -260,3 +260,21 @@ def test_block_text_nested_if_with_col0_string_and_outer_dedent():
     blue_block = block_text(rule_template.format(color="blue"), 3)
     assert "echo red" in red_block and 'label = "case"' not in red_block
     assert fingerprint(red_block) != fingerprint(blue_block)
+
+
+def test_settings_follow_what_each_override_extends(tmp_path):
+    rules_file = tmp_path / "rules.smk"
+    versions = [
+        Version("r_a", "a", rules_file, 1, extends="r"),
+        Version("r_b", "b", rules_file, 1, extends="r_a"),
+        Version("r_c", "c", rules_file, 1, extends="r", supersedes="r_b"),
+    ]
+    override_plan = OverridePlan(versions={"r": versions})
+    for settings, expected in [
+        ({"r": 4}, {"r": 4, "r_a": 4, "r_b": 4, "r_c": 4}),
+        ({"r_a": 2}, {"r_a": 2, "r_b": 2}),  # c replaces b's version without building on it
+        ({"r": 4, "r_a": 2}, {"r": 4, "r_a": 2, "r_b": 2, "r_c": 4}),
+        ({"other": 1}, {"other": 1}),
+    ]:
+        override_plan.pass_on_settings(settings)
+        assert settings == expected

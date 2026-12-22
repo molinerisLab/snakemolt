@@ -11,12 +11,14 @@
 
 Try a stricter threshold, another aligner or a subset of the samples without copying the project. Snakemolt keeps every variant in one Git repository:
 
-- **One shared workflow.** Every analysis runs the same rules, so a direct edit to shared files under `workflow/` or `config/defaults.yaml` reaches all of them.
+- **One shared workflow per checkout.** Analyses in the same checkout share base rules, so a direct edit to shared files under `workflow/` or `config/defaults.yaml` reaches all of them.
 - **One small config file per analysis**, holding only what differs from its parent. `snakemolt show-config` prints the full configuration and where each value comes from.
 - **Analyses form a tree.** A child follows its parent's settings until you change them, can override a shared rule (`snakemolt override <A> <rule>`), or can copy a rule's script privately (`snakemolt override <A> <rule> --script`) without touching other analyses or shared files.
-- **Selective or full promotion.** Promote a single reviewed correction (`--config`, `--rule`, or `--script`) back to any strict live ancestor (`--to`) while keeping the source live and unselected experiments private, or run `snakemolt promote <child>` without selectors to move all changes into the immediate parent and freeze the child.
+- **Selective or full promotion.** Send a single reviewed setting (`--config`) back to any strict live ancestor (`--to`) while the child stays live and its other changes stay private, or run `snakemolt promote <child>` without selectors to move all changes, including rules and private scripts, into the immediate parent and freeze the child.
 - **Freeze** an analysis when its results go into a figure: it keeps its full configuration, inherited rule overrides, and materialized copies of inherited private scripts, and stops following its parent.
 - **Executed runs leave a record** (unless `--no-hooks` is passed): the configuration used, the Git commit, the software versions, and which rule wrote each output.
+- **[Isolated variants](docs/tutorial/09-restore.md#derive-an-isolated-variant)** use their own branch. Run `snakemolt derive base trial --worktree --copy` to edit the entire workflow independently and keep the trial’s results in the primary project.
+- **[Git worktrees](docs/tutorial/09-restore.md#try-a-change-in-a-git-worktree)** let you test a workflow change in a separate checkout. Share the Conda cache and use `derive --from` or `restore --from` with a reuse mode to bring over verified results.
 - **Plain Snakemake underneath.** Each analysis has its own working directory under `results/`, where `snakemake` works as usual.
 
 ## A quick look

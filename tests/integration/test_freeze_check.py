@@ -145,7 +145,7 @@ def test_freeze_fault_rolls_back(example, point):
     assert transaction_state(project) == ("", [], [])
 
 
-@pytest.mark.parametrize("point", FREEZE_FAULT_POINTS)
+@pytest.mark.parametrize("point", [point for point in FREEZE_FAULT_POINTS if point != "before-move"])
 def test_freeze_crash_is_recovered(example, point):
     project = example
     create_parent_and_child(project)
@@ -165,6 +165,19 @@ def test_freeze_crash_is_recovered(example, point):
     ]
 
 
+def test_freeze_crash_after_the_last_write_is_finished(example):
+    project = example
+    create_parent_and_child(project)
+    project.snakemolt(
+        "freeze", "kid", check=False, extra_env={"SNAKEMOLT_FAULT_AT": "before-move", "SNAKEMOLT_FAULT_MODE": "crash"}
+    )
+    project.commit()  # the files looked complete, so the user committed them
+    recovery = project.snakemolt("restore")
+    assert "finished the interrupted operation 'freeze kid'" in recovery.stderr
+    assert yamlio.load(project.root / "config/kid.yaml")["frozen_from"] == "par"
+    assert transaction_state(project) == ("", [], [])
+
+
 def test_freeze_fault_after_done_keeps_change(example):
     project = example
     create_parent_and_child(project)
@@ -174,22 +187,63 @@ def test_freeze_fault_after_done_keeps_change(example):
     assert transaction_state(project)[1:] == ([], [])
 
 
-def test_derive_crash_is_recovered(example):
+@pytest.mark.parametrize("point", ["before-move", "after-move:b"])
+def test_derive_crash_after_the_last_write_keeps_the_child(example, point):
     project = example
     project.snakemolt("new", "a")
     project.commit()
     command_result = project.snakemolt(
+        "derive", "a", "b", check=False, extra_env={"SNAKEMOLT_FAULT_AT": point, "SNAKEMOLT_FAULT_MODE": "crash"}
+    )
+    assert command_result.returncode == 99
+    # The command never reported success, so the state must be visible and 'run' must not build on it.
+    pending = "'derive a b' was interrupted"
+    assert pending in project.snakemolt("tree").stderr
+    check_result = project.snakemolt("check", check=False)
+    assert check_result.returncode == 1 and pending in check_result.stdout
+    run_result = project.snakemolt("run", "b", "-c1", check=False)
+    assert run_result.returncode == 2 and pending in run_result.stderr
+    # Plain snakemake does not see the journal: what it builds must survive the recovery.
+    if point == "after-move:b":
+        project.snakemake("b")
+    project.append("config/b.yaml", "# edited after the crash\n")
+    project.commit()
+    recovery = project.snakemolt("new", "c")
+    assert "finished the interrupted operation 'derive a b'" in recovery.stderr
+    assert project.git("status", "--porcelain").strip() == "?? config/c.yaml"
+    assert (project.root / "results/b/workflow").is_symlink()
+    if point == "after-move:b":
+        assert (project.root / "results/b/results/stats/top_words.tsv").is_file()
+    assert transaction_state(project)[1:] == ([], [])
+    assert "interrupted" not in project.snakemolt("tree").stderr
+    project.snakemolt("run", "b", "-c1")
+
+
+def test_derive_crash_while_writing_is_rolled_back(example):
+    project = example
+    project.snakemolt("new", "a")
+    project.commit()
+    project.snakemolt(
         "derive",
         "a",
         "b",
         check=False,
-        extra_env={"SNAKEMOLT_FAULT_AT": "after-move:b", "SNAKEMOLT_FAULT_MODE": "crash"},
+        extra_env={"SNAKEMOLT_FAULT_AT": "after-write:config/b.yaml", "SNAKEMOLT_FAULT_MODE": "crash"},
     )
-    assert command_result.returncode == 99
-    assert (project.root / "results/b").exists()
-    project.snakemolt("new", "c")  # any lifecycle command recovers first
+    recovery = project.snakemolt("new", "c")
+    assert "rolled back the unfinished operation 'derive a b'" in recovery.stderr
     assert not (project.root / "results/b").exists() and not (project.root / "config/b.yaml").exists()
-    assert (project.root / "results/c").is_dir()
+
+
+def test_journal_of_a_running_command_is_not_reported(example):
+    import fcntl
+
+    project = example
+    project.write(".snakemolt/journal/abcd/plan.json", '{"operation": "derive a b", "state": "applying"}')
+    with open(project.root / ".snakemolt/lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert "interrupted" not in project.snakemolt("tree").stderr
+    assert "interrupted" in project.snakemolt("tree").stderr
 
 
 # --- check -----------------------------------------------------------------------------

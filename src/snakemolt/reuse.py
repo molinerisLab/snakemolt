@@ -33,7 +33,7 @@ from pathlib import Path
 from . import gitutil, runs
 from .errors import SnakemoltError
 from .project import Project
-from .txn import running_analyses
+from .txn import require_no_run
 
 METHODS = ("reflink", "copy", "hardlink")
 ENTRY_POINTS = {"workflow", "config.yaml", "modifications.smk"}
@@ -220,9 +220,7 @@ def require_source(project: Project, parent: str, source_project: Project | None
             if main_worktree and Project(main_worktree).workdir(parent).is_dir():
                 hint = f" To reuse the main checkout's results, add --from {shlex.quote(str(main_worktree))}."
         raise SnakemoltError(f"{label} does not exist, so there are no results to reuse." + hint)
-    if running_analyses(source, [parent]):
-        raise SnakemoltError(f"Snakemake holds a lock in {label}. If no run is active, "
-                             "run 'snakemake --unlock' in that directory, then retry.")
+    require_no_run(source_workdir, label)
     pending = runs.incomplete_outputs(source_workdir)
     if pending:
         listing = "\n".join(f"  {output_path}" for output_path in pending[:10]) + (

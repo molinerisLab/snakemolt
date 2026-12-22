@@ -21,32 +21,6 @@ def create_analysis_chain(project, *names):
         project.commit(f"derive {child}")
 
 
-def test_script_move_blocks_when_script_reads_key_absent_from_target(example):
-    project = example
-    # An optional project setting: absent from the defaults, so only analyses that set it have it.
-    schema_text = project.read("workflow/schemas/config.schema.yaml")
-    project.write(
-        "workflow/schemas/config.schema.yaml",
-        schema_text.replace("properties:\n", "properties:\n  extra_label:\n    type: string\n", 1),
-    )
-    project.commit("optional setting")
-    create_analysis_chain(project, "A", "B", "C")
-    project.append("config/C.yaml", "extra_label: C-only\n")
-    project.snakemolt("override", "C", "stats_top_words", "--script")
-    c_script = "workflow/analysis_scripts/C/stats_top_words/top_words.py"
-    project.write(c_script, 'open(snakemake.output.top, "w").write(snakemake.config["extra_label"] + "\\n")\n')
-    project.commit("C script reads extra_label")
-
-    command_result = project.snakemolt("promote", "C", "--script", "stats_top_words", "--preview", check=False)
-    assert command_result.returncode == 2
-    assert "/extra_label" in command_result.stdout and "--config" in command_result.stdout
-    # Selecting the key together lets it through.
-    successful_promotion = project.snakemolt(
-        "promote", "C", "--script", "stats_top_words", "--config", "/extra_label", "--preview"
-    )
-    assert successful_promotion.returncode == 0
-
-
 def test_selective_promotion_refuses_uncommitted_edits_of_affected_analyses(example):
     project = example
     create_analysis_chain(project, "A", "B", "C")

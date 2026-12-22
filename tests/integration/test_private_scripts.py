@@ -9,7 +9,7 @@ import pytest
 
 from snakemolt import yamlio
 
-from .conftest import WorkflowProject, build_reference_tree, hash_files
+from .conftest import build_reference_tree
 
 pytestmark = pytest.mark.integration
 
@@ -27,7 +27,7 @@ def directory_hashes(root) -> dict[str, str]:
     return file_hashes
 
 
-def test_t10_private_script_lifecycle_and_selective_promotion(example):
+def test_t10_private_script_lifecycle(example):
     project = build_reference_tree(example, c_child=True)
     shared_orig = project.read(SHARED_SCRIPT)
 
@@ -54,62 +54,15 @@ def test_t10_private_script_lifecycle_and_selective_promotion(example):
     project.write(c_script, 'open(snakemake.output.top, "w").write(f"C_FIX:{snakemake.params.n}\\n")\n')
     project.commit("C private script fix")
 
-    # Intervening B binding blocks C -> A promotion.
-    masked_promotion = project.snakemolt("promote", "C", "--to", "A", "--script", "stats_top_words", check=False)
-    assert (
-        masked_promotion.returncode == 2
-        and "B" in masked_promotion.stderr
-        and "masked" in masked_promotion.stderr.lower()
-    )
-
-    # Promote C -> B succeeds (note: B has not changed since C copied? Wait: C was derived before B added its script!).
-    # So C's derivation baseline for B had shared script, whereas B now has B's private script -> conflict detected!
-    conflict_result = project.snakemolt("promote", "C", "--to", "B", "--script", "stats_top_words", check=False)
-    assert conflict_result.returncode == 2 and "Conflict" in conflict_result.stderr
-
-    # Now derive C2 AFTER B's private script (clean baseline!), copy and fix script, promote C2 -> B.
-    project.snakemolt("derive", "B", "C2")
-    project.commit("derive C2")
-    project.snakemolt("derive", "C2", "H2")
-    project.commit("derive C2 -> H2 after B script")
-    project.snakemolt("override", "C2", "stats_top_words", "--script")
-    c2_script = "workflow/analysis_scripts/C2/stats_top_words/top_words.py"
-    c2_body = 'open(snakemake.output.top, "w").write(f"C2_FIX:{snakemake.params.n}\\n")\n'
-    project.write(c2_script, c2_body)
-    project.commit("C2 private script fix")
-
-    promotion_output = project.snakemolt("promote", "C2", "--to", "B", "--script", "stats_top_words").stdout
-    assert "Selectively promoted 1 item(s) from C2 into B" in promotion_output
-    assert project.read(b_script) == c2_body
-    assert not (project.root / "workflow/analysis_scripts/C2").exists()
-    assert project.read(SHARED_SCRIPT) == shared_orig
-    assert yamlio.load(project.root / "config/C2.yaml")["parent"] == "B"
-    project.commit("promote C2 script -> B")
-    assert project.snakemolt("check").returncode == 0
-
-    for name in ("A", "B", "D", "E", "C2", "H2"):
+    # Each analysis runs the nearest script on its chain; the shared one stays as it was.
+    for name in ("A", "B", "C", "D", "H"):
         project.snakemake(name)
-    assert project.read(f"results/B/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
-    assert project.read(f"results/D/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
-    assert project.read(f"results/C2/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
-    assert project.read(f"results/H2/{TOP_WORDS_OUTPUT}") == "C2_FIX:5\n"
+    assert project.read(f"results/B/{TOP_WORDS_OUTPUT}") == "B:5\n"
+    assert project.read(f"results/D/{TOP_WORDS_OUTPUT}") == "B:5\n"
+    assert project.read(f"results/C/{TOP_WORDS_OUTPUT}") == "C_FIX:5\n"
+    assert project.read(f"results/H/{TOP_WORDS_OUTPUT}") == "C_FIX:5\n"
     assert project.read(f"results/A/{TOP_WORDS_OUTPUT}").startswith("word\tcount\n")
-    assert project.read(f"results/E/{TOP_WORDS_OUTPUT}") == project.read(f"results/A/{TOP_WORDS_OUTPUT}")
-
-    # Promoting E's script to root A never modifies the shared module script!
-    project.snakemolt("override", "E", "stats_top_words", "--script")
-    e_script = "workflow/analysis_scripts/E/stats_top_words/top_words.py"
-    project.write(e_script, 'open(snakemake.output.top, "w").write("ROOT_FIX\\n")\n')
-    project.commit("E script")
-    project.snakemolt("promote", "E", "--to", "A", "--script", "stats_top_words")
     assert project.read(SHARED_SCRIPT) == shared_orig
-    assert (project.root / "workflow/analysis_scripts/A/stats_top_words/top_words.py").is_file()
-    assert not (project.root / "workflow/analysis_scripts/E").exists()
-    project.commit("promote E script -> A")
-    project.snakemake("A")
-    project.snakemake("X")
-    assert project.read(f"results/A/{TOP_WORDS_OUTPUT}") == "ROOT_FIX\n"
-    assert project.read(f"results/X/{TOP_WORDS_OUTPUT}").startswith("word\tcount\n")  # independent root unaffected!
 
 
 def test_t11_freeze_materializes_inherited_script_and_delete_safety(example):

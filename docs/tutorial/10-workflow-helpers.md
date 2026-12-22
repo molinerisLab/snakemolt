@@ -63,6 +63,12 @@ git add workflow/Snakefile docs/reference
 git commit -qm "Check sample files and record their paths"
 ```
 
+## Act when a run starts or ends
+
+Snakemake's `onstart:`, `onsuccess:` and `onerror:` work as usual, for example to send a message when a long run ends. Write them in `workflow/Snakefile` or a shared rule file. They apply to every analysis, and `config` holds the settings of the one that is running. A rule file of a single analysis cannot define them.
+
+Snakemolt still records each run. Your `onstart:` runs before the record is opened, so a run that it stops leaves no record. The record is complete before your `onsuccess:` or `onerror:` runs.
+
 ## Request a second target for one analysis
 
 Derive a child of `base` and call it `single`. Its sample list will contain only `s1`.

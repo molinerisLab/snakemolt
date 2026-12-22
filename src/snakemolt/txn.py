@@ -2,14 +2,15 @@
 
     with Transaction(project, "derive airway airway_x") as tx:
         tx.require_clean([...])          # Git: files read or written have no uncommitted changes
-        tx.require_not_running([...])    # no Snakemake lock in these analyses
+        tx.require_not_running([...])    # no Snakemake run in these analyses
         tx.write(path, text)             # applied only when the block ends without error
         stage = tx.stage_workdir("airway_x")   # build the new working directory here
     # success: files written, stage renamed into results/, journal removed
     # failure: backups restored, created files and stage removed
 
-A crash leaves the journal in ``.snakemolt/journal/``; the next lifecycle command rolls it back
-before doing anything else. ``SNAKEMOLT_FAULT_AT=<point>`` injects a failure for tests
+A crash leaves the journal in ``.snakemolt/journal/``; the next lifecycle command recovers it before
+doing anything else: it finishes an operation whose tracked files were all written (the user may have
+built on them since) and rolls back any other. ``SNAKEMOLT_FAULT_AT=<point>`` injects a failure for tests
 (``SNAKEMOLT_FAULT_MODE=crash`` exits without rolling back, like a killed process).
 """
 
@@ -24,7 +25,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import gitutil
+from . import gitutil, runs
 from .errors import SnakemoltError
 from .project import Project
 
@@ -62,13 +63,21 @@ def rmtree(path: Path) -> None:
         shutil.rmtree(path, onerror=retry)
 
 
-def running_analyses(project: Project, names) -> list[str]:
-    busy = []
-    for analysis_name in names:
-        locks = project.workdir(analysis_name) / ".snakemake" / "locks"
-        if locks.is_dir() and any(locks.iterdir()):
-            busy.append(analysis_name)
-    return busy
+def require_no_run(workdir: Path, label: str) -> None:
+    """Refuse to go on while Snakemake is running in ``workdir``, shown to the user as ``label``."""
+    locks = workdir / ".snakemake" / "locks"
+    if locks.is_dir() and any(locks.iterdir()):
+        raise SnakemoltError(
+            f"Snakemake holds a lock in {label}: a run is in progress or was killed. If no run is active, "
+            "run 'snakemake --unlock' in that directory, then retry."
+        )
+    run_record = runs.live_run_without_lock(workdir)
+    if run_record is not None:
+        raise SnakemoltError(
+            f"A run with --nolock is in progress in {label} (process {run_record['pid']}, record "
+            f"{runs.RUNS_DIR}/{run_record['id']}.yaml). Wait for it to end, then retry. If that process is not "
+            "Snakemake, the run was killed: delete the record, then retry."
+        )
 
 
 def file_digest(path: Path) -> str | None:
@@ -117,10 +126,8 @@ class Transaction:
         except BlockingIOError:
             self._lock_fd.close()
             raise SnakemoltError("Another snakemolt command is running in this project.") from None
-        for operation in recover(self.project):
-            import sys
-
-            print(f"snakemolt: rolled back the unfinished operation '{operation}'.", file=sys.stderr)
+        for message in recover(self.project):
+            print(f"snakemolt: {message}", file=sys.stderr)
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -175,14 +182,8 @@ class Transaction:
             )
 
     def require_not_running(self, names) -> None:
-        busy = running_analyses(self.project, names)
-        if busy:
-            raise SnakemoltError(
-                "Snakemake holds a lock in "
-                + ", ".join(f"results/{analysis_name}" for analysis_name in busy)
-                + ": a run is in progress or was killed. If no run is active, run "
-                "'snakemake --unlock' in that directory, then retry."
-            )
+        for analysis_name in names:
+            require_no_run(self.project.workdir(analysis_name), f"results/{analysis_name}")
 
     # --- planned changes --------------------------------------------------------------
     def write(self, path: Path, text: str | bytes, *, mode: int | None = None,
@@ -351,6 +352,8 @@ class Transaction:
                 if current_dir == stop:
                     break
                 current_dir = current_dir.parent
+        if not self.trash:  # removing a working directory stays undoable until it is done
+            self._write_journal("moving", plan)
         fault("before-move")
         for original_path, trash in self.trash:
             os.rename(original_path, trash)
@@ -372,14 +375,26 @@ class Transaction:
                 rmtree(stage)
 
 
+def finish(project: Project, journal: Path) -> None:
+    """Complete an operation whose tracked files were all written: remaining moves and cleanup."""
+    root = project.root
+    plan = json.loads((journal / "plan.json").read_text())
+    for stage, final in plan.get("stages", []):
+        stage_path, final_path = root / stage, root / final
+        if stage_path.exists() and not os.path.lexists(final_path):
+            os.rename(stage_path, final_path)
+        rmtree(stage_path)
+    for _original_rel, trash in plan.get("trash", []):
+        rmtree(root / trash)
+    shutil.rmtree(journal, ignore_errors=True)
+
+
 def rollback(project: Project, journal: Path) -> None:
     root = project.root
     plan = json.loads((journal / "plan.json").read_text())
     state = plan.get("state")
     if state == "done":  # everything applied; only cleanup was missing
-        for _original_rel, trash in plan.get("trash", []):
-            rmtree(root / trash)
-        shutil.rmtree(journal, ignore_errors=True)
+        finish(project, journal)
         return
     if state in ("staging", "preparing"):
         # No tracked files or final working directories have been modified yet; never touch
@@ -430,15 +445,42 @@ def rollback(project: Project, journal: Path) -> None:
 
 
 def recover(project: Project) -> list[str]:
-    """Roll back operations left unfinished by a crash. Returns their descriptions."""
+    """Finish or roll back operations interrupted by a crash. Returns a message for each.
+
+    From state ``moving`` on, the project looks complete and the user may have committed or run the
+    new analysis, so undoing the operation could delete their work.
+    """
     journal_root = project.state_dir / "journal"
     done = []
     if journal_root.is_dir():
         for journal in sorted(journal_root.iterdir()):
             if (journal / "plan.json").is_file():
-                operation = json.loads((journal / "plan.json").read_text()).get("operation", "?")
-                rollback(project, journal)
-                done.append(operation)
+                plan = json.loads((journal / "plan.json").read_text())
+                operation = plan.get("operation", "?")
+                if plan.get("state") in ("moving", "done"):
+                    finish(project, journal)
+                    done.append(f"finished the interrupted operation '{operation}'.")
+                else:
+                    rollback(project, journal)
+                    done.append(f"rolled back the unfinished operation '{operation}'.")
             else:
                 shutil.rmtree(journal, ignore_errors=True)
     return done
+
+
+def interrupted_operations(project: Project) -> list[str]:
+    """Messages for journals left by a crash; empty while the command that owns them still runs."""
+    plans = sorted((project.state_dir / "journal").glob("*/plan.json"))
+    if not plans:
+        return []
+    with open(project.state_dir / "lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        return [
+            f"'{json.loads(plan.read_text()).get('operation', '?')}' was interrupted before it completed. "
+            "Run 'snakemolt restore' to recover it."
+            for plan in plans
+            if plan.is_file()
+        ]

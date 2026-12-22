@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .errors import SnakemoltError
 from .project import Project
+from .txn import interrupted_operations
 
 
 def _find_project(args) -> Project:
@@ -152,6 +153,9 @@ def cmd_run(args):
     workdir = project.workdir(args.analysis)
     if not project.exists(args.analysis):
         raise SnakemoltError(f"Analysis {args.analysis!r} does not exist.")
+    interrupted = interrupted_operations(project)
+    if interrupted:
+        raise SnakemoltError("\n".join(interrupted))
     if not workdir.is_dir():
         raise SnakemoltError(f"results/{args.analysis} does not exist (a clone has no results/): "
                              f"create it with 'snakemolt restore {args.analysis}'.")
@@ -179,7 +183,10 @@ def cmd_show_config(args):
 def cmd_tree(args):
     from .inspection import tree
 
-    sys.stdout.write(tree(_find_project(args)))
+    project = _find_project(args)
+    for message in interrupted_operations(project):
+        print(f"snakemolt: {message}", file=sys.stderr)
+    sys.stdout.write(tree(project))
 
 
 def cmd_freeze(args):
@@ -193,26 +200,19 @@ def cmd_promote(args):
     from .promote import promote
 
     project = _find_project(args)
-    has_selectors = bool(args.config or args.rule or args.script)
-    if args.to is not None and not has_selectors:
+    if args.to is not None and not args.config:
         raise SnakemoltError(
-            "--to requires at least one selector (--config, --rule, or --script). "
+            "--to requires at least one --config selector. "
             "Refusing to run full promotion with --to; omit --to for full promotion into the immediate parent."
         )
-    if has_selectors:
+    if args.config:
         if args.accept_conflicts:
             raise SnakemoltError(
                 "--accept-conflicts is not supported in selective promotion mode; resolve conflicts explicitly."
             )
         from .selective import build_request, promote_selective
 
-        promotion_request = build_request(
-            args.analysis,
-            target=args.to,
-            configs=args.config or (),
-            rules=args.rule or (),
-            scripts=args.script or (),
-        )
+        promotion_request = build_request(args.analysis, target=args.to, configs=args.config)
         outcome, exit_code = promote_selective(project, promotion_request, apply=not args.preview)
         _print_outcome(project, outcome)
         return exit_code
@@ -379,13 +379,12 @@ def parser() -> argparse.ArgumentParser:
 
     command = commands.add_parser(
         "promote",
-        help="promote changes into an ancestor (full: immediate parent and freezes child; selective: --config/--rule/--script keeps source live)",
+        help="promote changes into an ancestor (full: immediate parent and freezes child; selective: --config keeps source live)",
         description=(
             "Without selectors, performs FULL promotion into the immediate parent and freezes the child.\n"
-            "With one or more of --config, --rule, or --script, performs SELECTIVE promotion into --to\n"
-            "(default: immediate parent) while keeping the source live and leaving unselected experiments\n"
-            "private. Direct edits to workflow/ shared files and config/defaults.yaml remain project-wide;\n"
-            "promotion never modifies shared files, run records, or outputs."
+            "With one or more --config selectors, moves only those settings into --to (default: immediate\n"
+            "parent) while keeping the source live and everything else private. Rules and scripts move\n"
+            "only with full promotion. Promotion never modifies shared files, run records, or outputs."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -400,18 +399,6 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         metavar="POINTER",
         help="select one owned config value by JSON Pointer (repeatable; scalar, null, or whole list)",
-    )
-    command.add_argument(
-        "--rule",
-        action="append",
-        metavar="RULE",
-        help="select one whole owned rule override (canonical root) or added rule (repeatable)",
-    )
-    command.add_argument(
-        "--script",
-        action="append",
-        metavar="RULE",
-        help="select one owned private managed script by canonical rule name (repeatable)",
     )
     command.add_argument(
         "--preview",

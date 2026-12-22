@@ -979,3 +979,105 @@ use rule up_static as up_static_kid with:
     project.snakemake("kid", "results/read.txt", "results/path.txt")
     assert project.read("results/kid/results/read.txt").splitlines() == ["7", "7"]
     assert project.read("results/kid/results/path.txt").strip() == "results/changed.txt"
+
+
+def planned_job(command_result, rule):
+    """The dry-run entry of one job of a rule, as printed by Snakemake."""
+    output = command_result.stdout + command_result.stderr
+    return output.split(f"rule {rule}:\n", 1)[1].split("Shell command:", 1)[0]
+
+
+def override_count_words_twice(project):
+    """par overrides count_words, kid extends par's version."""
+    project.snakemolt("new", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.commit()
+    for name in ("par", "kid"):
+        project.snakemolt("override", name, "count_words")
+        project.append(f"workflow/rules/{name}.smk", "    params:\n        min_length=2\n")
+        project.commit()
+
+
+def test_threads_and_resources_of_a_rule_apply_to_its_overrides(example):
+    project = example
+    override_count_words_twice(project)
+    project.snakemolt("override", "kid", "stats_top_words")
+    project.append("workflow/rules/kid.smk", "    params:\n        n=1\n    threads: 2\n")
+    project.commit()
+    # the profile every analysis uses, as on a cluster
+    project.append(
+        "workflow/profiles/default/config.yaml",
+        "set-threads:\n  count_words: 4\n  stats_top_words: 3\n"
+        "set-resources:\n  count_words:\n    mem_mb: 1234\n    runtime: 10\n",
+    )
+    project.commit()
+    for name in ("par", "kid"):
+        job = planned_job(project.snakemake(name, "-n", "-c8"), f"count_words_{name}")
+        assert "threads: 4\n" in job and "mem_mb=1234" in job and "runtime=10" in job
+    # as in Snakemake, the setting also wins over the threads written in the rule
+    assert "threads: 3\n" in planned_job(project.snakemake("kid", "-n", "-c8"), "stats_top_words_kid")
+
+
+def test_settings_of_the_override_win_over_those_of_the_rule(example):
+    project = example
+    override_count_words_twice(project)
+    options = ("-n", "-c8", "--set-threads", "count_words=4", "count_words_par=2")
+    assert "threads: 2\n" in planned_job(project.snakemake("kid", *options), "count_words_kid")
+    job = planned_job(
+        project.snakemake("kid", *options, "count_words_kid=3", "--set-resources", "count_words:mem_mb=1234",
+                          "count_words:runtime=10", "count_words_kid:mem_mb=99"),
+        "count_words_kid",
+    )
+    assert "threads: 3\n" in job and "mem_mb=99" in job and "runtime=10" in job
+
+
+def test_group_of_a_rule_applies_to_its_overrides(example):
+    project = example
+    override_count_words_twice(project)
+
+    def groups(*assignments):
+        command_result = project.snakemake("kid", "-n", "--groups", *assignments)
+        return (command_result.stdout + command_result.stderr).count("Group job counting ")
+
+    assert groups("count_words_kid=counting") == 3  # one per sample
+    assert groups("count_words=counting") == 3
+    assert groups("count_words=counting", "count_words_kid=other") == 0
+
+
+def scheduled_counts(command_result):
+    """How many jobs of each rule a dry run plans."""
+    output = command_result.stdout + command_result.stderr
+    if "Job stats:" not in output:
+        return {}
+    table = output.split("Job stats:\n", 1)[1].split("\n\n", 1)[0].splitlines()[2:]
+    return {rule: int(count) for rule, count in (line.split() for line in table)}
+
+
+def test_batch_of_a_rule_applies_to_its_override(example):
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.commit()
+    project.snakemolt("override", "kid", "merge_counts")
+    project.append("workflow/rules/kid.smk", "    threads: 1\n")
+    project.commit()
+    # a third of the inputs, and nothing beyond the batched rule
+    for name, rule in (("par", "merge_counts"), ("kid", "merge_counts"), ("kid", "merge_counts_kid")):
+        assert scheduled_counts(project.snakemake(name, "-n", "--batch", f"{rule}=1/3")) == {
+            "count_words": 1, "total": 1,
+        }
+    # batch by batch, the last one completes the analysis
+    for batch in (1, 2, 3):
+        project.snakemake("kid", "--batch", f"merge_counts={batch}/3")
+        assert (project.root / "results/kid/results/stats/top_words.tsv").exists() == (batch == 3)
+
+
+def test_ancient_input_of_a_rule_applies_to_its_overrides(example):
+    project = example
+    override_count_words_twice(project)
+    project.snakemake("kid")
+    project.append("data/s1.txt", "more words\n")
+    assert scheduled_counts(project.snakemake("kid", "-n"))["count_words_kid"] == 1
+    assert scheduled_counts(project.snakemake("kid", "-n", "--consider-ancient", "count_words=txt")) == {}

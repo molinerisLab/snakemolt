@@ -68,7 +68,7 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 **Where records go.** Each run writes `.runs/<UTC-timestamp>_<id6>.yaml`. If the tree is dirty, the run also writes `<same>.patch`.
 
 **Handlers.**
-- `snakemolt.setup()` registers `onstart`, `onsuccess` and `onerror` at the **end** of `workflow/Snakefile`, after every include.
+- Snakemake keeps one `onstart`, `onsuccess` and `onerror`. Once the whole Snakefile is loaded, Snakemolt replaces each with one that calls the project's handler and its own. The project's `onstart` goes first, so a run that it stops has no record. At the end the record goes first, so a failing handler cannot leave it open. (Until 2026-12-22 the two silently replaced each other.)
 - The static scanner refuses `onstart:`, `onsuccess:` and `onerror:` inside `workflow/rules/*.smk`. The run stops at load and names the file.
 
 **Which outputs a run wrote.**
@@ -79,7 +79,7 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 
 **Runs that can't be attributed reliably.**
 - `--touch` (`workflow.touch`): the record says `mode: touch`, and touched outputs get writer state **unknown**.
-- `--nolock`: the record says `nolock: true`, and its attributions are flagged as unreliable, because another run could have written in the same time window.
+- `--nolock`: there is no lock to find, so a record with `nolock: true`, outcome `running` and a live process on this host stands in for it (2026-12-22). The record says `nolock: true`, and its attributions are flagged as unreliable, because another run could have written in the same time window.
 
 **Killed runs.** The next `onstart` finds a record with outcome `running` and checks that its run is gone: the record's process id no longer exists on this host, or, for a record written on another machine (or without a process id), no Snakemake lock other than the current run's is held. It then closes the record as `interrupted`, listing as writers the outputs that run had planned and that metadata shows written in its time window, with state **unconfirmed**: a run with `--no-hooks` in that window leaves the same traces, so trace, diff and reuse do not count these writers as evidence.
 
@@ -103,11 +103,11 @@ This file amends the existing design in `~/.opencode/plan/snakemolt-template.md`
 Every lifecycle command runs inside `snakemolt.txn` and follows these steps:
 
 1. **Lock.** Take a `fcntl.flock` on `.snakemolt/lock`. The lock is released automatically if the process dies. `.snakemolt/` is ignored by Git.
-2. **Recover.** If `.snakemolt/journal/` exists, first roll back the unfinished operation, then continue.
+2. **Recover.** If `.snakemolt/journal/` exists, first recover the interrupted operation, then continue. If all its tracked files were written (state `moving`), finish it: the user may have committed or run the result since. Otherwise roll it back. An interrupted `delete --workdir` always rolls back until it is done, which keeps the results. `run`, `check` and `tree` report an interrupted operation without changing it.
 3. **Preconditions.** Name valid, Git clean (item 5), no Snakemake locks (item 6). Nothing has been written yet.
 4. **Prepare.** Compute every new file's content in memory. Write `journal/<id>/plan.json`, listing the paths to create, modify and delete and the working directory to stage. Copy every file to be modified into `journal/<id>/backup/`.
 5. **Stage.** Build any new working directory in `results/.snakemolt-stage-<id>/`. `delete` instead moves the old directory to `results/.snakemolt-trash-<id>/`.
-6. **Apply.** For each tracked file, write `path.tmp` and then `os.replace` it. Rename the staged directory into place.
+6. **Apply.** For each tracked file, write `path.tmp` and then `os.replace` it. Mark `plan.json` as `moving` (not for `delete --workdir`), then rename the staged directory into place.
 7. **Commit.** Mark `plan.json` as done, remove the journal and the trash, and print the suggested Git commit.
 
 **Rollback**, whether after an exception or during recovery at step 2:
@@ -262,3 +262,20 @@ docs/design/     # design.md (merged plan), phase0.md (results), paper-deltas.md
 ## 8. Still open (doesn't block anything)
 - The lab server's filesystem (decides whether reuse works there or needs `--copy`).
 - When to port the RNA-seq application layer from `snake-rna-seq` (step 12, deferred).
+
+## 9. Worktrees and result reuse (2026-12-15)
+
+For manually managed checkouts, Git owns worktree creation, branch management, merging and removal. Snakemolt reads Git's primary checkout to share the default Conda cache after successful lifecycle commands and to suggest a source when local results are missing. It never links user data automatically.
+
+Manual cross-checkout transfers require an explicit `--from DIR` and a transfer mode on `derive` or `restore`. Definitions and tracked lineage stay local. The producing run's records travel with the outputs. A different checkout may have older, different data under identical paths, so reuse verifies external inputs against recorded checksums and omits unverifiable jobs and their dependents. See [hybrid worktrees](hybrid-worktree.md).
+
+
+## Managed variants (2026-12-17)
+
+Explicit `derive --worktree` creates a branch and a sibling checkout from a clean source revision. The primary checkout owns persistent results. Each branch retains its own local inheritance tree. No cross-branch synchronization happens during a run. Reuse applies cross-checkout validation even when the checkout paths share a physical results root. See the [implementation plan](worktree-variants-plan.md).
+
+## Selective promotion moves settings only (2026-12-22)
+
+`promote --rule` and `--script` are removed. Moving part of a rule file needs every name the rule uses, and Python gives no reliable static answer: a rule using a constant from `LOW, HIGH = 2, 4` was moved without it, was reported as free of conflicts, and broke both analyses. A setting has no such dependencies, so `promote --config` stays, with `--to`. Rules and private scripts move with full promotion, which transfers the whole rule file, or by hand.
+
+Full promotion compares each setting with the value the child last promoted selectively, if any, instead of the one at derivation. Otherwise the child's own transfer looks like a change made by the parent.

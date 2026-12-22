@@ -1,7 +1,7 @@
 """Run records: one YAML file per run in ``results/<A>/.runs/``.
 
-Handlers are registered last in ``workflow/Snakefile`` (``SM.finalize()``), so plain ``snakemake``
-and ``snakemolt run`` write the same records. No record is written for dry runs, runs with nothing
+``SM.finalize()`` in ``workflow/Snakefile`` arranges for the handlers, so plain ``snakemake`` and
+``snakemolt run`` write the same records. No record is written for dry runs, runs with nothing
 to do (Snakemake returns before ``onstart``) or ``--no-hooks`` runs.
 
 Writer evidence comes from Snakemake's own metadata records (``.snakemake/metadata``): an output
@@ -220,6 +220,32 @@ def load_record(path: Path) -> dict:
     return yamlio.load(path)
 
 
+def process_alive(run_record: dict) -> bool | None:
+    """Whether the process that wrote the record still exists; None if it ran on another machine."""
+    pid = run_record.get("pid")
+    if not isinstance(pid, int) or run_record.get("host") != socket.gethostname():
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # e.g. EPERM: a process we may not signal exists
+        return True
+    return True
+
+
+def live_run_without_lock(workdir: Path) -> dict | None:
+    """The record of a run started with ``--nolock`` on this machine that is still in progress."""
+    for record_path in reversed(list_records(workdir)):
+        # Records can be long, so parse only the few that can match.
+        if "\noutcome: running\n" not in record_path.read_text():
+            continue
+        run_record = load_record(record_path)
+        if run_record.get("nolock") and process_alive(run_record):
+            return run_record
+    return None
+
+
 def _write_run_record(path: Path, data: dict) -> None:
     temporary_path = path.with_suffix(".yaml.tmp")
     temporary_path.write_text(yamlio.dumps(data))
@@ -238,6 +264,16 @@ def _jsonable(value):
     return json.loads(json.dumps(value, default=str))
 
 
+def _in_turn(first, second):
+    """One Snakemake handler that calls two."""
+
+    def handler(log):
+        first(log)
+        second(log)
+
+    return handler
+
+
 class RunRecorder:
     def __init__(self, context):
         self.ctx = context
@@ -247,13 +283,20 @@ class RunRecorder:
 
     # registration ---------------------------------------------------------------------
     def register(self) -> None:
+        """Record this run next to the project's own ``onstart``, ``onsuccess`` and ``onerror``.
+
+        Snakemake keeps one handler of each kind, so each becomes the two in turn. The project's
+        ``onstart`` goes first, because a run that it stops has nothing to record. At the end the
+        record goes first, so that it is complete even if the project's handler fails.
+        """
         workflow = self.workflow
-        execution_settings = getattr(workflow, "execution_settings", None)
-        if getattr(execution_settings, "no_hooks", False):
+        no_hooks = workflow.execution_settings is not None and workflow.execution_settings.no_hooks
+        # the processes Snakemake starts for single jobs always get --no-hooks
+        if no_hooks and workflow.is_main_process and not workflow.dryrun:
             print("Snakemolt: --no-hooks is set; this run will not be recorded in .runs/.", file=sys.stderr)
-        workflow.onstart(self.onstart)
-        workflow.onsuccess(self.onsuccess)
-        workflow.onerror(self.onerror)
+        workflow._onstart = _in_turn(workflow._onstart, self.onstart)
+        workflow._onsuccess = _in_turn(self.onsuccess, workflow._onsuccess)
+        workflow._onerror = _in_turn(self.onerror, workflow._onerror)
 
     # helpers --------------------------------------------------------------------------
     def _workdir(self) -> Path:
@@ -317,16 +360,8 @@ class RunRecorder:
         """A record left 'running' belongs to a live run if its process exists. On another
         machine (a shared filesystem), or for a record without a process id, a lock held by
         another Snakemake run means it may still be running."""
-        pid = run_record.get("pid")
-        if isinstance(pid, int) and run_record.get("host") == socket.gethostname():
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            except OSError:  # e.g. EPERM: a process we may not signal exists
-                return True
-            return True
-        return self._foreign_locks()
+        alive = process_alive(run_record)
+        return self._foreign_locks() if alive is None else alive
 
     def close_interrupted(self) -> None:
         """Close records left 'running' by a killed run.

@@ -138,6 +138,14 @@ Nothing to be done...
 ...
 ```
 
+### Threads and cluster resources
+
+Threads, resources and job groups set by rule name, in `workflow/profiles/default/config.yaml` or with `--set-threads`, `--set-resources` and `--groups`, also apply to every override of that rule. A profile entry for `count_words` therefore covers `count_words_no_stopwords`, and keeps working after a promotion renames the override. As in Snakemake, it wins over `threads:` and `resources:` written in a rule.
+
+To treat one analysis differently, add an entry with the full name of its override. That entry wins, and resources it does not mention still come from `count_words`.
+
+`--batch` and `--consider-ancient` accept the shared rule name in the same way. An input that you name in `--consider-ancient` is matched against the inputs of the override.
+
 ## Override a rule's script privately
 
 The summary rule runs a Python file. To change the text in the table header for this variant, first ask Snakemolt for a private copy. Use the imported rule name you saw in the main Snakefile.

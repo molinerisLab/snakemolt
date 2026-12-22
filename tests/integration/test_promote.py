@@ -341,3 +341,42 @@ def test_promote_preview_shows_blockers_instead_of_crashing_on_freeze_error(exam
     project.commit()
     command_result = project.snakemolt("promote", "kid", "--preview")
     assert "Cannot promote:" in command_result.stdout and "preview: nothing was changed" in command_result.stdout
+
+
+@pytest.mark.parametrize("receiver", ["par", "root"])
+@pytest.mark.parametrize("value", [1, 4])
+def test_full_promotion_compares_with_the_last_selective_promotion(example, receiver, value):
+    """After kid sent min_length 2 up, both going back to 1 and on to 4 are kid's change, not par's."""
+    project = example
+    project.snakemolt("new", "root")
+    project.commit()
+    project.snakemolt("derive", "root", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.append("config/kid.yaml", "count: {min_length: 2}\n")
+    project.commit("kid correction")
+    project.snakemolt("promote", "kid", "--to", receiver, "--config", "/count/min_length")
+    project.append("config/kid.yaml", f"count: {{min_length: {value}}}\nstats: {{top_n: 2}}\n")
+    project.commit("kid changes its mind")
+    promotion_output = project.snakemolt("promote", "kid").stdout
+    assert f"/count/min_length: 2 -> {value}" in promotion_output
+    assert "Not moved" not in promotion_output and "Conflicts" not in promotion_output
+    parent_config = yamlio.load(project.root / "config/par.yaml")
+    assert parent_config["count"] == {"min_length": value} and parent_config["stats"] == {"top_n": 2}
+
+
+def test_full_promotion_still_sees_a_parent_change_after_a_selective_promotion(example):
+    project = example
+    project.snakemolt("new", "par")
+    project.commit()
+    project.snakemolt("derive", "par", "kid")
+    project.append("config/kid.yaml", "count: {min_length: 2}\n")
+    project.commit("kid correction")
+    project.snakemolt("promote", "kid", "--config", "/count/min_length")
+    project.commit("promoted")
+    project.write("config/par.yaml", "count: {min_length: 3}\n")
+    project.append("config/kid.yaml", "count: {min_length: 1}\n")
+    project.commit("both change it")
+    command_result = project.snakemolt("promote", "kid", check=False)
+    assert command_result.returncode == 2
+    assert "/count/min_length: baseline 2, par now 3, kid 1" in command_result.stderr

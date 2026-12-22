@@ -209,23 +209,6 @@ def test_resolve_bindings_nearest_wins_and_stops_at_frozen(make_project):
     assert scripts.resolve_bindings(project, resolve(project, "G")) == {}
 
 
-def test_script_config_paths_python_r_bash():
-    from snakemolt import scripts
-
-    python_source = (
-        b"a = snakemake.config['stats']['extra']\n"
-        b"b = snakemake.config.get('label')\n"
-        b"c = snakemake.config.get('optional', 1)\n"
-        b"d = snakemake.params.n\n"
-    )
-    assert scripts.script_config_paths(python_source, ".py") == [(("stats", "extra"), 1), (("label",), 2)]
-    r_source = b'n <- snakemake@config[["stats"]][["top_n"]]\nm <- snakemake@config$label  # $ignored\n'
-    assert scripts.script_config_paths(r_source, ".R") == [(("stats", "top_n"), 1), (("label",), 2)]
-    shell_source = b"# ${snakemake_config[commented]}\necho ${snakemake_config[label]}\n"
-    assert scripts.script_config_paths(shell_source, ".sh") == [(("label",), 2)]
-    assert scripts.script_config_paths(b"not python (", ".py") == []
-
-
 def test_check_supported_script_uses_original_directory_for_siblings(tmp_path):
     from snakemolt import scripts
 

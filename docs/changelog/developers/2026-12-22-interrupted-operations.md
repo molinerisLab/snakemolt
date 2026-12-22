@@ -1,0 +1,3 @@
+# Recovery finishes operations whose files were all written
+
+A crash between the last tracked write and journal cleanup left the journal in state `applying`, so the next lifecycle command rolled the operation back even if the user had committed and run the new analysis since. That deleted `results/<child>` and the committed definitions. `Transaction` now records state `moving` before the working-directory renames, and `txn.recover` completes operations from that state on. Exceptions within the command still roll back, as do interrupted `delete --workdir` operations. `txn.interrupted_operations` reports journals whose lock is free: `run` refuses, `check` returns an error and `tree` warns.

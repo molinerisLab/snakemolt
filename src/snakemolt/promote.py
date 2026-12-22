@@ -1,7 +1,7 @@
 """``promote C``: move a live child's changes into its live parent; the child then freezes.
 
 Configuration, a three-way comparison per key the child sets, against the parent's effective
-configuration recorded when the child was derived (the baseline):
+value when the child was derived, or the value the child last promoted selectively (the baseline):
 
 * the parent kept the baseline value      -> the child's value moves to the parent;
 * the child's value equals the baseline   -> nothing to move (the parent's value stays);
@@ -22,12 +22,12 @@ from __future__ import annotations
 import copy
 import io
 import os
-import re
 import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import lineage, overrides, schema, scripts, yamlio
+from .baselines import BaselineResolver
 from .errors import SnakemoltError
 from .lifecycle import Outcome, ensure_link, files_read_by, freeze_changes, live_children
 from .naming import check_name
@@ -119,10 +119,7 @@ class Plan:
 # --- planning -----------------------------------------------------------------------------
 
 
-_SUPERSEDES_COMMENT_RE = re.compile(r"^(#:\s*@supersedes\s*:\s*)(\S+)")
-
-
-def _rename(text: str, renames: dict[str, str], *, rename_supersedes: bool = False) -> str:
+def _rename(text: str, renames: dict[str, str]) -> str:
     """Edit rule identifiers at token offsets, leaving literal paths and commands intact."""
     if not renames:
         return text
@@ -142,16 +139,7 @@ def _rename(text: str, renames: dict[str, str], *, rename_supersedes: bool = Fal
             if token.type == tokenize.DEDENT:
                 in_block = False
                 continue
-            if token.type == tokenize.COMMENT:
-                if rename_supersedes:
-                    match = _SUPERSEDES_COMMENT_RE.match(token.string)
-                    if match and match.group(2) in renames:
-                        row, column = token.start
-                        name_start = column + match.start(2)
-                        name_end = column + match.end(2)
-                        edits.append((row - 1, name_start, name_end, renames[match.group(2)]))
-                continue
-            if token.type == tokenize.NL:
+            if token.type in (tokenize.COMMENT, tokenize.NL):
                 continue
             opens_block = False
             if token.type == tokenize.NAME and token.string in renames:
@@ -221,6 +209,7 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
             "'snakemolt derive'."
         )
     plan = Plan(child, parent, derived.get("date"))
+    baselines = BaselineResolver(project, child, parent)
     baseline_config = derived["baseline"]["config"]
 
     resolved_child = resolve(project, child)
@@ -232,7 +221,8 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
 
     # configuration: three-way per leaf the child sets
     for path, value in _leaves(child_file.data):
-        base = get_path(baseline_config, path, MISSING)
+        transferred, _label = baselines.last_transfer("config", pointer(path))
+        base = transferred["value"] if transferred else get_path(baseline_config, path, MISSING)
         now = get_path(resolved_parent.config, path, MISSING)
         key_move = KeyMove(path, base, now, value)
         if yamlio.values_equal(value, now):
@@ -323,12 +313,6 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
     except SnakemoltError as e:
         plan.blocked.append(f"Private script error: {e}")
 
-    from .selective import _BaselineResolver  # imported here: selective imports this module
-
-    # Git at the derivation commit first (also for lineage written before stored evidence).
-    baselines = _BaselineResolver(
-        project, child, parent, [parent, child], child_lineage, lineage.load(project, parent) or {}
-    )
     parent_entries = {
         rule_name: scripts.binding_to_entry(binding) for rule_name, binding in parent_manifest.items()
     }
@@ -384,8 +368,8 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
         if root in parent_manifest:
             plan.blocked.append(
                 f"Both {parent} and {child} define private scripts for {root!r}. "
-                f"Full promotion cannot merge them automatically; use "
-                f"'snakemolt promote {child} --script {root}' or reconcile by hand."
+                f"Merge them by hand into {project.rel(parent_manifest[root].abs_path)}, copy the result over "
+                f"{project.rel(child_binding.abs_path)}, commit, then promote."
             )
             continue
         # Verify parent's script baseline before overwriting.
@@ -598,7 +582,7 @@ def render(project: Project, plan: Plan, accept_conflicts: bool) -> str:
         lines += [f"    {root}: {src} -> {dst}" for root, (src, dst) in sorted(plan.script_moves.items())]
     if plan.kept:
         lines.append(
-            f"  Not moved ({child}'s value is the one {parent} had when {child} was derived; {parent} changed it since):"
+            f"  Not moved ({child}'s value is the one {parent} had when {child} was derived or last promoted it; {parent} changed it since):"
         )
         lines += [
             f"    {key_move.pointer}: {parent} keeps {format_config_value(key_move.parent)} ({child} has "

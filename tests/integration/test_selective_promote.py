@@ -1,4 +1,4 @@
-"""Integration acceptance tests for selective promotion (T03–T09, T12)."""
+"""Integration acceptance tests for selective promotion (T03–T08, T12)."""
 
 import hashlib
 import os
@@ -110,55 +110,33 @@ def test_t03_promote_one_config_key_to_immediate_parent_keeps_source_live(exampl
     assert transaction_state(project) == ("", [], [])
 
 
-def test_t04_promote_rule_and_config_directly_to_root_A(example):
+def test_t04_promote_config_directly_to_root_A(example):
     project = build_reference_tree(example, c_child=True)
-    # E intentionally overrides /count/min_length so it keeps its value.
-    project.append("config/E.yaml", "count:\n  min_length: 9\n")
-    project.commit("E: override min_length")
-
-    project.append(
-        "config/C.yaml", "samples: [s1]\ncount:\n  min_length: 3\nsnakemolt:\n  targets: [results/plot.txt]\n"
-    )
-    project.write(
-        "workflow/rules/C.smk",
-        "#: @module: C\n\n"
-        "#: @summary: Keep top 2 words\n"
-        "use rule stats_top_words as stats_top_words_C with:\n"
-        "    params:\n"
-        "        n=2,\n\n"
-        "#: @summary: C private plot\n"
-        "rule plot_C:\n"
-        '    output: "results/plot.txt"\n'
-        '    shell: "echo plot > {output}"\n',
-    )
+    # E intentionally overrides /stats/top_n so it keeps its value.
+    project.append("config/E.yaml", "stats:\n  top_n: 4\n")
+    project.commit("E: override top_n")
+    project.append("config/C.yaml", "samples: [s1]\nstats:\n  top_n: 2\n")
+    project.snakemolt("override", "C", "count_words")
+    project.append("workflow/rules/C.smk", "    params:\n        min_length=3,\n")
     project.snakemolt("restore")
-    project.commit("C: rule correction, config correction, and private plot")
+    project.commit("C: correction, sample subset and private rule")
 
     untouched = [
         "config/B.yaml", "config/D.yaml", "config/E.yaml", "config/F.yaml",
         "config/G.yaml", "config/X.yaml", "config/defaults.yaml",
-        "config/lineage/B.yaml",
+        "config/lineage/B.yaml", "workflow/rules/C.smk",
     ]
     before_untouched = hash_files(project.root, untouched)
-
-    preview_result = project.snakemolt(
-        "promote", "C", "--to", "A", "--rule", "stats_top_words", "--config", "/count/min_length", "--preview"
-    )
+    args = ("promote", "C", "--to", "A", "--config", "/stats/top_n")
+    preview_result = project.snakemolt(*args, "--preview")
     assert "Selective promotion  C -> A" in preview_result.stdout
-    assert "stats_top_words_C -> stats_top_words_A" in preview_result.stdout
-    assert "Locally overridden" in preview_result.stdout and "E" in preview_result.stdout
-    assert "shared workflow files and config/defaults.yaml are NOT modified" in preview_result.stdout
+    assert "Locally overridden   E (/stats/top_n)" in preview_result.stdout
+    assert "C (now inherits through B)" in preview_result.stdout
+    assert "Keep private in C    /samples, count_words_C" in preview_result.stdout
 
-    project.snakemolt("promote", "C", "--to", "A", "--rule", "stats_top_words", "--config", "/count/min_length")
+    project.snakemolt(*args)
     assert hash_files(project.root, untouched) == before_untouched
-    assert "stats_top_words_A" in project.read("workflow/rules/A.smk")
-    assert "plot" not in project.read("workflow/rules/A.smk")
-    assert "plot_C" in project.read("workflow/rules/C.smk")
-    assert "stats_top_words_C" not in project.read("workflow/rules/C.smk")
-    assert yamlio.load(project.root / "config/C.yaml")["parent"] == "B"
-    assert yamlio.load(project.root / "config/C.yaml")["samples"] == ["s1"]
-    assert yamlio.load(project.root / "config/E.yaml")["count"]["min_length"] == 9
-    assert (project.root / "results/A/modifications.smk").is_symlink()
+    assert yamlio.load(project.root / "config/C.yaml") == {"parent": "B", "samples": ["s1"]}
 
     # Paired, uniquely correlated lineage events; B's lineage untouched.
     source_event = yamlio.load(project.root / "config/lineage/C.yaml")["events"][-1]
@@ -166,40 +144,20 @@ def test_t04_promote_rule_and_config_directly_to_root_A(example):
     assert source_event["type"] == "selective_promote" and root_event["type"] == "selective_promoted_into"
     assert source_event["transfer_id"] == root_event["transfer_id"]
     assert source_event["chain"] == ["A", "B", "C"]
-    project.commit("promote stats_top_words + min_length C -> A")
+    project.commit("promote top_n C -> A")
     assert project.snakemolt("check").returncode == 0
 
-    # Real Snakemake execution confirms A, B, D adopt (header + 2 lines), F/G/X keep default (header + 5 lines),
-    # C retains top 2 AND s1-only AND plot_C, E keeps min_length=9 and top 2 (or 0/1 matching words).
-    for name in ("A", "B", "C", "D", "F", "X"):
+    # Real Snakemake execution (header + top_n lines): A and B adopt, C keeps its result, E, F and X keep theirs.
+    lines = {}
+    for name in ("A", "B", "C", "E", "F", "X"):
         project.snakemake(name)
-    assert len(project.read(f"results/A/{TOP_WORDS_OUTPUT}").splitlines()) == 3
-    assert project.read(f"results/B/{TOP_WORDS_OUTPUT}") == project.read(f"results/A/{TOP_WORDS_OUTPUT}")
-    assert project.read(f"results/D/{TOP_WORDS_OUTPUT}") == project.read(f"results/A/{TOP_WORDS_OUTPUT}")
-    assert len(project.read(f"results/C/{TOP_WORDS_OUTPUT}").splitlines()) == 3
-    assert project.read(f"results/C/{TOP_WORDS_OUTPUT}") != project.read(
-        f"results/A/{TOP_WORDS_OUTPUT}"
-    )  # C still uses [s1]
-    assert (project.root / "results/C/results/plot.txt").read_text() == "plot\n"
-    assert not (project.root / "results/A/results/plot.txt").exists()
-    assert len(project.read(f"results/F/{TOP_WORDS_OUTPUT}").splitlines()) == 6
-    assert len(project.read(f"results/X/{TOP_WORDS_OUTPUT}").splitlines()) == 6
+        lines[name] = len(project.read(f"results/{name}/{TOP_WORDS_OUTPUT}").splitlines())
+    assert lines == {"A": 3, "B": 3, "C": 3, "E": 5, "F": 6, "X": 6}
 
 
-def test_t05_intermediate_masking_and_b_only_rule_dependency_block(example):
+def test_t05_intermediate_masking_blocks(example):
     project = build_reference_tree(example, b_changes=True)
     project.append("config/C.yaml", "stats:\n  top_n: 2\n")
-    project.snakemolt("override", "C", "count_words")
-    project.append("workflow/rules/C.smk", '    message: "C count"\n')
-    project.write(
-        "workflow/rules/B.smk",
-        project.read("workflow/rules/B.smk")
-        + "\n#: @summary: B only helper rule\nrule bonly_B:\n    output: 'results/b.txt'\n    shell: 'echo b > {output}'\n",
-    )
-    project.append(
-        "workflow/rules/C.smk",
-        "\n#: @summary: depends on B\nrule usesb_C:\n    input: rules.bonly_B.output\n    output: 'results/ub.txt'\n    shell: 'cp {input} {output}'\n",
-    )
     project.commit("B and C setup")
     before = all_tracked_hashes(project)
 
@@ -215,22 +173,10 @@ def test_t05_intermediate_masking_and_b_only_rule_dependency_block(example):
     masked_promotion = project.snakemolt("promote", "C", "--to", "A", "--config", "/stats/top_n", check=False)
     assert masked_promotion.returncode == 2 and "B" in masked_promotion.stderr
 
-    # 2) C's count_words_C extends B-only count_words_B.
-    extends_parent_result = project.snakemolt("promote", "C", "--to", "A", "--rule", "count_words", check=False)
-    assert (
-        extends_parent_result.returncode == 2
-        and "count_words_B" in extends_parent_result.stderr
-        and "B" in extends_parent_result.stderr
-    )
-
-    # 3) C's usesb_C references B-only rule bonly_B.
-    parent_reference_result = project.snakemolt("promote", "C", "--to", "A", "--rule", "usesb_C", check=False)
-    assert parent_reference_result.returncode == 2 and "bonly_B" in parent_reference_result.stderr
-
     assert all_tracked_hashes(project) == before
     assert transaction_state(project) == ("", [], [])
 
-    # 4) Even if B sets /stats/top_n to the SAME value (2) as C, C would stay pinned to B -> still masked!
+    # 2) Even if B sets /stats/top_n to the SAME value (2) as C, C would stay pinned to B -> still masked!
     project.write("config/C.yaml", "parent: B\nstats:\n  top_n: 3\n")
     project.commit("C matches B pin")
     matching_pin_result = project.snakemolt("promote", "C", "--to", "A", "--config", "/stats/top_n", check=False)
@@ -244,8 +190,6 @@ def test_t05_intermediate_masking_and_b_only_rule_dependency_block(example):
 def test_t06_divergent_edits_repeated_promotions_and_legacy_baselines(example):
     project = build_reference_tree(example)
     project.append("config/C.yaml", "stats:\n  top_n: 2\ncount:\n  min_length: 2\n")
-    project.snakemolt("override", "C", "stats_top_words")
-    project.append("workflow/rules/C.smk", "    params:\n        n=2,\n")
     project.commit("C initial edits")
 
     # 1) Target B moves /count/min_length -> conflict on min_length; top_n is unaffected.
@@ -255,20 +199,16 @@ def test_t06_divergent_edits_repeated_promotions_and_legacy_baselines(example):
     assert conflict_result.returncode == 2 and "Conflict" in conflict_result.stderr
     assert "1" in conflict_result.stderr and "4" in conflict_result.stderr and "2" in conflict_result.stderr
 
-    # 2) Promote /stats/top_n and rule stats_top_words to B (succeeds).
-    project.snakemolt("promote", "C", "--config", "/stats/top_n", "--rule", "stats_top_words")
+    # 2) Promote /stats/top_n to B (succeeds).
+    project.snakemolt("promote", "C", "--config", "/stats/top_n")
     project.commit("first promotion")
 
-    # 3) C develops a second correction for /stats/top_n AND a second stacked params override -> succeeds via paired transfer!
+    # 3) C develops a second correction for /stats/top_n -> succeeds via paired transfer!
     project.append("config/C.yaml", "stats:\n  top_n: 1\n")
-    project.snakemolt("override", "C", "stats_top_words")
-    project.append("workflow/rules/C.smk", "    params:\n        n=1,\n    threads: 2\n")
     project.commit("C second correction")
-    project.snakemolt("promote", "C", "--config", "/stats/top_n", "--rule", "stats_top_words")
+    project.snakemolt("promote", "C", "--config", "/stats/top_n")
     project.commit("second promotion")
     assert yamlio.load(project.root / "config/B.yaml")["stats"]["top_n"] == 1
-    parent_rules = project.read("workflow/rules/B.smk")
-    assert "n=1" in parent_rules and "threads: 2" in parent_rules and "n=2" not in parent_rules
 
     # Unrelated /count/min_length was NOT implicitly rebased -> still conflicts!
     unrelated_edit_result = project.snakemolt("promote", "C", "--config", "/count/min_length", check=False)
@@ -354,6 +294,11 @@ def test_t07_pointers_types_invalid_targets_and_cli_guards(example):
     # --to alone rejected (no fallback to full promotion!).
     assert project.snakemolt("promote", "C", "--to", "A", check=False).returncode == 2
     assert yamlio.load(project.root / "config/C.yaml")["parent"] == "B"
+    # Rules and scripts are not selectable: they move with full promotion or by hand.
+    for selector in ("--rule", "--script"):
+        retired_result = project.snakemolt("promote", "C", selector, "stats_top_words", check=False)
+        assert retired_result.returncode == 2 and "unrecognized arguments" in retired_result.stderr
+    assert transaction_state(project) == ("", [], [])
     # --accept-conflicts rejected in selective mode.
     assert project.snakemolt("promote", "C", "--config", "/opt", "--accept-conflicts", check=False).returncode == 2
 
@@ -435,150 +380,30 @@ def test_t07_pointers_types_invalid_targets_and_cli_guards(example):
     assert manual_analysis_result.returncode == 2 and "lineage" in manual_analysis_result.stderr.lower()
 
 
-def test_t08_one_invalid_item_in_mixed_selection_blocks_all(example):
+def test_t08_one_invalid_item_blocks_all(example):
     project = build_reference_tree(example)
     project.append("config/C.yaml", "stats:\n  top_n: 2\n")
-    project.snakemolt("override", "C", "stats_top_words")
-    project.append("workflow/rules/C.smk", "    params:\n        n=2,\n")
-    project.snakemolt("override", "C", "stats_top_words", "--script")
-    project.write(
-        "workflow/analysis_scripts/C/stats_top_words/top_words.py",
-        'open(snakemake.output.top, "w").write("X\\n")\n',
-    )
-    project.commit("C mixed")
+    project.commit("C correction")
     before = all_tracked_hashes(project)
+    args = ("promote", "C", "--config", "/stats/top_n", "--config", "/count/min_length")
 
     # Preview returns nonzero and writes nothing.
-    preview_result = project.snakemolt(
-        "promote",
-        "C",
-        "--config",
-        "/stats/top_n",
-        "--rule",
-        "stats_top_words",
-        "--script",
-        "stats_top_words",
-        "--config",
-        "/count/min_length",
-        "--preview",
-        check=False,
-    )
+    preview_result = project.snakemolt(*args, "--preview", check=False)
     assert preview_result.returncode == 2 and "BLOCKED" in preview_result.stdout
     assert all_tracked_hashes(project) == before
 
-    # Apply fails atomically — even the 3 valid items do not move.
-    apply_result = project.snakemolt(
-        "promote",
-        "C",
-        "--config",
-        "/stats/top_n",
-        "--rule",
-        "stats_top_words",
-        "--script",
-        "stats_top_words",
-        "--config",
-        "/count/min_length",
-        check=False,
-    )
-    assert apply_result.returncode == 2
+    # Apply fails atomically: the valid item does not move either.
+    assert project.snakemolt(*args, check=False).returncode == 2
     assert all_tracked_hashes(project) == before
     assert transaction_state(project) == ("", [], [])
-
-
-def test_t09_rule_extraction_preserves_literals_and_blocks_unsafe_cases(example):
-    project = build_reference_tree(example, c_child=True)
-    source_rules = (
-        "#: @module: C overrides\n\n"
-        "def neighbor_helper(x):\n"
-        "    return x * 2\n\n"
-        "#:\n"
-        "#: @summary: Emit literal suffix and multiline shell\n"
-        "#: @tags: test, literal\n"
-        "#:\n"
-        "rule emit_C:\n"
-        '    output: "results/emit_C.txt"\n'
-        "    shell:\n"
-        '        """\n'
-        "echo emit_C_literal > {output}\n"
-        "# keep-this-hash-line\n"
-        '"""\n\n'
-        "#: @summary: Uses neighbor helper\n"
-        "rule uses_helper_C:\n"
-        '    output: "results/h.txt"\n'
-        "    params:\n"
-        "        v=neighbor_helper(3),\n"
-        '    shell: "echo {params.v} > {output}"\n\n'
-        "if True:\n"
-        "    rule cond_C:\n"
-        '        output: "results/cond.txt"\n'
-        '        shell: "true"\n\n'
-        "rule dyn_C:\n"
-        '    output: "results/dyn.txt"\n'
-        "    params:\n"
-        '        x=eval("1"),\n'
-        '    shell: "true"\n'
-    )
-    project.write("workflow/rules/C.smk", source_rules)
-    project.commit("C rules")
-
-    # Unsafe extractions are refused with file & line info.
-    helper_dependency_result = project.snakemolt("promote", "C", "--rule", "uses_helper_C", check=False)
-    assert (
-        helper_dependency_result.returncode == 2
-        and "neighbor_helper" in helper_dependency_result.stderr
-        and "workflow/rules/C.smk" in helper_dependency_result.stderr
-    )
-    conditional_rule_result = project.snakemolt("promote", "C", "--rule", "cond_C", check=False)
-    assert (
-        conditional_rule_result.returncode == 2
-        and "conditional" in conditional_rule_result.stderr.lower()
-        and "workflow/rules/C.smk" in conditional_rule_result.stderr
-    )
-    dynamic_rule_result = project.snakemolt("promote", "C", "--rule", "dyn_C", check=False)
-    assert dynamic_rule_result.returncode == 2 and "eval" in dynamic_rule_result.stderr
-
-    # Dangling reference in H blocks promoting emit_C.
-    project.write(
-        "workflow/rules/H.smk",
-        "#: @module: H\n\nrule after_H:\n    input: rules.emit_C.output\n    output: 'results/a.txt'\n    shell: 'true'\n",
-    )
-    project.commit("H refs emit_C")
-    dangling_reference_result = project.snakemolt("promote", "C", "--rule", "emit_C", check=False)
-    assert (
-        dangling_reference_result.returncode == 2
-        and "emit_C" in dangling_reference_result.stderr
-        and "workflow/rules/H.smk" in dangling_reference_result.stderr
-    )
-    (project.root / "workflow/rules/H.smk").unlink()
-    project.commit("remove H ref")
-
-    # Clean extraction moves only emit_C + annotations; literals & # line preserved byte-for-byte; helper stays in C.
-    project.snakemolt("promote", "C", "--rule", "emit_C")
-    parent_rules_text = project.read("workflow/rules/B.smk")
-    source_rules_text = project.read("workflow/rules/C.smk")
-    assert "#: @summary: Emit literal suffix and multiline shell" in parent_rules_text
-    assert "#: @tags: test, literal" in parent_rules_text
-    assert "rule emit_B:" in parent_rules_text
-    assert 'output: "results/emit_C.txt"' in parent_rules_text
-    assert "echo emit_C_literal > {output}\n# keep-this-hash-line\n" in parent_rules_text
-    assert "neighbor_helper" not in parent_rules_text
-    assert "def neighbor_helper(x):\n    return x * 2\n" in source_rules_text
-    assert "rule emit_C:" not in source_rules_text
 
 
 def test_t12_guards_hidden_edit_and_fault_recovery(example):
     project = build_reference_tree(example)
     project.append("config/C.yaml", "stats:\n  top_n: 2\n")
-    project.snakemolt("override", "C", "stats_top_words")
-    project.append("workflow/rules/C.smk", "    params:\n        n=2,\n")
-    project.snakemolt("override", "C", "stats_top_words", "--script")
-    project.write(
-        "workflow/analysis_scripts/C/stats_top_words/top_words.py",
-        'open(snakemake.output.top, "w").write("ok\\n")\n',
-    )
     project.commit("C ready")
     before = all_tracked_hashes(project)
-    args = ("promote", "C", "--config", "/stats/top_n", "--rule", "stats_top_words", "--script", "stats_top_words")
+    args = ("promote", "C", "--config", "/stats/top_n")
 
     # 1) Dirty input blocked.
     project.append("config/B.yaml", "# dirty\n")
@@ -607,25 +432,23 @@ def test_t12_guards_hidden_edit_and_fault_recovery(example):
     source_config_path.write_text(original_source_config)
 
     # 4) Ignored destination path blocked.
-    project.append(".git/info/exclude", "workflow/rules/B.smk\n")
-    ignored_file_result = project.snakemolt(*args, check=False)
+    project.append(".git/info/exclude", "config/lineage/A.yaml\n")  # A, made with 'new', has none yet
+    ignored_file_result = project.snakemolt(*args, "--to", "A", check=False)
     assert ignored_file_result.returncode == 2 and "ignored" in ignored_file_result.stderr.lower()
     project.write(".git/info/exclude", "")
 
-    # 5) Fault injection (exception & crash) rolls back writes, deletes, scripts, and events cleanly.
+    # 5) Fault injection (exception & crash) rolls back both files and both events cleanly.
     for point in (
         "before-apply",
         "after-write:config/B.yaml",
-        "after-write:workflow/rules/B.smk",
-        "after-write:workflow/analysis_scripts/B/stats_top_words/top_words.py",
-        "after-delete:workflow/analysis_scripts/C/stats_top_words/top_words.py",
+        "after-write:config/C.yaml",
+        "after-write:config/lineage/C.yaml",
+        "after-write:config/lineage/B.yaml",
     ):
         command_result = project.snakemolt(*args, check=False, extra_env={"SNAKEMOLT_FAULT_AT": point})
         assert command_result.returncode != 0 and "injected fault" in command_result.stderr
         assert all_tracked_hashes(project) == before
         assert transaction_state(project) == ("", [], [])
-        assert (project.root / "workflow/analysis_scripts/C/stats_top_words/top_words.py").is_file()
-        assert not (project.root / "workflow/analysis_scripts/B").exists()
 
         crash_result = project.snakemolt(
             *args, check=False, extra_env={"SNAKEMOLT_FAULT_AT": point, "SNAKEMOLT_FAULT_MODE": "crash"}
@@ -636,4 +459,3 @@ def test_t12_guards_hidden_edit_and_fault_recovery(example):
         assert "rolled back the unfinished operation" in restore_result.stderr
         assert all_tracked_hashes(project) == before
         assert transaction_state(project) == ("", [], [])
-        assert not (project.root / "workflow/analysis_scripts/B").exists()

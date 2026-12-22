@@ -71,12 +71,12 @@ configuration (nearest wins).
 - `snakemolt freeze` materializes independent copies of inherited managed scripts so later edits to or deletion of a former owner cannot alter the frozen analysis or its live children. Shared scripts remain shared.
 - `snakemolt delete` deletes an analysis's managed script files and refuses if unmanaged files are present inside `workflow/analysis_scripts/<analysis>/`.
 
-## Selective promotion
+## Promotion
 
 - Without selectors, `snakemolt promote <child>` runs **full promotion** into the immediate parent and freezes the child (including atomically copying owned managed scripts when there are no conflicts).
-- With one or more of `--config POINTER`, `--rule RULE`, or `--script RULE`, `snakemolt promote <child> [--to ANCESTOR]` runs **selective promotion** into a strict live ancestor (default: immediate parent), keeps the source live with its original parent, removes only transferred entries from the source, and preserves values equal to the target as redundant local pins.
-- Selection units are whole units: one JSON Pointer leaf (scalar, `null`, or whole list), one whole owned rule statement (with attached annotations), or one managed script.
-- Selective promotion blocks on missing verified baselines, divergent target edits, ownership changes, stale reversals, intermediate masking, missing helpers/dependencies, dangling references to retired rule names, or invalid descendants. It never modifies shared workflow files, `config/defaults.yaml`, intermediate analyses, past run records, or outputs.
+- With one or more of `--config POINTER`, `snakemolt promote <child> [--to ANCESTOR]` runs **selective promotion** into a strict live ancestor (default: immediate parent), keeps the source live with its original parent, removes only transferred settings from the source, and preserves values equal to the target as redundant local pins.
+- Each pointer selects one setting: a scalar, `null`, or whole list. Rules and scripts move only with full promotion or by hand.
+- Selective promotion blocks on missing verified baselines, divergent target edits, ownership changes, stale reversals, intermediate masking, or invalid descendants. It never modifies workflow files, `config/defaults.yaml`, intermediate analyses, past run records, or outputs.
 
 ## What triggers a rerun
 

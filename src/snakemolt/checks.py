@@ -15,6 +15,7 @@ from .errors import SnakemoltError
 from .naming import check_name
 from .project import Project
 from .resolve import read_analysis, validate_config_values, resolve
+from .txn import interrupted_operations
 
 
 @dataclass
@@ -321,7 +322,8 @@ def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
 
 
 def check(project: Project) -> list[Problem]:
-    problems_found = check_settings(project)
+    problems_found = [Problem("project", message) for message in interrupted_operations(project)]
+    problems_found += check_settings(project)
     composed = None
     try:
         composed = schema.compose(project)

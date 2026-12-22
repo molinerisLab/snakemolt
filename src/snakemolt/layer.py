@@ -219,9 +219,48 @@ class Context:
         self.script_bindings: dict = {}
         self.effective_scripts: dict = {}
         self._seen_proxies: dict[int, object] = {}
+        self._pass_on_rule_settings()
         _install_flag_tracker(workflow)
         self._install_proxy_tracker()
         self._install_input_freezer()
+
+    def _pass_on_rule_settings(self) -> None:
+        """Apply the threads, resources and ancient inputs set for a rule to its overrides too.
+
+        Snakemake looks up ``--set-threads``, ``--set-resources`` and ``--consider-ancient`` by name
+        when it creates a rule, so this runs before any rule exists.
+        """
+        resource_settings = self.workflow.resource_settings
+        self.override_plan.pass_on_settings(resource_settings._parsed_overwrite_threads)
+        self.override_plan.pass_on_settings(
+            resource_settings._parsed_overwrite_resources,
+            merge=lambda inherited, own: type(own)({**inherited, **own}),
+        )
+        self.override_plan.pass_on_settings(self.workflow.workflow_settings.consider_ancient)
+
+    def _pass_on_dag_settings(self) -> None:
+        """Apply ``--groups`` and ``--batch`` of a rule to its overrides too."""
+        workflow = self.workflow
+        if workflow.group_settings is not None:
+            self.override_plan.pass_on_settings(workflow.group_settings.overwrite_groups)
+        batch = workflow.dag_settings.batch
+        if batch is not None and workflow.is_rule(batch.rulename):
+            batch.rulename = workflow.get_rule(batch.rulename).name
+
+    def _after_loading(self, *actions: Callable[[], None]) -> None:
+        """Run ``actions`` once the whole Snakefile is loaded, just before Snakemake prepares the DAG.
+
+        Only then has Snakemake set the options of this execution, and has the project defined all
+        its handlers, including those written after ``SM.finalize()``.
+        """
+        original_prepare_dag = self.workflow._prepare_dag
+
+        def prepare_dag(*args, **kwargs):
+            for action in actions:
+                action()
+            return original_prepare_dag(*args, **kwargs)
+
+        self.workflow._prepare_dag = prepare_dag
 
     def _install_input_freezer(self) -> None:
         """Materialize one-shot iterators in ``ruleinfo.input`` before Snakemake consumes them."""
@@ -326,7 +365,7 @@ class Context:
         self._guard_partial_metadata()
         from .runs import RunRecorder
 
-        RunRecorder(self).register()
+        self._after_loading(self._pass_on_dag_settings, RunRecorder(self).register)
         self._finalized = True
 
     def _guard_partial_metadata(self) -> None:
@@ -973,6 +1012,8 @@ def _shared_envs(workflow, project: Project) -> None:
 
 def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
           preflight: Callable | None = None) -> Context:
+    from snakemake.settings.enums import PersistenceBackend
+
     main = Path(workflow.main_snakefile).resolve()
     project = Project(main.parent.parent)
     if not project.settings_file.is_file():
@@ -988,6 +1029,11 @@ def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
         raise SnakemoltError(
             "--replace-workflow-config is not supported: it would discard the analysis's resolved "
             "configuration. Use --config / --configfile to override single values."
+        )
+    if workflow.workflow_settings.persistence_backend != PersistenceBackend.FILE:
+        raise SnakemoltError(
+            "--persistence-backend db is not supported: Snakemolt needs Snakemake's lock and metadata files "
+            "to protect running analyses, record runs and reuse results. Remove the option, also from your profile."
         )
     cli = copy.deepcopy(dict(getattr(config_settings, "overwrite_config", None) or {}))
     resolved = resolve(project, name, cli=cli)

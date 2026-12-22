@@ -35,16 +35,6 @@ def stub_hint(root: str) -> list[str]:
     ]
 
 
-_STUB_HINT_FIXED = frozenset(stub_hint("\0")) - {stub_hint("\0")[3]}
-_STUB_HINT_ROOT_RE = re.compile(r"# Relative paths resolve like those of \S+; for a file of")
-
-
-def is_stub_hint(line: str) -> bool:
-    """Whether ``line`` is one of the stub's own hint comments, which carry nothing of the user's."""
-    stripped_line = line.strip()
-    return stripped_line in _STUB_HINT_FIXED or bool(_STUB_HINT_ROOT_RE.fullmatch(stripped_line))
-
-
 FROZEN_BLOCK_START = "# >>> snakemolt: copied from "
 _TAGGED = re.compile(r"^\s*#:\s*@[\w-]+\s*:")
 FROZEN_BLOCK_END = "# <<< snakemolt"
@@ -84,6 +74,19 @@ class OverridePlan:
         root = self.root_of(rule)
         versions = self.versions.get(root)
         return versions[-1].name if versions else root
+
+    def pass_on_settings(self, settings: dict, merge=lambda inherited, own: own) -> None:
+        """Give each override the per-rule setting (threads, group, ...) of the rule it extends.
+
+        ``settings`` maps rule names to values. An override's own value wins, unless ``merge``
+        combines the two.
+        """
+        for versions in self.versions.values():
+            for version in versions:  # oldest first, so a setting travels down the whole chain
+                if version.extends in settings:
+                    inherited = settings[version.extends]
+                    own = settings.get(version.name)
+                    settings[version.name] = inherited if own is None else merge(inherited, own)
 
     def root_of(self, rule: str) -> str:
         for root, versions in self.versions.items():
@@ -171,7 +174,7 @@ def analyze(files: list[tuple[str, Path]], project: Project | None = None,
         for line_number, line in scan_result.handlers:
             override_plan.problems.append(
                 f"{rel(rules_path)}:{line}: '{line_number}:' is not allowed in analysis rule files; "
-                "Snakemolt registers the run handlers."
+                "define it in workflow/Snakefile, for all analyses."
             )
         for rule in scan_result.rules:
             if is_own_line(rule.line) and not rule.name.endswith(f"_{analysis}"):

@@ -655,3 +655,71 @@ rule done_two_cp:
     written = {writer["path"] for writer in run_record["writers"]}
     assert "results/mid.txt" in written
     assert "writer state: recorded" in project.snakemolt("trace", "results/base/results/mid.txt").stdout
+
+
+def test_database_backend_is_refused(example):
+    """With it Snakemake writes no lock or metadata files, which protect and describe results."""
+    project = example
+    project.snakemolt("new", "base")
+    project.commit()
+
+    def assert_refused(*options):
+        command_result = project.snakemake("base", *options, check=False)
+        output = command_result.stdout + command_result.stderr
+        assert command_result.returncode != 0 and "--persistence-backend db is not supported" in output
+        assert not (project.root / "results/base/results").exists() and project.run_records("base") == []
+
+    assert_refused("--persistence-backend", "db")
+    project.append("workflow/profiles/default/config.yaml", "persistence-backend: db\n")
+    assert_refused()
+    # Snakemake's default, spelled out, wins over the profile
+    project.snakemake("base", "--persistence-backend", "file")
+    (run_record,) = project.run_records("base")
+    assert len(run_record["writers"]) == 5
+
+
+def test_live_run_without_a_lock_is_protected(example):
+    """--nolock leaves no lock file; the run record says that the run is alive."""
+    project = example
+    project.append(
+        "workflow/rules/count.smk",
+        """
+rule slow:
+    output: "results/slow.txt"
+    shell: "touch ready && while [ ! -f release ]; do sleep 0.1; done && echo slow > {output}"
+""",
+    )
+    project.snakemolt("new", "base")
+    project.commit()
+    workdir = project.root / "results/base"
+
+    def start_slow_run():
+        driver = subprocess.Popen([sys.executable, "-m", "snakemake", "-c1", "--nolock", "slow"], cwd=workdir,
+                                  env=command_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        while not (workdir / "ready").exists() and driver.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert (workdir / "ready").exists()
+        return driver
+
+    driver = start_slow_run()
+    try:
+        for command in (("delete", "base", "--workdir"), ("derive", "base", "kid", "--copy")):
+            command_result = project.snakemolt(*command, check=False)
+            assert command_result.returncode == 2
+            assert f"--nolock is in progress in results/base (process {driver.pid}" in command_result.stderr
+    finally:
+        (workdir / "release").touch()
+        driver.wait(timeout=30)
+    assert driver.returncode == 0 and (workdir / "results/slow.txt").exists()
+
+    # a killed run also leaves a record that says "running", but its process is gone
+    for name in ("ready", "release", "results/slow.txt"):
+        (workdir / name).unlink()
+    driver = start_slow_run()
+    driver.kill()
+    driver.wait(timeout=30)
+    (workdir / "release").touch()
+    assert project.run_records("base")[-1]["outcome"] == "running"
+    project.snakemolt("delete", "base", "--workdir")
+    assert not workdir.exists()
