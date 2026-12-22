@@ -41,10 +41,6 @@ class AnalysisFile:
     def state(self) -> str:
         return "frozen" if self.frozen else "live"
 
-    @property
-    def is_root(self) -> bool:
-        return not self.frozen and self.parent is None
-
 
 def validate_config_values(data: Any, source: str, path: Path_ = ()) -> None:
     """Require values that round-trip through the JSON run record without coercion."""

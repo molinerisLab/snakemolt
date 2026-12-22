@@ -401,7 +401,6 @@ class RuleScriptInfo:
     rel: str  # defining Snakefile/.smk, project-relative
     line: int
     kind: str  # rule | checkpoint
-    fingerprint: str
     exec_kind: str | None  # script | shell | run | notebook | wrapper | cwl | template_engine | None
     script_rel: str | None  # project-relative POSIX path if statically resolved & local
     script_error: str | None  # why script_rel could not be resolved
@@ -589,7 +588,6 @@ def shared_rules_catalog(
                 rel=rel,
                 line=rule.line,
                 kind=rule.kind,
-                fingerprint=overrides.fingerprint(rule_block),
                 exec_kind=exec_kind,
                 script_rel=script_rel,
                 script_error=script_error,
@@ -612,7 +610,6 @@ def shared_rules_catalog(
                 rel=info.rel,
                 line=info.line,
                 kind=info.kind,
-                fingerprint=info.fingerprint,
                 exec_kind=info.exec_kind,
                 script_rel=info.script_rel,
                 script_error=info.script_error,
@@ -680,7 +677,6 @@ def resolve_rule_script_info(
                     rel=rel,
                     line=line,
                     kind="rule",
-                    fingerprint=overrides.fingerprint(rule_block),
                     exec_kind=exec_kind,
                     script_rel=script_rel,
                     script_error=script_error,
@@ -754,13 +750,12 @@ def effective_summary(
 
 def shared_rules_evidence(project: Project, *, files_map: dict[str, str] | None = None,
                           bytes_reader=None) -> dict[str, dict]:
-    """Capture ``{root: {file, fingerprint, script}}`` for lineage baseline evidence."""
+    """``{root: {"script": {path, sha256}}}`` of the shared rules that run a script, for lineage baseline evidence."""
     catalog, ambiguous = shared_rules_catalog(project, files_map=files_map)
     out: dict[str, dict] = {}
     for root, info in sorted(catalog.items()):
         if root in ambiguous:
             continue
-        script_evidence = None
         if info.exec_kind == "script" and info.script_rel:
             data: bytes | None = None
             if bytes_reader is not None:
@@ -770,12 +765,7 @@ def shared_rules_evidence(project: Project, *, files_map: dict[str, str] | None 
                 if script_path.is_file() and gitutil.in_tree(project.root, script_path):
                     data = script_path.read_bytes()
             if data is not None:
-                script_evidence = {"path": info.script_rel, "sha256": sha256_bytes(data)}
-        out[root] = {
-            "file": info.rel,
-            "fingerprint": info.fingerprint,
-            "script": script_evidence,
-        }
+                out[root] = {"script": {"path": info.script_rel, "sha256": sha256_bytes(data)}}
     return out
 
 

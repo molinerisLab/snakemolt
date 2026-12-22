@@ -605,21 +605,12 @@ def render_selective(plan: SelectivePlan, *, preview: bool = True) -> str:
 # --- apply --------------------------------------------------------------------------------
 
 
-def _item_record(item: SelectedValue, source: str, target: str) -> dict:
-    present = item.target_value is not MISSING
+def _item_record(item: SelectedValue, target: str) -> dict:
     return {
         "kind": "config",
         "selector": item.pointer,
-        "old_owner": source,
-        "new_owner": target,
         "baseline_source": item.baseline_source,
-        "before_target": {
-            "present": present,
-            "value": copy.deepcopy(item.target_value) if present else None,
-            "origin": item.target_origin,
-        },
         "after_target": {"present": True, "value": copy.deepcopy(item.value), "origin": f"analysis:{target}"},
-        "source_value": copy.deepcopy(item.value),
     }
 
 
@@ -661,12 +652,7 @@ def promote_selective(project: Project, request: SelectiveRequest, *, apply: boo
         common = dict(
             transfer_id=secrets.token_hex(8),
             chain=list(plan.edge_chain),
-            selectors=[f"config:{item.pointer}" for item in plan.moves],
-            items=[_item_record(item, source, target) for item in plan.moves],
-            file_hashes={
-                project.rel(path): scripts.sha256_bytes(text_after.encode("utf-8"))
-                for path, text_after in sorted(plan.writes.items())
-            },
+            items=[_item_record(item, target) for item in plan.moves],
         )
         events = {
             source: lineage.event(project, "selective_promote", source=source, into=target, **common),

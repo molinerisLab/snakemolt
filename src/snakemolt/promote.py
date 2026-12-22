@@ -229,7 +229,7 @@ def make_plan(project: Project, child: str, accept_conflicts: bool = False) -> P
 
     # configuration: three-way per leaf the child sets
     for path, value in _leaves(child_file.data):
-        transferred, _label = baselines.last_transfer("config", pointer(path))
+        transferred, _label = baselines.last_transfer(pointer(path))
         base = transferred["value"] if transferred else get_path(baseline_config, path, MISSING)
         now = get_path(resolved_parent.config, path, MISSING)
         key_move = KeyMove(path, base, now, value)

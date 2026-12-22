@@ -668,11 +668,6 @@ def is_committed(root: Path, path: Path) -> bool:
     return not status and not _diff_temp_index(top, ["--name-only", "-z"], [top_rel])
 
 
-def matches_head(root: Path, path: Path) -> bool:
-    """Whether ``path`` exists in HEAD as a regular file with no uncommitted or hidden edits."""
-    return not Path(path).is_symlink() and is_committed(root, path)
-
-
 def is_dirty(root: Path) -> bool:
     # Ignore dirty submodule worktrees (captured separately in each submodule's patch),
     # scope untracked files to ``root`` (so sibling directories outside a nested project do

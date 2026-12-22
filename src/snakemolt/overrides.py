@@ -418,36 +418,18 @@ def block_text(text: str, line: int) -> str:
     return "\n".join(out) + "\n"
 
 
-def version_blocks(
-    override_plan: OverridePlan, texts: dict[Path, str] | None = None
-) -> dict[str, list[tuple[str, str]]]:
+def version_blocks(override_plan: OverridePlan) -> dict[str, list[tuple[str, str]]]:
     """For each overridden rule: (version name, statement text), oldest first."""
-    texts = texts or {}
-    cache: dict[Path, str] = {}
-
-    def read(rules_path: Path) -> str:
-        if rules_path not in cache:
-            cache[rules_path] = texts[rules_path] if rules_path in texts else rules_path.read_text()
-        return cache[rules_path]
-
     return {
-        root: [(version.name, block_text(read(version.file), version.line)) for version in versions]
+        root: [(version.name, block_text(version.file.read_text(), version.line)) for version in versions]
         for root, versions in override_plan.versions.items()
     }
 
 
-def added_blocks(override_plan: OverridePlan, texts: dict[Path, str] | None = None) -> dict[str, str]:
+def added_blocks(override_plan: OverridePlan) -> dict[str, str]:
     """For each rule or checkpoint the chain adds (not an override): its statement text."""
-    texts = texts or {}
-    cache: dict[Path, str] = {}
-
-    def read(rules_path: Path) -> str:
-        if rules_path not in cache:
-            cache[rules_path] = texts[rules_path] if rules_path in texts else rules_path.read_text()
-        return cache[rules_path]
-
     return {
-        name: block_text(read(rules_path), override_plan.lines[name])
+        name: block_text(rules_path.read_text(), override_plan.lines[name])
         for name, _analysis, rules_path in override_plan.new_rules
     }
 

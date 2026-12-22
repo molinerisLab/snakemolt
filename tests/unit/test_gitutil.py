@@ -334,7 +334,7 @@ def test_git_pathspec_treats_glob_metacharacters_literally(tmp_path):
     os.symlink("a[1].txt", root / "l[1].txt")
     run_git(root, "add", "-A")
     run_git(root, "commit", "-qm", "glob chars")
-    assert gitutil.matches_head(root, root / "a[1].txt")
+    assert gitutil.is_committed(root, root / "a[1].txt")
     assert gitutil.dirty_paths(root, [root / "a[1].txt", root / "l[1].txt"]) == []
     # Modifying a1.txt must not falsely mark literal a[1].txt dirty
     (root / "a1.txt").write_text("changed\n")

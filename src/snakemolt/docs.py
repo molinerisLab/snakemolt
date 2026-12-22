@@ -180,11 +180,6 @@ def _depth(text: str) -> int:
     return _depth_state(text)[0]
 
 
-def _strip_comment(text: str) -> str:
-    """Strip a trailing ``#`` comment outside quotes."""
-    return _depth_state(text)[2]
-
-
 def _split_entries(text: str) -> list[str]:
     """Split top-level comma-separated directive entries, ignoring commas inside strings or brackets."""
     parts: list[str] = []

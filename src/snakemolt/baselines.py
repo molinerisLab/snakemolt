@@ -11,8 +11,8 @@ from .resolve import MISSING, chain, get_path, pointer
 
 
 class BaselineResolver:
-    """What ``target`` held for an item when ``source`` last agreed with it: the last selective
-    promotion of that item, else the derivation of ``source``."""
+    """What ``target`` held for an item when ``source`` last agreed with it: at the last selective
+    promotion of that setting, else at the derivation of ``source``."""
 
     def __init__(self, project: Project, source: str, target: str):
         self.project = project
@@ -24,8 +24,8 @@ class BaselineResolver:
         self.baseline_record = self.derived.get("baseline") or {}
         self._legacy_cache: dict[bool, tuple[dict | None, str | None]] = {}
 
-    def last_transfer(self, kind: str, key: str) -> tuple[dict | None, str | None]:
-        """``(state, label)`` that the source's last selective promotion of ``key`` gave the target.
+    def last_transfer(self, config_pointer: str) -> tuple[dict | None, str | None]:
+        """``(state, label)`` that the source's last selective promotion of a setting gave the target.
 
         A promotion into an ancestor of the target counts too: the target inherited the value. It
         counts only if both lineage files record the same transfer along the current chain.
@@ -54,15 +54,15 @@ class BaselineResolver:
             edge_chain = self.chain[self.chain.index(receiver):]
             if source_event.get("chain") != edge_chain or receiver_event.get("chain") != edge_chain:
                 continue
-            sent, received = (self._transferred_state(event, kind, key) for event in (source_event, receiver_event))
+            sent, received = (self._transferred_state(event, config_pointer) for event in (source_event, receiver_event))
             if sent is not None and received is not None and yamlio.values_equal(sent, received):
                 return sent, f"transfer:{transfer_id}"
         return None, None
 
     @staticmethod
-    def _transferred_state(event: dict, kind: str, key: str) -> dict | None:
+    def _transferred_state(event: dict, config_pointer: str) -> dict | None:
         for item in event.get("items") or []:
-            if isinstance(item, dict) and item.get("kind") == kind and item.get("selector") == key:
+            if isinstance(item, dict) and item.get("kind") == "config" and item.get("selector") == config_pointer:
                 state = item.get("after_target")
                 return state if isinstance(state, dict) else None
         return None
@@ -121,7 +121,7 @@ class BaselineResolver:
     def config_baseline(self, path: tuple[str, ...]) -> tuple[dict | None, str | None, str | None]:
         """Return ``(state, source_label, error)`` where state is ``{present, value, origin}``."""
         config_pointer = pointer(path)
-        transfer_snapshot, transfer_source = self.last_transfer("config", config_pointer)
+        transfer_snapshot, transfer_source = self.last_transfer(config_pointer)
         if transfer_snapshot is not None:
             return transfer_snapshot, transfer_source, None
         evidence_state = None
@@ -188,9 +188,6 @@ class BaselineResolver:
         return None
 
     def script_baseline(self, root: str) -> tuple[dict | None, str | None, str | None]:
-        transfer_snapshot, transfer_source = self.last_transfer("script", root)
-        if transfer_snapshot is not None:
-            return transfer_snapshot, transfer_source, None
         evidence_state = None
         evidence_present = False
         ancestor, shared = self._from_evidence()

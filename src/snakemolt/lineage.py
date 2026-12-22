@@ -53,26 +53,11 @@ def _content_blob(root, input_path):
 def snapshot_ancestor_state(
     project: Project,
     resolved: Resolved,
-    plan: overrides.OverridePlan,
     bindings: dict[str, scripts.Binding],
     *,
-    texts: dict[Path, str | None] | None = None,
     include_config: bool = True,
 ) -> dict:
-    """Normalized state of one ancestor used in baseline evidence and selective promotion events."""
-    version_blocks = overrides.version_blocks(plan, texts=texts)
-    added_blocks = overrides.added_blocks(plan, texts=texts)
-    versions = {
-        root: [
-            [version.name, version.analysis, overrides.fingerprint(rule_text)]
-            for version, (_version_name, rule_text) in zip(plan.versions[root], version_blocks[root])
-        ]
-        for root in sorted(plan.versions)
-    }
-    added = {
-        name: {"analysis": analysis, "fingerprint": overrides.fingerprint(added_blocks[name])}
-        for name, analysis, _rules_path in sorted(plan.new_rules, key=lambda x: x[0])
-    }
+    """Normalized state of one ancestor used in baseline evidence."""
     origins = {
         pointer(config_path): origin
         for config_path, origin in sorted(
@@ -88,8 +73,6 @@ def snapshot_ancestor_state(
         "parent": resolved.parent,
         "chain": list(resolved.chain),
         "origins": origins,
-        "rule_versions": versions,
-        "added_rules": added,
         "scripts": scripts_evidence,
     }
     if include_config:
@@ -104,10 +87,9 @@ def _build_evidence(project: Project, parent: Resolved) -> dict:
     ancestors: dict[str, dict] = {}
     for ancestor_name in parent.chain:
         ancestor_resolved = parent if ancestor_name == parent.name else resolve(project, ancestor_name)
-        ancestor_plan = overrides.plan(project, ancestor_resolved)
         ancestor_bindings = scripts.resolve_bindings(project, ancestor_resolved)
         ancestors[ancestor_name] = snapshot_ancestor_state(
-            project, ancestor_resolved, ancestor_plan, ancestor_bindings, include_config=(ancestor_name != parent.name),
+            project, ancestor_resolved, ancestor_bindings, include_config=(ancestor_name != parent.name),
         )
     return {"shared_rules": shared, "ancestors": ancestors}
 
@@ -331,7 +313,6 @@ def reconstruct_commit_evidence(
         return None, str(e)
 
     shared_evidence: dict[str, dict] = {}
-    submodule_dirs: list[str] = []
     if need_code:
         # Collect tracked workflow Snakefiles/.smk at commit.
         analyses_at_commit = {
@@ -343,10 +324,7 @@ def reconstruct_commit_evidence(
         }
         files_map: dict[str, str] = {}
         for rel, (mode, _sha) in sorted(tree.items()):
-            if mode == "160000" and rel.startswith("workflow/"):
-                submodule_dirs.append(rel)
-                continue
-            if not rel.startswith("workflow/"):
+            if mode == "160000" or not rel.startswith("workflow/"):
                 continue
             relative_path = Path(rel)
             workflow_relative_path = Path(*relative_path.parts[1:])
@@ -373,7 +351,5 @@ def reconstruct_commit_evidence(
             project, files_map=files_map, bytes_reader=_bytes_reader,
         )
 
-    ancestor_state = snapshot_ancestor_state(
-        project, target_resolved, target_plan, target_bindings, texts=rule_texts, include_config=True
-    )
-    return {"ancestor": ancestor_state, "shared_rules": shared_evidence, "submodule_dirs": submodule_dirs}, None
+    ancestor_state = snapshot_ancestor_state(project, target_resolved, target_bindings)
+    return {"ancestor": ancestor_state, "shared_rules": shared_evidence}, None
