@@ -416,7 +416,6 @@ class RunRecorder:
         execution_settings = getattr(workflow, "execution_settings", None)
         root = context.project.root
         repo = gitutil.is_repo(root)
-        modules = gitutil.submodules(root) if repo else []
         ignored = self._ignored_inputs() if repo else []
         outside = self._outside_inputs() if repo else []
         external_untracked = self._external_untracked_inputs() if repo else []
@@ -476,7 +475,6 @@ class RunRecorder:
                 "dirty": (gitutil.is_dirty(root) or bool(ignored) or bool(outside) or bool(external_untracked))
                 if repo
                 else None,
-                "modules": modules,
                 **({"project_prefix": prefix} if prefix else {}),
                 # analysis files Git ignores: no commit has them, so the patch carries them
                 "ignored_inputs": [path for path, _absolute_path, _rule in ignored],
@@ -510,9 +508,6 @@ class RunRecorder:
         for path, target in outside:
             print(f"Snakemolt: {path} is a symlink pointing outside the Git repository ({target}), "
                   "so neither the commit nor the run's patch captures its content.", file=sys.stderr)
-        for i, module in enumerate(modules):
-            if module["dirty"]:
-                self._save_patch(root / module["path"], module, self.path.with_suffix(f".module-{i}.patch"))
         _write_run_record(self.path, self.record)
         self.close_interrupted()
 

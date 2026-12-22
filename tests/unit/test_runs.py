@@ -91,7 +91,6 @@ def test_run_recorder_survives_external_untracked_links_error(tmp_path, monkeypa
     )
     monkeypatch.chdir(workdir)
     monkeypatch.setattr(gitutil, "is_repo", lambda _r: True)
-    monkeypatch.setattr(gitutil, "submodules", lambda _r: [])
     monkeypatch.setattr(gitutil, "ignored_entries", lambda *_a, **_kw: [])
     monkeypatch.setattr(gitutil, "outside_links", lambda *_a, **_kw: [])
     monkeypatch.setattr(gitutil, "project_prefix", lambda _r: None)

@@ -263,8 +263,9 @@ def _record_header(label: str, run_record: dict, extra: str = "") -> str:
     header_parts = [f"run {run_record.get('id')}", str(run_record.get("outcome")), str(run_record.get("start"))]
     git_info = run_record.get("git") or {}
     if git_info.get("commit"):
-        dirty = git_info.get("dirty") or any(submodule.get("dirty") for submodule in git_info.get("modules") or [])
-        header_parts.append(f"commit {git_info['commit'][:10]}" + (" + uncommitted changes" if dirty else ""))
+        header_parts.append(
+            f"commit {git_info['commit'][:10]}" + (" + uncommitted changes" if git_info.get("dirty") else "")
+        )
     if run_record.get("divergent"):
         header_parts.append(f"divergent: {json.dumps(run_record.get('cli_overrides'))}")
     return f"{label}: " + ", ".join(header_parts) + extra
@@ -489,10 +490,4 @@ def trace(project: Project, path: str) -> str:
             lines.append("  warning: project patch exceeds the capture limit.")
         if git_info.get("patch_error"):
             lines.append(f"  warning: failed to capture project patch: {git_info['patch_error']}")
-        for module in git_info.get("modules", []):
-            if module.get("patch"):
-                patch = project.rel(output_trace.record_path.with_name(module["patch"]))
-                lines.append(f"  uncommitted changes in {module['path']}: {patch}")
-            if module.get("patch_truncated") or module.get("patch_error"):
-                lines.append(f"  warning: incomplete patch for {module['path']}.")
     return "\n".join(lines) + "\n"

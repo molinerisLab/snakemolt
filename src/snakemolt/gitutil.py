@@ -132,45 +132,35 @@ def _enclosing_repo(path: Path) -> Path | None:
     return toplevel(directory).resolve() if directory.is_dir() and is_repo(directory) else None
 
 
-def _gitlink_commit(top: Path, submodule_path: str) -> str | None:
-    """Committed submodule SHA (mode 160000) at ``submodule_path`` in ``top``'s HEAD, or None."""
-    entry = git(top, "ls-tree", "-z", "HEAD", "--", _literal_pathspec(submodule_path), check=False).split("\0")[0]
-    if entry.startswith("160000 commit "):
-        return entry.split()[2].split("\t")[0]
-    return None
+def submodule_paths(root: Path) -> list[str]:
+    """Paths of all submodules (index entries of mode 160000) of the Git repository that contains ``root``."""
+    if not is_repo(root):
+        return []
+    staged_entries = git(toplevel(root), "ls-files", "--stage", "-z").split("\0")
+    return [entry.partition("\t")[2] for entry in staged_entries if entry.startswith("160000 ")]
 
 
-def _is_registered_submodule(top: Path, submodule_path: str) -> bool:
-    """Whether ``submodule_path`` is a submodule gitlink (mode 160000) in ``top``'s HEAD or index."""
-    staged = git(top, "ls-files", "-z", "--stage", "--", _literal_pathspec(submodule_path), check=False).split("\0")[0]
-    if staged.startswith("160000 "):
-        return True
-    return head(top) is not None and _gitlink_commit(top, submodule_path) is not None
+def refuse_submodules(root: Path) -> None:
+    """The project's commits and patches hold only a submodule's commit id, not the files that a run uses."""
+    paths = submodule_paths(root)
+    if paths:
+        listing = "\n".join(f"  {path}" for path in paths)
+        raise SnakemoltError(
+            f"Git submodules are not supported, because the project's commits do not contain their files:\n{listing}\n"
+            "To track the files in the project, for each one: run 'git rm --cached <path>', delete <path>/.git and "
+            "the submodule's entry in .gitmodules, if any, then 'git add' the folder and commit. "
+            "The module's own history does not come along: keep its original repository."
+        )
 
 
-def _nested_repo_chain(top_real: Path, inner_top: Path) -> list[Path]:
-    """Nested Git repositories strictly inside ``top_real`` down to ``inner_top``, outermost first."""
-    chain: list[Path] = []
-    current_repo: Path | None = inner_top
-    while current_repo is not None and current_repo != top_real and in_tree(top_real, current_repo):
-        chain.append(current_repo)
-        current_repo = _enclosing_repo(current_repo.parent)
-    chain.reverse()
-    return chain
-
-
-def owning_repo(top: Path, path: Path) -> Path:
-    """Resolved owning repository (``top`` or deepest registered submodule) containing ``path``."""
-    top_real = top.resolve()
-    owner = top_real
-    enclosing_repo = _enclosing_repo(path if path.is_dir() else path.parent)
-    if enclosing_repo is not None and enclosing_repo != top_real and in_tree(top_real, enclosing_repo):
-        for child_repo in _nested_repo_chain(top_real, enclosing_repo):
-            if _is_registered_submodule(owner, child_repo.relative_to(owner).as_posix()):
-                owner = child_repo
-            else:
-                break
-    return owner
+def _outermost_nested_repo(top_real: Path, inner_top: Path) -> Path:
+    """The Git repository directly inside ``top_real`` that is or contains the nested ``inner_top``."""
+    outermost = inner_top
+    enclosing_repo = _enclosing_repo(outermost.parent)
+    while enclosing_repo is not None and enclosing_repo != top_real and in_tree(top_real, enclosing_repo):
+        outermost = enclosing_repo
+        enclosing_repo = _enclosing_repo(outermost.parent)
+    return outermost
 
 
 def resolve_chain(top: Path, path: Path, max_hops: int = 40) -> tuple[list[Path], Path | None, str | None]:
@@ -335,7 +325,6 @@ def _diff_temp_index(top: Path, args: list[str], paths: list[str]) -> bytes:
             str(top),
             "diff",
             *args,
-            "--ignore-submodules=dirty",
             "--",
             *(_literal_pathspec(pathspec) for pathspec in paths),
         ]
@@ -471,22 +460,7 @@ def dirty_paths(root: Path, paths: list[Path], *, follow_links: bool = True) -> 
             repo_cache[parent_key] = _enclosing_repo(candidate_path.parent)
         parent_repo_top = repo_cache[parent_key]
         if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
-            parent_repo = top_real
-            for child_repo in _nested_repo_chain(top_real, parent_repo_top):
-                submodule_path = child_repo.relative_to(parent_repo).as_posix()
-                displayed_submodule = child_repo.relative_to(top_real).as_posix()
-                expected_sha = _gitlink_commit(parent_repo, submodule_path) if head(parent_repo) is not None else None
-                if expected_sha is None:
-                    add(rel, f"{rel} (inside an untracked Git repository)")
-                    break
-                if head(child_repo) != expected_sha:
-                    add(rel, f"{rel} (submodule {displayed_submodule} commit differs from superproject HEAD)")
-                    break
-                parent_repo = child_repo
-            else:
-                if dirty_paths(parent_repo_top, [candidate_path], follow_links=False):
-                    displayed_submodule = parent_repo_top.relative_to(top_real).as_posix()
-                    add(rel, f"{rel} (uncommitted changes in submodule {displayed_submodule})")
+            add(rel, f"{rel} (inside an untracked Git repository)")
             continue
         if has_head and (candidate_path.is_file() or candidate_path.is_symlink() or rel in flagged):
             verify.append(rel)
@@ -531,36 +505,22 @@ def ignored_entries(root: Path, paths: list[Path], *, follow_links: bool = False
                 expanded.append(Path(key))
     if not expanded:
         return []
-    # Partition by registered submodule: ``git -C top check-ignore`` exits 128 on paths inside a
-    # registered submodule, while untracked/ignored nested repos are checked cleanly by ``top``.
-    by_repo: dict[Path, list[str]] = {}
-    owner_cache: dict[str, Path] = {}
-    for candidate in expanded:
-        parent_key = str(candidate.parent)
-        owner = owner_cache.get(parent_key)
-        if owner is None:
-            owner = owning_repo(top_real, candidate.parent)
-            owner_cache[parent_key] = owner
-        by_repo.setdefault(owner, []).append(relpath(owner, candidate))
+    rels = [relpath(top_real, candidate) for candidate in expanded]
+    # Without -v Git lists only ignored paths (honoring '!' negation); --stdin -z avoids quoting.
+    raw_hidden = git(top_real, "check-ignore", "--stdin", "-z", ok_codes=(0, 1), stdin="\0".join(rels) + "\0")
+    hidden = [relative_path for relative_path in raw_hidden.split("\0") if relative_path]
+    if not hidden:
+        return []
+    raw_verbose = git(top_real, "check-ignore", "-v", "--stdin", "-z", ok_codes=(0, 1), stdin="\0".join(hidden) + "\0")
+    fields = raw_verbose.split("\0")
     prefix = project_prefix(root)
     found: list[tuple[str, Path, str]] = []
-    for owner, rels in by_repo.items():
-        # Without -v Git lists only ignored paths (honoring '!' negation); --stdin -z avoids quoting.
-        raw_hidden = git(owner, "check-ignore", "--stdin", "-z", ok_codes=(0, 1), stdin="\0".join(rels) + "\0")
-        hidden = [relative_path for relative_path in raw_hidden.split("\0") if relative_path]
-        if not hidden:
+    for field_index in range(0, len(fields) - 3, 4):
+        source, line_number, pattern, path = fields[field_index : field_index + 4]
+        if not path:
             continue
-        raw_verbose = git(owner, "check-ignore", "-v", "--stdin", "-z", ok_codes=(0, 1), stdin="\0".join(hidden) + "\0")
-        fields = raw_verbose.split("\0")
-        owner_prefix = "" if owner == top_real else owner.relative_to(top_real).as_posix() + "/"
-        for field_index in range(0, len(fields) - 3, 4):
-            source, line_number, pattern, path = fields[field_index : field_index + 4]
-            if not path:
-                continue
-            full_rel = owner_prefix + path
-            rule = f"{owner_prefix if source and not os.path.isabs(source) else ''}{source}:{line_number}:{pattern}"
-            display = full_rel[len(prefix) + 1:] if prefix and full_rel.startswith(prefix + "/") else full_rel
-            found.append((display, owner / path, rule))
+        display = path[len(prefix) + 1:] if prefix and path.startswith(prefix + "/") else path
+        found.append((display, top_real / path, f"{source}:{line_number}:{pattern}"))
     return found
 
 
@@ -606,7 +566,6 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
     top_real = top.resolve()
     if top_real == Path(root).resolve():
         return []
-    has_head = head(top) is not None
     candidate_paths: list[str] = []
     nested_untracked: list[Path] = []
     repo_cache: dict[str, Path | None] = {}
@@ -620,11 +579,8 @@ def external_untracked_links(root: Path, paths: list[Path]) -> list[Path]:
                     repo_cache[parent_key] = _enclosing_repo(step.parent)
                 parent_repo_top = repo_cache[parent_key]
                 if parent_repo_top is not None and parent_repo_top != top_real and in_tree(top_real, parent_repo_top):
-                    outermost_nested_repo = _nested_repo_chain(top_real, parent_repo_top)[0]
-                    submodule_path = outermost_nested_repo.relative_to(top_real).as_posix()
-                    if (
-                        not has_head or _gitlink_commit(top, submodule_path) is None
-                    ) and outermost_nested_repo not in nested_untracked:
+                    outermost_nested_repo = _outermost_nested_repo(top_real, parent_repo_top)
+                    if outermost_nested_repo not in nested_untracked:
                         nested_untracked.append(outermost_nested_repo)
                     continue
                 rel = relpath(top, step)
@@ -669,12 +625,11 @@ def is_committed(root: Path, path: Path) -> bool:
 
 
 def is_dirty(root: Path) -> bool:
-    # Ignore dirty submodule worktrees (captured separately in each submodule's patch),
-    # scope untracked files to ``root`` (so sibling directories outside a nested project do
-    # not pollute it), while still reporting tracked changes, moved gitlinks, and hidden edits.
+    # Scope untracked files to ``root`` (so sibling directories outside a nested project do
+    # not pollute it), while still reporting tracked changes and hidden edits.
     if not is_repo(root):
         return False
-    if git(root, "status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=dirty", check=False):
+    if git(root, "status", "--porcelain", "-z", "--untracked-files=no", check=False):
         return True
     if untracked(root):
         return True
@@ -757,7 +712,6 @@ def patch(root: Path, max_bytes: int = PATCH_CAP_BYTES, extra: list[Path | str] 
             if rel not in extra_rels:
                 extra_rels.append(rel)
     # Keep raw diff bytes (including CRLF, non-UTF8 and Git binary patches).
-    # Submodule worktrees are captured separately, not as "-dirty" gitlinks.
     files = []
     with tempfile.TemporaryFile() as output:
         def append_diff(*args: str, ok=(0,)):
@@ -783,14 +737,14 @@ def patch(root: Path, max_bytes: int = PATCH_CAP_BYTES, extra: list[Path | str] 
                 # Exclude all flagged paths from ordinary diff HEAD (which would emit stale staged
                 # index hunks instead of the executed working tree), then diff them directly from HEAD.
                 excludes = [f":(literal,exclude){tracked_file}" for tracked_file in flagged]
-                append_diff("--ignore-submodules=dirty", "HEAD", "--", ".", *excludes)
+                append_diff("HEAD", "--", ".", *excludes)
                 if in_head:
                     output.write(_diff_temp_index(top, ["--binary", "--no-ext-diff", "--no-textconv"], in_head))
                 for tracked_file in not_in_head:
                     if tracked_file not in extra_rels:
                         extra_rels.append(tracked_file)
             else:
-                append_diff("--ignore-submodules=dirty", "HEAD")
+                append_diff("HEAD")
         else:
             append_diff("--cached")
             append_diff()
@@ -820,20 +774,3 @@ def patch(root: Path, max_bytes: int = PATCH_CAP_BYTES, extra: list[Path | str] 
         truncated = over or output.tell() > max_bytes
         output.seek(0)
         return {"truncated": truncated, "untracked": files, "data": None if truncated else output.read()}
-
-
-def submodules(root: Path) -> list[dict]:
-    if not is_repo(root):
-        return []
-    out = git(root, "submodule", "status", "--recursive", check=False)
-    submodule_paths = []
-    for line in out.splitlines():
-        if not line.strip():
-            continue
-        flag = line[0]
-        sha, path = line[1:].split(" ", 1)
-        if flag != "-" and path.endswith(")"):
-            path = path.rsplit(" (", 1)[0]
-        dirty = is_dirty(Path(root) / path) if flag != "-" else None
-        submodule_paths.append({"path": path, "commit": sha, "state": {" ": "ok", "+": "differs", "-": "uninitialized", "U": "conflict"}.get(flag, flag), "dirty": dirty})
-    return submodule_paths

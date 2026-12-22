@@ -107,8 +107,8 @@ wrote them. Snakemake lets two runs share an analysis when their outputs don't
 overlap; each run's record claims only the outputs of its own jobs.
 
 Archive the analysis's `.runs/` directory along with its results and
-`.snakemake/metadata/`. The Git section of a run record lists the project
-and submodule commits. Restore those checkouts and apply each listed
-patch with `git apply --binary` in the corresponding repository. Patch
-paths are relative to the record. Check for `patch_error` and
-`patch_truncated` first. The patch limit is 5 MiB per repository.
+`.snakemake/metadata/`. The Git section of a run record gives the project's
+commit and the patch with its uncommitted changes. Check out that commit
+and apply the patch with `git apply --binary` at the repository root. The
+patch's path is relative to the record. Check for `patch_error` and
+`patch_truncated` first. The patch limit is 5 MiB.

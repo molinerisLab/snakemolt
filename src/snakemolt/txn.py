@@ -153,6 +153,7 @@ class Transaction:
                 f"{self.project.root} is not inside a Git repository. Lifecycle commands record "
                 "commits: run 'git init' and commit the project first."
             )
+        gitutil.refuse_submodules(self.project.root)
 
     def require_clean(self, paths, reason: str = "Snakemolt records the commit these files come from",
                       *, follow_links: bool = True) -> None:

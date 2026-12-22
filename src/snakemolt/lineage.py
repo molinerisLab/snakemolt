@@ -44,8 +44,7 @@ def _content_blob(root, input_path):
         top = gitutil.toplevel(root)
         _entries, final, link_error = gitutil.resolve_chain(top, input_path)
         if link_error is None and final is not None and gitutil.in_tree(top, final):
-            owner = gitutil.owning_repo(top, final)
-            return gitutil.blob_id(owner, final)
+            return gitutil.blob_id(top, final)
         return None
     return gitutil.blob_id(root, input_path)
 

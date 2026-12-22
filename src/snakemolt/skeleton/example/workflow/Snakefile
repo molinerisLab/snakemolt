@@ -9,7 +9,7 @@ rule all:
         SM.targets(["results/stats/top_words.tsv"]),
 
 
-# Modules: one per stage (local directory or optional git submodule). Direct edits are project-wide.
+# Modules: one per stage, each in an ordinary folder. Direct edits are project-wide.
 module stats:
     snakefile: SM.path("modules/stats/workflow/Snakefile")
     config: config

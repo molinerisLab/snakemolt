@@ -11,8 +11,8 @@ rule all:
         ]),
 
 
-# Modules: one per stage (ordinary local modules under workflow/modules/<module>/,
-# or optional git submodules). Direct edits here are project-wide.
+# Modules: one per stage, each in an ordinary folder workflow/modules/<module>/.
+# Direct edits here are project-wide.
 # module example:
 #     snakefile: SM.path("modules/example/workflow/Snakefile")
 #     config: config

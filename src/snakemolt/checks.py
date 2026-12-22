@@ -10,7 +10,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import overrides, schema, scripts, yamlio
+from . import gitutil, overrides, schema, scripts, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import Project
@@ -40,6 +40,14 @@ def _pins_in_environment(text: str) -> dict[str, str]:
     if match and "snakemolt" not in found:
         found["snakemolt"] = match.group(1)
     return found
+
+
+def check_submodules(project: Project) -> list[Problem]:
+    try:
+        gitutil.refuse_submodules(project.root)
+    except SnakemoltError as e:
+        return [Problem("git", str(e))]
+    return []
 
 
 def check_settings(project: Project) -> list[Problem]:
@@ -285,8 +293,6 @@ def check_orphan_scripts(project: Project, analyses: list[str]) -> list[Problem]
 
 def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
     """Analysis files (and symlink targets) that Git ignores, or symlinks that are broken or leave the repo."""
-    from . import gitutil
-
     files = [project.settings_file, project.defaults_file]
     for name in analyses:
         files += [project.analysis_file(name), project.rules_file(name), project.lineage_file(name)]
@@ -348,6 +354,7 @@ def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
 
 def check(project: Project) -> list[Problem]:
     problems_found = [Problem("project", message) for message in interrupted_operations(project)]
+    problems_found += check_submodules(project)
     problems_found += check_settings(project)
     composed = None
     try:

@@ -50,6 +50,7 @@ def derive_worktree(project: Project, parent: str, child: str, method: str | Non
         raise SnakemoltError(f"Analysis {parent!r} does not exist.")
     if not gitutil.is_repo(source.root) or gitutil.project_prefix(source.root):
         raise SnakemoltError("--worktree requires a project at the Git repository root.")
+    gitutil.refuse_submodules(source.root)
     primary = Project(gitutil.main_worktree(source.root) or source.root)
     destination = _destination(primary, child)
     branch = f"variants/{child}"

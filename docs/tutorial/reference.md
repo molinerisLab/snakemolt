@@ -52,3 +52,14 @@ Managed `derive --worktree` always uses the parent checkout as its source and re
 | `SM.path("rules/count.smk")` | Returns a path under the real `workflow/` directory. Use it to load rules, modules or shared scripts from an analysis working directory. [Read the Snakefile](01-first-analysis.md#whats-in-it) |
 | `SM.override_files()` | Returns applicable private rule-file paths in inheritance order. Include each file after loading the shared rules. [Follow a private rule](03-overrides.md#override-a-rule) |
 | `SM.finalize()` | Call at the end of the main Snakefile after all rules and overrides are loaded. It activates effective rule versions and scripts and records each run, next to any `onstart:`, `onsuccess:` and `onerror:` of your own. [Act when a run starts or ends](10-workflow-helpers.md#act-when-a-run-starts-or-ends). [Inspect the resulting record](10-workflow-helpers.md#verify-both-targets-and-the-manifest) |
+
+## Modules and Git submodules
+
+A module is an ordinary folder of the project, such as `workflow/modules/stats/`, tracked in the project's repository. Git submodules are not supported: a commit of the project would contain only a reference to the module, not the files that a run used. If the repository contains one, `run`, `check` and the commands that change analyses stop and name the folder.
+
+A folder downloaded with `git clone` becomes a submodule as soon as you `git add` it, because it has a `.git` of its own. To track its files in the project instead:
+
+1. If the folder is empty, fill it with `git submodule update --init`.
+2. Run `git rm --cached <folder>`.
+3. Delete `<folder>/.git`, and the submodule's entry in `.gitmodules` if there is one. This removes the module's own history from the project, so keep its original repository.
+4. Run `git add <folder>` and commit, together with `.gitmodules` if you changed it.

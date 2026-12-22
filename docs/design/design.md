@@ -39,7 +39,7 @@ Legend: **Agreed** = author decision or paper content. **Proposed** = design cho
 | **CLI** | Lifecycle: `new`, `derive`, `freeze`, `promote`, `delete`, `override`, `run`. Inspection: `show-config`, `diff`, `tree`, `trace`. Docs: `docs build`, `docs check`. |
 | **Project skeleton** | Layout, `defaults.yaml`, schema, profile, `.gitignore`, docs/CI scaffolding, `AGENTS.md`, pinned package version. |
 | **Docs generator + CI** | Static reader of `#:` comments; generated reference pages; CI fails when stale. |
-| **Interfaces** | Modules as git submodules; generic preflight hook; reference-data hook. |
+| **Interfaces** | Modules as ordinary folders of the project; generic preflight hook; reference-data hook. |
 | **RNA-seq application layer** (not core) | Suffix-chained names, stable interface files, sample/design preflight checks, SnakeReferences interface. |
 
 ---
@@ -67,7 +67,7 @@ project/                                   # tracked in Git unless noted
 │   ├── Snakefile                          # loads the layer, imports modules, defines targets
 │   ├── profiles/default/config.yaml       # shared conda prefix, deployment method
 │   ├── schemas/config.schema.yaml
-│   ├── modules/<module>/                  # git submodules, official workflow layout
+│   ├── modules/<module>/                  # ordinary folders, official workflow layout
 │   ├── rules/                             # project rules + <analysis>.smk overrides
 │   ├── envs/
 │   └── scripts/
@@ -229,7 +229,7 @@ An output is never attributed to the latest run without evidence. A record left 
 
 ## 8. Modules, environments, containers
 
-- **Modules:** git submodules in `workflow/modules/<module>/`, official layout. Imported with `module m: snakefile: <anchored path>, config: config` and `use rule * from m as m_*`, without a path prefix. Outputs under `results/<module>/`; file names are the interface between modules. Project Snakefile defines top-level targets.
+- **Modules:** ordinary folders in `workflow/modules/<module>/`, tracked by the project (no Git submodules), official layout. Imported with `module m: snakefile: <anchored path>, config: config` and `use rule * from m as m_*`, without a path prefix. Outputs under `results/<module>/`; file names are the interface between modules. Project Snakefile defines top-level targets.
 - **Defaults:** `config/defaults.yaml` holds every module's section, since modules ignore their own `configfile:` when imported with `config:`.
 - **Remote modules:** allowed only pinned to a tag or commit, with the commit recorded in each run.
 - **Environments:** one per module, in the module's `workflow/envs/`; a rule with conflicting or fast-changing tools may declare its own. One shared conda prefix per project, set in the profile.

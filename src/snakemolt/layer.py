@@ -26,7 +26,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, overrides, schema, yamlio
+from . import __version__, gitutil, overrides, schema, yamlio
 from .errors import SnakemoltError
 from .naming import check_name
 from .project import Project
@@ -1020,6 +1020,7 @@ def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
         raise SnakemoltError(
             f"{main} is not a Snakemolt project Snakefile (no {project.settings_file})."
         )
+    gitutil.refuse_submodules(project.root)
     versions = check_versions(project)
     name = analysis_from_cwd(project)
     _shared_envs(workflow, project)

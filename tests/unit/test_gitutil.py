@@ -43,21 +43,19 @@ def test_blob_id_in_a_project_below_the_repository_root(tmp_path):
     assert gitutil.blob_id(outer / "proj", outer / "proj/x.yaml") is not None
 
 
-def test_dirty_submodule_worktree_does_not_mark_superproject_dirty(tmp_path):
+def test_submodule_paths_lists_submodules_of_the_whole_repository(tmp_path):
     module_repo = create_repository(tmp_path / "mod")
-    root = create_repository(tmp_path / "proj")
-    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "m")
-    run_git(root, "commit", "-qm", "add submodule")
-    assert not gitutil.is_dirty(root)
-    # dirty worktree inside submodule: captured on the submodule, not the superproject
-    (root / "m/a.txt").write_text("edited\n")
-    assert not gitutil.is_dirty(root)
-    assert gitutil.patch(root) is None
-    assert gitutil.submodules(root)[0]["dirty"] is True
-    # a new commit inside the submodule moves the gitlink, so the superproject IS dirty
-    run_git(root / "m", "commit", "-qam", "sub commit")
-    assert gitutil.is_dirty(root)
-    assert gitutil.patch(root)["data"]
+    outer = create_repository(tmp_path / "outer")
+    project = outer / "proj"
+    project.mkdir()
+    assert gitutil.submodule_paths(project) == []
+    run_git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "shared/my mod")
+    assert gitutil.submodule_paths(project) == ["shared/my mod"]
+    # 'git add' records a cloned folder as a submodule too, without a .gitmodules entry
+    create_repository(project / "cloned")
+    run_git(outer, "add", "proj")
+    assert gitutil.submodule_paths(project) == ["proj/cloned", "shared/my mod"]
+    assert gitutil.submodule_paths(tmp_path) == []
 
 
 def test_nested_project_patch_uses_repo_relative_paths(tmp_path):
@@ -250,41 +248,16 @@ def test_patch_flagged_path_when_parent_dir_replaced_by_symlink(tmp_path):
     )
 
 
-def test_dirty_paths_symlink_into_submodule_and_untracked_nested_repo(tmp_path):
+def test_dirty_paths_symlink_into_nested_repo(tmp_path):
     import os
 
-    module_repo = create_repository(tmp_path / "mod")
     root = create_repository(tmp_path / "proj")
-    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "m")
-    os.symlink("m/a.txt", root / "link.txt")
+    create_repository(root / "nested")
+    os.symlink("nested/a.txt", root / "link.txt")
     run_git(root, "add", "link.txt")
-    run_git(root, "commit", "-qm", "add submodule link")
-    assert gitutil.dirty_paths(root, [root / "link.txt"]) == []
-    # Modified file inside submodule must report dirty
-    (root / "m/a.txt").write_text("edited\n")
-    assert gitutil.dirty_paths(root, [root / "link.txt"])
-    # Committed inside submodule (gitlink differs from superproject HEAD) must also report dirty
-    run_git(root / "m", "commit", "-qam", "bump")
-    assert any(
-        "m/a.txt" in dirty_entry or "m" in dirty_entry
-        for dirty_entry in gitutil.dirty_paths(root, [root / "link.txt"])
-    )
-    # Symlink into an untracked nested repo is flagged as untracked repo, not hidden index flag
-    create_repository(root / "untracked_sub")
-    os.symlink("untracked_sub/a.txt", root / "ulink.txt")
-    run_git(root, "add", "ulink.txt")
-    run_git(root, "commit", "-qm", "add ulink")
-    dirty_nested_paths = gitutil.dirty_paths(root, [root / "ulink.txt"])
+    run_git(root, "commit", "-qm", "add link")
+    dirty_nested_paths = gitutil.dirty_paths(root, [root / "link.txt"])
     assert any("untracked Git repository" in dirty_entry for dirty_entry in dirty_nested_paths)
-
-    # Clean nested submodule (m -> inner) must not be reported as an untracked Git repository
-    inner = create_repository(tmp_path / "inner")
-    run_git(root / "m", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "inner")
-    run_git(root / "m", "commit", "-qm", "add inner submodule")
-    os.symlink("m/inner/a.txt", root / "nlink.txt")
-    run_git(root, "add", "m", "nlink.txt")
-    run_git(root, "commit", "-qm", "add nested submodule link")
-    assert gitutil.dirty_paths(root, [root / "nlink.txt"]) == []
 
 
 def test_lineage_content_blob_returns_none_on_outside_links(tmp_path):
@@ -354,62 +327,6 @@ def test_directory_symlink_loop_does_not_crash_gitutil(tmp_path):
     assert gitutil.ignored(root, [target], follow_links=True) == []
     assert gitutil.ignored(root, [target], follow_links=False) == []
     assert gitutil.flagged_paths(root, [target]) == []
-
-
-def test_ignored_entries_handles_submodule_targets_without_blocking_other_paths(tmp_path):
-    import os
-
-    module_repo = create_repository(tmp_path / "mod")
-    (module_repo / ".gitignore").write_text("ign.yaml\n")
-    (module_repo / "shared.yaml").write_text("x: 1\n")
-    (module_repo / "ign.yaml").write_text("y: 2\n")
-    run_git(module_repo, "add", ".gitignore", "shared.yaml")
-    run_git(module_repo, "commit", "-qm", "mod files")
-
-    root = create_repository(tmp_path / "proj")
-    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "sub")
-    (root / "sub/ign.yaml").write_text("y: 2\n")
-    (root / ".gitignore").write_text("secret.yaml\n")
-    (root / "secret.yaml").write_text("s: 1\n")
-    os.symlink("sub/shared.yaml", root / "link_ok.yaml")
-    os.symlink("sub/ign.yaml", root / "link_ign.yaml")
-    run_git(root, "add", ".gitignore", "link_ok.yaml", "link_ign.yaml")
-    run_git(root, "commit", "-qm", "add links")
-
-    found_ok = dict(gitutil.ignored(root, [root / "link_ok.yaml", root / "secret.yaml"], follow_links=True))
-    assert set(found_ok) == {"secret.yaml"}
-    found_ign = dict(gitutil.ignored(root, [root / "link_ign.yaml", root / "secret.yaml"], follow_links=True))
-    assert set(found_ign) == {"sub/ign.yaml", "secret.yaml"}
-
-
-def test_submodules_detects_index_flag_hidden_edits(tmp_path):
-    module_repo = create_repository(tmp_path / "mod")
-    root = create_repository(tmp_path / "proj")
-    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "m")
-    run_git(root, "commit", "-qm", "add submodule")
-    run_git(root / "m", "update-index", "--assume-unchanged", "a.txt")
-    (root / "m/a.txt").write_text("hidden edit\n")
-    assert gitutil.submodules(root)[0]["dirty"] is True
-
-
-def test_lineage_content_blob_reads_registered_submodule_blob(tmp_path):
-    import os
-
-    from snakemolt import lineage
-
-    module_repo = create_repository(tmp_path / "mod")
-    (module_repo / "tracked.smk").write_text("#: @module: m\n")
-    run_git(module_repo, "add", "tracked.smk")
-    run_git(module_repo, "commit", "-qm", "add smk")
-    expected = gitutil.git(module_repo, "rev-parse", "HEAD:tracked.smk").strip()
-
-    root = create_repository(tmp_path / "proj")
-    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_repo), "vendor")
-    (root / "workflow/rules").mkdir(parents=True)
-    os.symlink("../../vendor/tracked.smk", root / "workflow/rules/base.smk")
-    run_git(root, "add", "workflow/rules/base.smk")
-    run_git(root, "commit", "-qm", "link vendor smk")
-    assert lineage._content_blob(root, root / "workflow/rules/base.smk") == expected
 
 
 def test_crlf_file_with_text_auto_is_not_reported_as_hidden_edit(tmp_path):

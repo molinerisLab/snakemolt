@@ -13,46 +13,43 @@ pytestmark = pytest.mark.integration
 TOP_WORDS_OUTPUT = "results/stats/top_words.tsv"
 
 
-def test_dirty_submodule_patch_roundtrip_and_inheritance(example, tmp_path):
+def test_git_submodules_are_refused_until_their_files_are_tracked(example, tmp_path):
+    # A submodule's files are in no commit of the project, so neither a derivation nor a run could record them.
     project = example
+    project.snakemolt("new", "base")
+    project.commit()
+    project.snakemake("base")
     module_source = tmp_path / "module"
     module_source.mkdir()
     project.git("-C", str(module_source), "init", "-q")
     (module_source / "script.py").write_text("print('original')\n")
     project.git("-C", str(module_source), "add", ".")
     project.git("-C", str(module_source), "commit", "-qm", "module")
-    module_relative_path = "workflow/modules/extra module"
-    project.git(
-        "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_source), module_relative_path
-    )
-    project.snakemolt("new", "base")
+    module_path = "workflow/modules/extra module"
+    project.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module_source), module_path)
     project.commit()
-    module = project.root / module_relative_path
-    script = module / "script.py"
-    script.write_bytes(b"print('staged')\r\n")
-    project.git("-C", module_relative_path, "add", "script.py")
-    script.write_bytes(b"print('final')\r\n")
-    binary = module / "new file.bin"
-    binary.write_bytes(b"\x00\x01\xff\xfe")
-    project.snakemake("base")
-    record = project.run_records("base")[0]["git"]["modules"][0]
-    assert not project.run_records("base")[0]["git"]["dirty"]
-    assert record["dirty"] and record["path"] == module_relative_path
-    assert record["untracked"][0]["path"] == "new file.bin"
-    assert not record["patch_truncated"]
-    trace_output = project.snakemolt("trace", "results/base/results/stats/top_words.tsv").stdout
-    assert (
-        "+ uncommitted changes" in trace_output
-        and f"uncommitted changes in {module_relative_path}:" in trace_output
-    )
-    project.snakemolt("derive", "base", "kid", "--copy")
-    patch = project.root / "results/kid/.runs/inherited" / record["patch"]
-    restored = tmp_path / "restored"
-    project.git("clone", "-q", str(module_source), str(restored))
-    project.git("-C", str(restored), "checkout", "-q", record["commit"])
-    project.git("-C", str(restored), "apply", "--binary", str(patch))
-    assert (restored / "script.py").read_bytes() == script.read_bytes()
-    assert (restored / binary.name).read_bytes() == binary.read_bytes()
+
+    for refused in (
+        project.snakemake("base", "-n", check=False),
+        project.snakemolt("run", "base", "-n", check=False),
+        project.snakemolt("derive", "base", "kid", check=False),
+        project.snakemolt("check", check=False),
+    ):
+        output = refused.stdout + refused.stderr
+        assert refused.returncode != 0
+        assert "Git submodules are not supported" in output and module_path in output
+    assert not (project.root / "config/kid.yaml").exists()
+    assert "base" in project.snakemolt("tree").stdout
+    assert "succeeded" in project.snakemolt("trace", "results/base/" + TOP_WORDS_OUTPUT).stdout
+
+    # the way out that the message describes
+    project.git("rm", "-q", "--cached", module_path)
+    (project.root / module_path / ".git").unlink()
+    (project.root / ".gitmodules").unlink()
+    project.commit()
+    assert project.git("ls-files", module_path).strip() == f"{module_path}/script.py"
+    project.snakemolt("check")
+    project.snakemolt("derive", "base", "kid")
 
 
 def test_concurrent_runs_claim_only_their_own_jobs(example):
