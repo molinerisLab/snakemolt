@@ -89,6 +89,8 @@ base  [last run succeeded]
 └── long_words  [never run]
 ```
 
+To browse the commands and read a guide to each, run `snakemolt` alone in a terminal.
+
 The [tutorial in this checkout](docs/tutorial/index.md) walks through private rules and scripts, reuse, promotion, tracing results, generated documentation, restoring a clone and adapting the Snakefile. The [command and Snakefile reference](docs/tutorial/reference.md) links each operation to a worked example.
 
 ## Install

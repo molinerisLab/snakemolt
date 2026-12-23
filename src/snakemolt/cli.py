@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from .errors import SnakemoltError
+from .guide import add_guides, command_parsers
 from .project import Project
 from .txn import interrupted_operations
 
@@ -334,39 +336,43 @@ def parser() -> argparse.ArgumentParser:
     root_parser.add_argument(
         "-C", "--project", metavar="DIR", help="project directory (default: search upwards from here)"
     )
-    commands = root_parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    commands = root_parser.add_subparsers(dest="command", required=False, metavar="COMMAND")
 
     command = commands.add_parser("init", help="create a project skeleton")
-    command.add_argument("directory")
+    command.add_argument("directory", help="folder to create")
     command.add_argument("--example", action="store_true", help="include a small example workflow")
     command.add_argument("--name", help="project name (default: the directory name)")
     command.set_defaults(func=cmd_init)
 
     command = commands.add_parser("new", help="create an analysis over config/defaults.yaml")
-    command.add_argument("name")
+    command.add_argument("name", help="name of the new analysis")
     command.set_defaults(func=cmd_new)
 
     command = commands.add_parser(
         "restore", help="create missing working directories of tracked analyses (e.g. after a clone)"
     )
-    command.add_argument("analyses", nargs="*", help="default: every analysis")
+    command.add_argument("analyses", nargs="*", help="analyses to restore (default: every analysis)")
     _add_reuse_options(command)
     command.set_defaults(func=cmd_restore)
 
     command = commands.add_parser("derive", help="create a live child analysis")
-    command.add_argument("parent")
-    command.add_argument("child")
+    command.add_argument("parent", help="analysis to start from")
+    command.add_argument("child", help="name of the new analysis")
     command.add_argument("--worktree", action="store_true", help="isolate the child on a new Git branch")
     _add_reuse_options(command)
     command.set_defaults(func=cmd_derive)
 
     command = commands.add_parser("run", help="run Snakemake for an analysis (extra arguments go to Snakemake)")
-    command.add_argument("analysis")
-    command.add_argument("snakemake_args", nargs=argparse.REMAINDER)
+    command.add_argument("analysis", help="analysis to run")
+    command.add_argument(
+        "snakemake_args",
+        nargs=argparse.REMAINDER,
+        help="Snakemake options, such as -c8 for eight cores or -n for a dry run",
+    )
     command.set_defaults(func=cmd_run)
 
     command = commands.add_parser("show-config", help="effective configuration and the origin of each value")
-    command.add_argument("analysis")
+    command.add_argument("analysis", help="analysis to show")
     command.add_argument("--plain", action="store_true", help="omit origins")
     command.set_defaults(func=cmd_show_config)
 
@@ -374,21 +380,14 @@ def parser() -> argparse.ArgumentParser:
     command.set_defaults(func=cmd_tree)
 
     command = commands.add_parser("freeze", help="detach an analysis from live inheritance")
-    command.add_argument("analysis")
+    command.add_argument("analysis", help="analysis to freeze")
     command.set_defaults(func=cmd_freeze)
 
     command = commands.add_parser(
         "promote",
         help="promote changes into an ancestor (full: immediate parent and freezes child; selective: --config keeps source live)",
-        description=(
-            "Without selectors, performs FULL promotion into the immediate parent and freezes the child.\n"
-            "With one or more --config selectors, moves only those settings into --to (default: immediate\n"
-            "parent) while keeping the source live and everything else private. Rules and scripts move\n"
-            "only with full promotion. Promotion never modifies shared files, run records, or outputs."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    command.add_argument("analysis")
+    command.add_argument("analysis", help="analysis whose changes move up")
     command.add_argument(
         "--to",
         metavar="ANCESTOR",
@@ -414,15 +413,15 @@ def parser() -> argparse.ArgumentParser:
     command.set_defaults(func=cmd_promote)
 
     command = commands.add_parser("delete", help="delete an analysis that has no live children")
-    command.add_argument("analysis")
+    command.add_argument("analysis", help="analysis to delete")
     command.add_argument("--workdir", action="store_true", help="also remove results/<analysis>/")
     command.set_defaults(func=cmd_delete)
 
     command = commands.add_parser(
         "override", help="add a private rule override stub or copy a rule's script privately"
     )
-    command.add_argument("analysis")
-    command.add_argument("rule")
+    command.add_argument("analysis", help="analysis that gets its own version")
+    command.add_argument("rule", help="shared rule to change")
     command.add_argument(
         "--script",
         action="store_true",
@@ -435,25 +434,64 @@ def parser() -> argparse.ArgumentParser:
     command.set_defaults(func=cmd_check)
 
     command = commands.add_parser("diff", help="compare two analyses, or the runs that produced two outputs")
-    command.add_argument("a")
-    command.add_argument("b")
+    command.add_argument("a", help="first analysis or output file")
+    command.add_argument("b", help="second analysis or output file")
     command.add_argument("--recorded", action="store_true", help="compare the last recorded runs")
     command.set_defaults(func=cmd_diff)
 
     command = commands.add_parser("trace", help="which run wrote an output")
-    command.add_argument("path")
+    command.add_argument("path", help="output file")
     command.set_defaults(func=cmd_trace)
 
     command = commands.add_parser("docs", help="generated reference documentation")
-    command.add_argument("docs_command", choices=["build", "check"])
+    command.add_argument(
+        "docs_command", choices=["build", "check"], help="build the pages, or check that they are up to date"
+    )
     command.set_defaults(func=cmd_docs)
+    add_guides(root_parser)
     return root_parser
 
 
-def main(argv=None) -> int:
-    args = parser().parse_args(argv)
+def _run_from_menu(root_parser: argparse.ArgumentParser, project_option: str | None) -> int:
+    """Choose a command in the menu, ask for what it needs and run it as if it had been typed."""
+    # Imported here because the questions load readline, which typed commands do not need.
+    from . import menu
+    from .command_form import ask_command
+
+    if not menu.can_show_menu():
+        root_parser.error("the following arguments are required: COMMAND")
     try:
-        exit_code = args.func(args)
+        project = Project.find(project_option)
+    except SnakemoltError:
+        if project_option is not None:
+            raise
+        project = None
+
+    commands = command_parsers(root_parser)
+    unavailable = menu.unavailable_commands(commands, project)
+    global_options = [] if project_option is None else ["-C", project_option]
+    selected = "init" if project is None else "new"
+    while True:
+        selected = menu.pick_command(commands, selected, unavailable)
+        if selected is None:
+            return 0
+        arguments = ask_command(root_parser, selected, project, global_options)
+        if arguments is not None:
+            # readline, loaded by the questions, sets these: the command must not inherit a fixed size.
+            for name in ("LINES", "COLUMNS"):
+                if name not in os.environ:
+                    os.unsetenv(name)
+            return main(arguments)
+
+
+def main(argv=None) -> int:
+    root_parser = parser()
+    args = root_parser.parse_args(argv)
+    try:
+        if args.command is None:
+            exit_code = _run_from_menu(root_parser, args.project)
+        else:
+            exit_code = args.func(args)
     except SnakemoltError as e:
         print(f"snakemolt: {e}", file=sys.stderr)
         return 2

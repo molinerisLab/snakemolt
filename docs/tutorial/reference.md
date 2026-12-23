@@ -1,6 +1,6 @@
 # Command and Snakefile reference
 
-Run project commands from a directory inside the project. Snakemolt searches upward for `snakemolt.toml`. From elsewhere, put the global option before the command, as in `snakemolt -C demo tree` (`--project demo` also works). Use `snakemolt --version` for the installed version and `snakemolt promote --help` for help with a particular command.
+Run project commands from a directory inside the project. Snakemolt searches upward for `snakemolt.toml`. From elsewhere, put the global option before the command, as in `snakemolt -C demo tree` (`--project demo` also works). Use `snakemolt --version` for the installed version and `snakemolt promote --help` for a guide to a particular command and its options. Run `snakemolt` alone to open a menu of all commands with a guide to each. Choose a command and answer its questions. Snakemolt then shows the full command and runs it only if you answer `y`. The menu needs a terminal of at least 70x20. When input or output is not a terminal, as in most CI, `snakemolt` alone prints an error and exits with status 2.
 
 The examples below use names from the tutorial. Follow the linked lesson for the starting files, a runnable sequence and the expected result.
 
