@@ -148,7 +148,7 @@ GROUPS: dict[str, dict[str, CommandGuide]] = {
         "diff": CommandGuide(
             purpose=(
                 "Compare the settings, rules and scripts of two analyses. Give two output files instead to "
-                "compare the runs that wrote them."
+                "compare what they were made from, back to the input files. Their contents are not compared."
             ),
             use_when="you want to know why two results differ.",
             example="snakemolt diff base top10",

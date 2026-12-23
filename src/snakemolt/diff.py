@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import overrides, runs, scripts, yamlio
+from . import gitutil, origins, overrides, runs, scripts, yamlio
 from .errors import SnakemoltError
 from .project import Project
 from .resolve import MISSING, format_config_value, pointer, resolve
@@ -213,6 +213,8 @@ def _render_comparison(
     compare_scripts: bool = True,
     compare_script_digest: bool = True,
     script_note: str | None = None,
+    origin_changes: list[str] | None = None,
+    origin_notes: list[str] | None = None,
 ) -> str:
     """``left_added``/``right_added`` are None for a run record older than the added-rule fingerprints."""
     lines = list(header or [])
@@ -240,8 +242,15 @@ def _render_comparison(
     if script_changes:
         lines.append(f"Scripts ({left_title} | {right_title}):")
         lines += [f"  {root}: {left_value} | {right_value}" for root, left_value, right_value in script_changes]
-    if not (config_changes or rule_changes or added_rule_changes or script_changes or producer_changes):
-        lines.append(f"No differences in configuration or rule versions between {left_title} and {right_title}.")
+    lines += origin_changes or []
+    if not (
+        config_changes or rule_changes or added_rule_changes or script_changes or producer_changes or origin_changes
+    ):
+        compared = "in configuration or rule versions"
+        if origin_changes is not None:
+            compared = "found in configuration, rules, scripts or input files"
+        lines.append(f"No differences {compared} between {left_title} and {right_title}.")
+    lines += origin_notes or []
     old = [title for title, added in ((left_title, left_added), (right_title, right_added)) if added is None]
     if old:
         lines.append(
@@ -269,6 +278,28 @@ def _record_header(label: str, run_record: dict, extra: str = "") -> str:
     if run_record.get("divergent"):
         header_parts.append(f"divergent: {json.dumps(run_record.get('cli_overrides'))}")
     return f"{label}: " + ", ".join(header_parts) + extra
+
+
+def _shared_files_hint(project: Project, left_record: dict, right_record: dict) -> list[str]:
+    """How to see changes of shared workflow files between the commits of two runs, if there are any."""
+    commits = [(record.get("git") or {}).get("commit") for record in (left_record, right_record)]
+    if not all(commits) or commits[0] == commits[1]:
+        return []
+    workflow = project.rel(project.workflow_dir)
+    private = [project.analysis_scripts_dir, *(project.rules_file(name) for name in project.analyses())]
+    excluded = [f":(exclude){project.rel(path)}" for path in private]
+    if not gitutil.git(project.root, "diff", "--name-only", *commits, "--", workflow, *excluded, check=False):
+        return []
+    return [
+        f"Shared files under {workflow}/ changed between the two commits. To see how:",
+        f"  git diff {commits[0][:10]} {commits[1][:10]} -- {workflow}",
+    ]
+
+
+def _origins(project: Project, output_trace: Trace) -> origins.Origins:
+    versions = output_trace.record.get("rule_versions") or {}
+    roots = {version[0]: root for root, chain in versions.items() for version in chain}
+    return origins.collect(project, output_trace.analysis, output_trace.output, roots)
 
 
 def diff(project: Project, left_name: str, right_name: str, recorded: bool = False) -> str:
@@ -333,6 +364,7 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
             compare_scripts=compare_scripts,
             compare_script_digest=compare_digests,
             script_note=script_note,
+            origin_notes=_shared_files_hint(project, records[left_name], records[right_name]),
         )
     if recorded:
         raise SnakemoltError("--recorded compares two analyses' last runs; give two analysis names.")
@@ -358,6 +390,12 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
         left_trace.record.get("script_fingerprint_version"),
         right_trace.record.get("script_fingerprint_version"),
     )
+    added = {*(left_trace.record.get("added_rules") or {}), *(right_trace.record.get("added_rules") or {})}
+    origin_changes, origin_notes = origins.compare(
+        _origins(project, left_trace), _origins(project, right_trace), already_shown=added
+    )
+    if "Rule code:" in origin_changes:
+        origin_notes += _shared_files_hint(project, left_trace.record, right_trace.record)
     return _render_comparison(
         left_label,
         right_label,
@@ -379,6 +417,8 @@ def diff(project: Project, left_name: str, right_name: str, recorded: bool = Fal
         compare_scripts=compare_scripts,
         compare_script_digest=compare_digests,
         script_note=script_note,
+        origin_changes=origin_changes,
+        origin_notes=origin_notes,
     )
 
 

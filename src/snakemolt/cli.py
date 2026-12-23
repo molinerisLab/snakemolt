@@ -501,7 +501,7 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("check", help="resolve, validate and lint every analysis")
     command.set_defaults(func=cmd_check)
 
-    command = commands.add_parser("diff", help="compare two analyses, or the runs that produced two outputs")
+    command = commands.add_parser("diff", help="compare two analyses, or what two outputs were made from")
     command.add_argument("a", help="first analysis or output file")
     command.add_argument("b", help="second analysis or output file")
     command.add_argument("--recorded", action="store_true", help="compare the last recorded runs")

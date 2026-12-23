@@ -11,7 +11,7 @@ Two related analyses, two tables that disagree: which settings differ between th
 | Would the two analyses use different settings or rules today? | `diff` with two analysis names resolves the current definitions. |
 | Did the most recent runs use different settings? | `diff --recorded` with two names reads the last local run record in each working directory. |
 | Which run wrote this particular file? | `trace` checks the file and its Snakemake metadata against the recorded writer. |
-| Why do these two particular files differ? | `diff` with two output paths compares their writers, including inherited writers. |
+| Why do these two particular files differ? | `diff` with two output paths compares what they were made from, back to the input files. |
 
 ## Compare two analyses
 
@@ -118,7 +118,7 @@ top10:results/count/s1.counts.tsv
 
 ## Compare two results
 
-`diff` also takes two files. It traces each one and compares the runs that wrote them. Compare the two summary tables of `long_words` and `top10`:
+`diff` also takes two files. It does not compare their contents. It traces each one and compares what it was made from: the run that wrote it, and every rule and input file behind it. Compare the two summary tables of `long_words` and `top10`:
 
 ```bash { .copy title="Run in terminal" }
 snakemolt diff results/long_words/results/stats/top_words.tsv results/top10/results/stats/top_words.tsv
@@ -132,6 +132,21 @@ Configuration (long_words:results/stats/top_words.tsv | top10:results/stats/top_
   /stats/top_n: 3 | 10
 ```
 
-Here the left-hand table excluded short words and kept three rows. The right-hand table admitted one-letter words and kept ten. Those settings belong to the runs that wrote the files, even if a newer run later touched other outputs. `diff --recorded` and output-based `diff` also compare recorded script identities (treating older run records without script identity fields as unknown rather than reusing incompatible hashes), and `trace` prints the managed private script path, owner, and digest when a rule ran with a private script. To get back the exact workflow code as well, check out the commit that `trace` names. If the run had uncommitted changes, `trace` also lists the patch the run record saved; apply it with `git apply`.
+Here the left-hand table excluded short words and kept three rows. The right-hand table admitted one-letter words and kept ten. Those settings belong to the runs that wrote the files, even if a newer run later touched other outputs.
+
+If the settings agree, the cause can be a shared rule or an input file that changed between the two runs. `diff` follows both files back through Snakemake's metadata and names it:
+
+```text
+Rule code:
+  count_words: different
+Input files:
+  data/s1.txt: different content
+Shared files under workflow/ changed between the two commits. To see how:
+  git diff f05731e30c aef9313af3 -- workflow
+```
+
+Only rules and inputs that the two files were made from are listed. Snakemake records no checksum of folders and of files above 1 MB. If such an input changed since one of the results was made, `diff` lists it under *May differ*. Software versions are not compared: they are in the run record that `trace` names. With `--recorded`, `diff` only says whether shared workflow files changed between the two commits, so give two files to find out which rules and inputs matter.
+
+`diff --recorded` and output-based `diff` also compare recorded script identities (treating older run records without script identity fields as unknown rather than reusing incompatible hashes), and `trace` prints the managed private script path, owner, and digest when a rule ran with a private script. To get back the exact workflow code as well, check out the commit that `trace` names. If the run had uncommitted changes, `trace` also lists the patch the run record saved; apply it with `git apply`.
 
 Next: [documentation generated from the workflow](08-docs.md).

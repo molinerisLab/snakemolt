@@ -330,7 +330,7 @@ def _verdict(workdir: Path, path: str, metadata: dict, claim: dict | None, curre
     return None
 
 
-def _relative_workdir_path(rel: str) -> str | None:
+def relative_workdir_path(rel: str) -> str | None:
     """``rel`` normalized if it names a path inside the working directory, else None."""
     if os.path.isabs(rel):
         return None
@@ -352,7 +352,7 @@ def _dependent_outputs(
         path: [
             relative_input
             for input_path in metadata.get("input") or []
-            if isinstance(input_path, str) and (relative_input := _relative_workdir_path(input_path))
+            if isinstance(input_path, str) and (relative_input := relative_workdir_path(input_path))
         ]
         for _metadata_file, path, metadata in entries
     }
@@ -421,7 +421,7 @@ def _input_problem(metadata: dict, destination: Path, digests: dict[Path, str], 
     for name in metadata.get("input") or []:
         if not isinstance(name, str) or "://" in name:
             return INPUT_UNKNOWN
-        inside = _relative_workdir_path(name)
+        inside = relative_workdir_path(name)
         if inside is not None:
             parts = Path(inside).parts
             if not parts or parts[0] in ENTRY_POINTS:
