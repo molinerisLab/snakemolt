@@ -85,11 +85,6 @@ class Project:
         return self.root / "results"
 
     def workdir(self, name: str) -> Path:
-        # A managed checkout publishes only its own analysis into the primary
-        # results directory. Other definitions in the branch stay local.
-        store = self.state_dir / "shared-results"
-        if name == self.root.name and store.is_symlink():
-            return store / name
         return self.results_dir / name
 
     def workdir_links(self, name: str) -> dict[str, str]:

@@ -17,8 +17,8 @@ Try a stricter threshold, another aligner or a subset of the samples without cop
 - **Selective or full promotion.** Send a single reviewed setting (`--config`) back to any strict live ancestor (`--to`) while the child stays live and its other changes stay private, or run `snakemolt promote <child>` without selectors to move all changes, including rules and private scripts, into the immediate parent and freeze the child.
 - **Freeze** an analysis when its results go into a figure: it keeps its full configuration, inherited rule overrides, and materialized copies of inherited private scripts, and stops following its parent.
 - **Executed runs leave a record** (unless `--no-hooks` is passed): the configuration used, the Git commit, the software versions, and which rule wrote each output.
-- **[Isolated variants](docs/tutorial/09-restore.md#derive-an-isolated-variant)** use their own branch. Run `snakemolt derive base trial --worktree --copy` to edit the entire workflow independently and keep the trial’s results in the primary project.
-- **[Git worktrees](docs/tutorial/09-restore.md#try-a-change-in-a-git-worktree)** let you test a workflow change in a separate checkout. Share the Conda cache and use `derive --from` or `restore --from` with a reuse mode to bring over verified results.
+- **[Workspaces](docs/tutorial/09-restore.md#try-a-change-in-a-workspace)** let you try a change to shared code, such as a script or a module, in a second copy of the project with its own results. `snakemolt workspace add trial base` creates one, `snakemolt save` commits your changes, and `snakemolt workspace keep` or `remove` brings everything back or discards it. You need no Git commands.
+- **[Other checkouts](docs/tutorial/09-restore.md#use-another-checkout-yourself)** of the project, clones or Git worktrees, can supply verified results to `derive --from` and `restore --from`.
 - **Plain Snakemake underneath.** Each analysis has its own working directory under `results/`, where `snakemake` works as usual.
 
 ## A quick look

@@ -31,11 +31,10 @@ def ask_command(
     command_parser = command_parsers(root_parser)[name]
     command_parser.print_help()
     print()
-    choices = {argument.dest: _choices(argument, project) for argument in positionals(command_parser)}
     try:
         while True:
             try:
-                arguments = _ask_arguments(command_parser, choices, read_line)
+                arguments = _ask_arguments(command_parser, project, read_line)
                 if arguments is None:
                     return None
                 command_line = [*global_options, name, *arguments]
@@ -61,6 +60,10 @@ def _choices(argument: argparse.Action, project: Project | None) -> list[str]:
         return []
     if argument.dest in ANALYSIS_ARGUMENTS:
         return project.analyses()
+    if argument.dest == "workspace":
+        from .workspaces import find_all
+
+        return [workspace.name for workspace in find_all(project)]
     if argument.dest == "rule":
         from .lifecycle import known_rules
 
@@ -69,7 +72,7 @@ def _choices(argument: argparse.Action, project: Project | None) -> list[str]:
 
 
 def _ask_arguments(
-    command_parser: argparse.ArgumentParser, choices: dict[str, list[str]], read_line: ReadLine
+    command_parser: argparse.ArgumentParser, project: Project | None, read_line: ReadLine
 ) -> list[str] | None:
     """The command's arguments and options as typed words, or None if a required answer is left empty."""
     words: list[str] = []
@@ -79,10 +82,20 @@ def _ask_arguments(
             takes_snakemake_options = True
             continue
         several = argument.nargs == "*"
-        answers = _ask_argument(argument, choices[argument.dest], several, read_line)
+        answers = _ask_argument(argument, _choices(argument, project), several, read_line)
         if not answers and not several:
             return None
         words += answers
+        if isinstance(argument, argparse._SubParsersAction) and answers[0] in argument.choices:
+            more = _ask_arguments(argument.choices[answers[0]], project, read_line)
+            return None if more is None else words + more
+
+    for option in options(command_parser):
+        if option.required:
+            answers = _ask_argument(option, [], False, read_line)
+            if not answers:
+                return None
+            words += [option.option_strings[-1], *answers]
 
     if takes_snakemake_options or options(command_parser):
         if takes_snakemake_options:

@@ -36,7 +36,7 @@ def _print_outcome(project: Project | None, outcome) -> None:
     if project is not None:
         commit_suggestion = outcome.suggestion(project)
         if commit_suggestion:
-            print(f"\nSuggested commit (snakemolt never commits):\n  {commit_suggestion}")
+            print(f"\nSuggested commit (or 'snakemolt save -m MESSAGE' to commit every change):\n  {commit_suggestion}")
 
 
 # --- commands --------------------------------------------------------------------------
@@ -100,14 +100,6 @@ def cmd_derive(args):
     from .reuse import make_reuse, report
 
     project = _find_project(args)
-    if args.worktree:
-        from .variants import derive_worktree
-
-        if args.source is not None or args.method == "hardlink":
-            raise SnakemoltError("--worktree seeds from the parent using --reuse-results or --copy only.")
-        destination, outcome = derive_worktree(project, args.parent, args.child, args.method, args.dry_run)
-        _print_outcome(destination, outcome)
-        return
     source = _resolve_reuse_source(args, project)
     if args.dry_run:
         check_name(args.parent)
@@ -149,9 +141,6 @@ def _check_run_args(extra: list[str]) -> None:
 
 def cmd_run(args):
     project = _find_project(args)
-    from .variants import checkout_for
-
-    project = checkout_for(project, args.analysis)
     workdir = project.workdir(args.analysis)
     if not project.exists(args.analysis):
         raise SnakemoltError(f"Analysis {args.analysis!r} does not exist.")
@@ -183,12 +172,18 @@ def cmd_show_config(args):
 
 
 def cmd_tree(args):
+    from .input_links import main_project
     from .inspection import tree
+    from .workspaces import describe_all
 
     project = _find_project(args)
     for message in interrupted_operations(project):
         print(f"snakemolt: {message}", file=sys.stderr)
-    sys.stdout.write(tree(project))
+    main = main_project(project)
+    if main is not None:
+        print(f"Workspace {project.root.name} of {main.root}")
+    workspaces = describe_all(project)
+    sys.stdout.write(tree(project) + (f"\n{workspaces}" if workspaces else ""))
 
 
 def cmd_freeze(args):
@@ -234,6 +229,42 @@ def cmd_override(args):
 
     project = _find_project(args)
     _print_outcome(project, override(project, args.analysis, args.rule, script=args.script))
+
+
+def cmd_workspace_add(args):
+    from .workspaces import add
+
+    _print_outcome(None, add(_find_project(args), args.name, args.analyses, args.method, args.dry_run))
+
+
+def cmd_workspace_list(args):
+    from .workspaces import describe_all, require_main
+
+    project = _find_project(args)
+    require_main(project)
+    sys.stdout.write(
+        describe_all(project) or "No workspaces yet: create one with 'snakemolt workspace add NAME'.\n"
+    )
+
+
+def cmd_workspace_keep(args):
+    from .workspaces import keep
+
+    project = _find_project(args)
+    _print_outcome(project, keep(project, args.workspace, args.replace, args.dry_run))
+
+
+def cmd_workspace_remove(args):
+    from .workspaces import remove
+
+    _print_outcome(None, remove(_find_project(args), args.workspace, args.discard_results))
+
+
+def cmd_save(args):
+    from .save import save
+
+    project = _find_project(args)
+    _print_outcome(project, save(project, args.message, allow_large=args.allow_large, dry_run=args.dry_run))
 
 
 def cmd_check(args):
@@ -295,7 +326,7 @@ def cmd_docs(args):
 # --- parser ----------------------------------------------------------------------------
 
 
-def _add_reuse_options(command: argparse.ArgumentParser) -> None:
+def _add_reuse_modes(command: argparse.ArgumentParser) -> None:
     reuse_methods = command.add_mutually_exclusive_group()
     reuse_methods.add_argument(
         "--reuse-results",
@@ -318,6 +349,10 @@ def _add_reuse_options(command: argparse.ArgumentParser) -> None:
         const="hardlink",
         help="share files by hard link (WARNING: in-place writes change both checkouts)",
     )
+
+
+def _add_reuse_options(command: argparse.ArgumentParser) -> None:
+    _add_reuse_modes(command)
     command.add_argument(
         "--from",
         dest="source",
@@ -358,7 +393,6 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("derive", help="create a live child analysis")
     command.add_argument("parent", help="analysis to start from")
     command.add_argument("child", help="name of the new analysis")
-    command.add_argument("--worktree", action="store_true", help="isolate the child on a new Git branch")
     _add_reuse_options(command)
     command.set_defaults(func=cmd_derive)
 
@@ -429,6 +463,40 @@ def parser() -> argparse.ArgumentParser:
         "without modifying the shared script",
     )
     command.set_defaults(func=cmd_override)
+
+    command = commands.add_parser("workspace", help="try a change to shared code in a second copy of the project")
+    actions = command.add_subparsers(
+        dest="action", required=True, metavar="ACTION", help="what to do with a workspace"
+    )
+    action = actions.add_parser("add", help="create a workspace, or bring one back from its branch")
+    action.add_argument("name", help="name of the workspace")
+    action.add_argument("analyses", nargs="*", help="analyses whose results to bring along (default: none)")
+    _add_reuse_modes(action)
+    action.add_argument("--dry-run", action="store_true", help="only show what would be created")
+    action.set_defaults(func=cmd_workspace_add)
+    action = actions.add_parser("list", help="show the workspaces and what is left to keep")
+    action.set_defaults(func=cmd_workspace_list)
+    action = actions.add_parser("keep", help="bring a workspace's commits and new results into the main project")
+    action.add_argument("workspace", help="workspace to keep")
+    action.add_argument(
+        "--replace", action="store_true", help="put its results in the place of existing ones, which are set aside"
+    )
+    action.add_argument("--dry-run", action="store_true", help="only show what would be brought")
+    action.set_defaults(func=cmd_workspace_keep)
+    action = actions.add_parser("remove", help="delete a workspace, after checking that nothing gets lost")
+    action.add_argument("workspace", help="workspace to remove")
+    action.add_argument(
+        "--discard-results", action="store_true", help="also delete results and ignored files that exist only there"
+    )
+    action.set_defaults(func=cmd_workspace_remove)
+
+    command = commands.add_parser("save", help="commit every change with Git")
+    command.add_argument("-m", "--message", required=True, help="what you changed, in a few words")
+    command.add_argument(
+        "--allow-large", action="store_true", help="also save files larger than 10 MB (Git keeps them forever)"
+    )
+    command.add_argument("--dry-run", action="store_true", help="only list what would be saved")
+    command.set_defaults(func=cmd_save)
 
     command = commands.add_parser("check", help="resolve, validate and lint every analysis")
     command.set_defaults(func=cmd_check)

@@ -1,6 +1,6 @@
 # Command and Snakefile reference
 
-Run project commands from a directory inside the project. Snakemolt searches upward for `snakemolt.toml`. From elsewhere, put the global option before the command, as in `snakemolt -C demo tree` (`--project demo` also works). Use `snakemolt --version` for the installed version and `snakemolt promote --help` for a guide to a particular command and its options. Run `snakemolt` alone to open a menu of all commands with a guide to each. Choose a command and answer its questions. Snakemolt then shows the full command and runs it only if you answer `y`. The menu needs a terminal of at least 70x20. When input or output is not a terminal, as in most CI, `snakemolt` alone prints an error and exits with status 2.
+Run project commands from a directory inside the project. Snakemolt searches upward for `snakemolt.toml`. From elsewhere, put the global option before the command, as in `snakemolt -C demo tree` (`--project demo` also works). Use `snakemolt --version` for the installed version and `snakemolt promote --help` for a guide to a particular command and its options. Run `snakemolt` alone to open a menu of all commands with a guide to each. Choose a command and answer its questions. Snakemolt then shows the full command and runs it only if you answer `y`. The menu needs a terminal of at least 70x22. When input or output is not a terminal, as in most CI, `snakemolt` alone prints an error and exits with status 2.
 
 The examples below use names from the tutorial. Follow the linked lesson for the starting files, a runnable sequence and the expected result.
 
@@ -10,14 +10,13 @@ The examples below use names from the tutorial. Follow the linked lesson for the
 | --- | --- |
 | `snakemolt init demo --example` | Scaffold a project in a new or empty directory. Omit `--example` to supply your own workflow. `--name NAME` sets the project name. [Create a project](01-first-analysis.md#create-the-project) |
 | `snakemolt new base` | Create an independent root analysis over the defaults, its private YAML and its working directory. [Add an analysis](01-first-analysis.md#add-an-analysis) |
-| `snakemolt derive base trial --worktree --copy` | Create branch `variants/trial` from a clean Git project root. Use `--reuse-results` instead for reflinks, or omit both to start empty. Add `--dry-run` to preview. [Isolated variants](09-restore.md#derive-an-isolated-variant) |
 | `snakemolt derive base long_words` | Start a live child with the parent's effective settings and a fresh working directory. The private YAML and the lineage baseline belong in Git. [Derive a child](02-variants.md#derive-a-child) |
 | `snakemolt run base -c1` | Run Snakemake with the shared Snakefile and `base` working directory. Append options such as `-n` for a dry run or a target such as `results/count/s1.counts.tsv` to request one output. A run with Snakemake `--config` or `--configfile` overrides applies those values last and records the divergence. `--replace-workflow-config` and `--persistence-backend db` are refused, because Snakemolt relies on the resolved configuration and on Snakemake's lock and metadata files. [Run the workflow](01-first-analysis.md#run-it) |
 | `snakemolt restore base` | Recreate entry-point links for an existing analysis after cloning. Supply more names or omit names for every analysis. Its next run produces the missing results. If a lifecycle command was killed, `run`, `check` and `tree` say so. They also say whether `snakemolt restore` will finish it or, if its files were only partly written, undo it. If you edited one of those files since, `restore` changes nothing and names the file, so that you can keep your version. [Restore a checkout](09-restore.md) |
-| `snakemolt restore long_words --from ../demo-clone --copy` | Seed the same analysis from another checkout. All selected working directories must be absent. Omit names to restore all analyses together. [Worktree example](09-restore.md#try-a-change-in-a-git-worktree) |
-| `snakemolt derive long_words trial --from ../demo-clone --reuse-results --dry-run` | Preview a child using the local parent definition and verified results from another worktree or clone. Remove `--dry-run` to create it. [Keep an experiment](09-restore.md#keep-a-successful-experiment) |
+| `snakemolt restore long_words --from ../demo-clone --copy` | Seed the same analysis from another checkout. All selected working directories must be absent. Omit names to restore all analyses together. [Worktree example](09-restore.md#use-another-checkout-yourself) |
+| `snakemolt derive long_words trial --from ../demo-clone --reuse-results --dry-run` | Preview a child using the local parent definition and verified results from another worktree or clone. Remove `--dry-run` to create it. [Preview a transfer](09-restore.md#use-another-checkout-yourself) |
 
-Managed `derive --worktree` always uses the parent checkout as its source and rejects `--from` and `--hardlink`. For ordinary `derive` and `restore`, choose one of `--reuse-results` (reflink), `--copy` (independent copy) or `--hardlink` (in-place writes affect both). A reuse mode is required with `--from DIR` or `--dry-run`. For `restore`, reuse requires a different source checkout. For `derive`, the default source is the current checkout. Cross-checkout reuse skips results with changed or unverifiable external inputs and their dependents.
+For `derive`, `restore` and `workspace add`, choose one of `--reuse-results` (reflink), `--copy` (independent copy) or `--hardlink` (in-place writes affect both). A reuse mode is required with `--from DIR` or `--dry-run`. For `restore`, reuse requires a different source checkout. For `derive`, the default source is the current checkout. Cross-checkout reuse skips results with changed or unverifiable external inputs and their dependents. An input above 1 MB, for which Snakemake records no checksum, must be the same file or have the same content as in the source, and must not have changed there since the results were made.
 
 ## Change an analysis
 
@@ -30,6 +29,36 @@ Managed `derive --worktree` always uses the parent checkout as its source and re
 | `snakemolt promote top10 --preview` | Plan full promotion of settings, rules and private scripts into the immediate parent. Review conflicts before applying. Full promotion freezes the child. `--accept-conflicts` accepts the child's conflicting settings and certain competing overrides. A constant or helper function that another rule file defines differently always stops the promotion. [Choose names](03-overrides.md#constants-and-helper-functions). [Work through a conflict](06-promote.md#when-the-parent-changed-too) |
 | `snakemolt promote C --to A --config /count/min_length` | Selectively transfer a setting that `C` owns to a live ancestor (default: the immediate parent). Repeat `--config` to move several. Use `--preview` before applying. The child stays live. Rules and scripts move with full promotion or [by hand](06-promote.md#move-one-rule-or-script). [Select the settings to transfer](06-promote.md#selective-promotion) |
 | `snakemolt delete no_stopwords` | Remove a leaf analysis’s tracked definition and private implementation. Add `--workdir` to delete local outputs and run records as well. A live child must be frozen or deleted first. Like every command that changes or reuses an analysis, it refuses while Snakemake is running there. A run started with `--nolock` is recognised by its run record, on the computer it runs on. [Delete an analysis](04-freeze-and-check.md#delete-an-analysis) |
+
+## Save, and try changes in a workspace
+
+A workspace is a second copy of the project in `worktrees/<name>/`, on the Git branch `workspace/<name>`, with its own results. Use one to try a change to shared code, such as a script or a module. [Work through an example](09-restore.md#try-a-change-in-a-workspace). `save` and `workspace keep` are the only commands that add commits to a branch. Each command shows the Git commands that change something.
+
+| Example | What happens |
+| --- | --- |
+| `snakemolt save -m "Trim adapters"` | List every changed and new file that Git does not ignore, then commit them all. It works in the main project and in a workspace. Add `--dry-run` to only list them. |
+| `snakemolt workspace add trial base` | Create the workspace `trial` with the results of `base`, copied on write. Use `--copy` or `--hardlink` where the filesystem cannot do that. Name several analyses, or none to start without results. If the branch `workspace/trial` exists, here or on a remote, the workspace continues it. |
+| `snakemolt workspace list` | Show each workspace and what is left to keep. `snakemolt tree` shows the same list below the analyses. If you moved or copied the project folder, both also reconnect its workspaces to Git. |
+| `snakemolt workspace keep trial` | Bring the workspace's commits into the main project, and move the results of the analyses that were run in it. With `--replace`, they take the place of existing results, which are set aside in the workspace as `results/base.replaced`. If `results` is a link, or on another disk, it prints the commands that copy the results instead. Add `--dry-run` to preview. [Keep or discard a change](09-restore.md#keep-or-discard-the-change) |
+| `snakemolt workspace remove trial` | Delete the folder, and the branch if the main project has all its commits. |
+
+Run the `workspace` commands in the main project, at the root of its Git repository. They refuse to lose work:
+
+- `save` stops if a file is above 10 MB (`--allow-large` saves it anyway), a folder is a Git repository of its own, a merge has unresolved conflicts, `results` is a link that Git would track, or Git does not know your name and email.
+- `workspace add` and `workspace keep` need the main project to have no unsaved changes.
+- `workspace keep` also stops if the workspace has unsaved changes, an analysis is running, the main project has commits that the workspace lacks, or results exist already and `--replace` is missing. Results of an analysis whose last run failed or was interrupted never replace existing ones. An interrupted `keep` can be repeated.
+- `workspace remove` stops if the workspace has unsaved changes or a running analysis. It also stops if results or ignored files exist only there, and names them. `keep` does not bring files of an analysis that was not run in the workspace, or was run with `--no-hooks`: copy those by hand. `--discard-results` deletes everything.
+
+Files that Git ignores under `data/` are linked from the main project into the workspace. Editing one in place changes it for both. To link other paths, list them all in `snakemolt.toml`:
+
+```toml
+[workspace]
+link = ["data", "references"]
+```
+
+If you change an input above 1 MB that Git tracks, the rules that read it run again after `keep`, because Snakemake compares such files only by time. `keep` names these files.
+
+`new`, `derive` and `restore` in the workspace link files that appeared later. If you put your own file in the place of a link, `keep` does not bring it back, but names it.
 
 ## Inspect and document
 

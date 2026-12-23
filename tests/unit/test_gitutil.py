@@ -1,6 +1,10 @@
+import shutil
 import subprocess
 
+import pytest
+
 from snakemolt import gitutil
+from snakemolt.errors import SnakemoltError
 
 
 def run_git(cwd, *args):
@@ -396,3 +400,77 @@ def test_submodule_checkout_is_not_a_linked_worktree(tmp_path):
     run_git(module, "commit", "-qm", "project")
     run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module), "m")
     assert gitutil.main_worktree(root / "m") is None
+
+
+@pytest.mark.parametrize("how", ["moved", "copied"])
+def test_moved_or_copied_worktree_is_refused(tmp_path, how):
+    original, project = create_repository(tmp_path / "p"), tmp_path / "q"
+    run_git(original, "worktree", "add", "-q", "-b", "workspace/t", "worktrees/t")
+    gitutil.require_usable_checkout(original / "worktrees/t")
+    if how == "moved":
+        original.rename(project)
+    else:
+        shutil.copytree(original, project, symlinks=True)
+    workspace = project / "worktrees/t"
+    assert not gitutil.is_connected(workspace)
+    with pytest.raises(SnakemoltError, match="snakemolt workspace list"):
+        gitutil.require_usable_checkout(workspace)
+    gitutil.require_usable_checkout(project)
+    run_git(project, "worktree", "repair", "worktrees/t")
+    assert gitutil.is_connected(workspace)
+
+
+def test_moved_worktree_outside_the_project_names_the_git_command(tmp_path):
+    root = create_repository(tmp_path / "p")
+    run_git(root, "worktree", "add", "-q", "-b", "t", "../t")
+    root.rename(tmp_path / "q")
+    with pytest.raises(SnakemoltError, match="git worktree repair .*/t"):
+        gitutil.require_usable_checkout(tmp_path / "t")
+
+
+def test_other_checkouts_count_as_connected(tmp_path):
+    root = create_repository(tmp_path / "main")
+    module = create_repository(tmp_path / "module")
+    run_git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module), "m")
+    (tmp_path / "plain").mkdir()
+    for checkout in (root, root / "m", tmp_path / "plain", tmp_path / "missing"):
+        assert gitutil.is_connected(checkout)
+
+
+def test_current_branch(tmp_path):
+    root = create_repository(tmp_path / "p")
+    run_git(root, "checkout", "-qb", "workspace/x")
+    assert gitutil.current_branch(root) == "workspace/x"
+    run_git(root, "checkout", "-q", "--detach")
+    assert gitutil.current_branch(root) is None
+
+
+def test_exclude_adds_a_pattern_once_for_all_checkouts(tmp_path):
+    root = create_repository(tmp_path / "p")
+    run_git(root, "worktree", "add", "-q", "-b", "t", "../t")
+    exclude_file = root / ".git/info/exclude"
+    exclude_file.write_text("no newline at the end")
+    gitutil.exclude(tmp_path / "t", "/data")
+    gitutil.exclude(root, "/data")
+    assert exclude_file.read_text() == "no newline at the end\n/data\n"
+    exclude_file.unlink()
+    exclude_file.parent.rmdir()
+    gitutil.exclude(root, "/data")
+    assert exclude_file.read_text() == "/data\n"
+
+
+def test_changes_lists_files_and_marks_a_nested_repository(tmp_path):
+    root = create_repository(tmp_path / "p")
+    create_repository(root / "mod")
+    (root / "new").mkdir()
+    (root / "new/è [1].txt").write_text("new\n")
+    (root / "a.txt").unlink()
+    assert sorted(gitutil.changes(root)) == [(" D", "a.txt"), ("??", "mod/"), ("??", "new/è [1].txt")]
+
+
+def test_run_shown_prints_the_command_first(tmp_path, capsys):
+    root = create_repository(tmp_path / "p")
+    gitutil.run_shown(root, "branch", "-m", "new name".replace(" ", "-"))
+    with pytest.raises(SnakemoltError):
+        gitutil.run_shown(root, "checkout", "no such branch")
+    assert capsys.readouterr().out == "  git branch -m new-name\n  git checkout 'no such branch'\n"

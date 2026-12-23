@@ -112,3 +112,17 @@ def test_home_folder_is_expanded_in_options(project, home, capsys):
     answers = ("1", "top10", "--from ~/clone", "y")
     assert ask(*answers, name="derive", project=project) == ["derive", "base", "top10", "--from", f"{home}/clone"]
     assert f"--from {home}/clone" in capsys.readouterr().out
+
+
+def test_required_option_has_its_own_question(project, capsys):
+    prompts = []
+    answers = ("It's a try", "--dry-run", "y")
+    assert ask(*answers, name="save", project=project, prompts=prompts) == ["save", "--message", "It's a try", "--dry-run"]
+    assert prompts[0] == "message> " and "message: what you changed" in capsys.readouterr().out
+    assert ask("", name="save", project=project) is None
+
+
+def test_action_of_a_command_asks_its_own_questions(project):
+    arguments = ["workspace", "add", "trial", "base", "--copy"]
+    assert ask("1", "trial", "1", "--copy", "y", name="workspace", project=project) == arguments
+    assert ask("add", "", name="workspace", project=project) is None

@@ -90,7 +90,7 @@ Promote top10 into base (derived ...):
   No other live analysis changes.
 To see what reruns: 'snakemake -n' in results/base.
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add config/base.yaml config/lineage/base.yaml config/lineage/top10.yaml config/top10.yaml && git commit -m 'Promote top10 into base'
 ```
 

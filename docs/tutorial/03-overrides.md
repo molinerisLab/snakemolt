@@ -33,7 +33,7 @@ snakemolt override no_stopwords count_words
 Appended 'use rule count_words as count_words_no_stopwords with:' to workflow/rules/no_stopwords.smk (extends the shared rule 'count_words').
 docs/reference/ is now out of date: run 'snakemolt docs build' and commit it (CI's 'snakemolt docs check' fails until you do).
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add workflow/rules/no_stopwords.smk && git commit -m 'no_stopwords: override count_words'
 ```
 

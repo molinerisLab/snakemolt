@@ -17,7 +17,7 @@ snakemolt freeze long_words
 ```output title="Expected output"
 Froze 'long_words' from base: config/long_words.yaml now holds its full configuration.
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add config/long_words.yaml config/lineage/long_words.yaml && git commit -m 'Freeze long_words'
 ```
 

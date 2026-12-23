@@ -20,6 +20,7 @@ records are copied to ``.runs/inherited/``.
 from __future__ import annotations
 
 import errno
+import filecmp
 import hashlib
 import os
 import secrets
@@ -393,7 +394,24 @@ INPUT_CHANGED = "input-changed"
 INPUT_UNKNOWN = "input-unknown"
 
 
-def _input_problem(metadata: dict, destination: Path, digests: dict[Path, str]) -> str | None:
+def _unrecorded_input_problem(source_input: Path, own_input: Path, output: Path,
+                              compared: dict[tuple[Path, Path], bool]) -> str | None:
+    """Check an input for which Snakemake recorded no checksum (by default, any above 1 MB).
+
+    The source's own copy stands for what the job read, unless it changed after the output was made.
+    """
+    if not source_input.is_file() or not own_input.is_file():
+        return INPUT_UNKNOWN
+    if source_input.stat().st_mtime_ns > output.lstat().st_mtime_ns:
+        return INPUT_UNKNOWN
+    pair = (source_input, own_input)
+    if pair not in compared:
+        compared[pair] = source_input == own_input or filecmp.cmp(source_input, own_input, shallow=False)
+    return None if compared[pair] else INPUT_CHANGED
+
+
+def _input_problem(metadata: dict, destination: Path, digests: dict[Path, str], workdir: Path,
+                   output: str, compared: dict[tuple[Path, Path], bool]) -> str | None:
     """Check external inputs against the producing job, even when the new file is older.
 
     The destination workdir does not exist during staging. Resolve relative paths
@@ -410,10 +428,13 @@ def _input_problem(metadata: dict, destination: Path, digests: dict[Path, str]) 
                 return INPUT_UNKNOWN
             continue
         expected = checksums.get(name) if isinstance(checksums, dict) else None
-        if not isinstance(expected, str) or not expected.startswith("sha256:"):
-            return INPUT_UNKNOWN
         try:
             path = (destination / name).resolve()
+            if not isinstance(expected, str) or not expected.startswith("sha256:"):
+                problem = _unrecorded_input_problem((workdir / name).resolve(), path, workdir / output, compared)
+                if problem is not None:
+                    return problem
+                continue
             if path not in digests:
                 if not path.is_file():
                     return INPUT_UNKNOWN
@@ -456,10 +477,10 @@ def checkable(
     }
     unsafe_links = set()
     if destination is not None:
-        digests = {}
+        digests, compared = {}, {}
         for _metadata_file, path, metadata in entries:
             if verdicts[path] is None:
-                verdicts[path] = _input_problem(metadata, destination, digests)
+                verdicts[path] = _input_problem(metadata, destination, digests, workdir, path, compared)
         # A link escaping the workdir could point back into a discarded checkout
         # or silently change its referent. Drop its containing directory output too.
         for rel in candidate_inventory.links:
@@ -570,9 +591,9 @@ def _left_notes(left: dict[str, list[Path]]) -> list[str]:
         TOUCHED: ("of jobs last run with --touch stay behind",
                   "--touch updated their metadata without producing content, so the child's run rebuilds them."),
         INPUT_CHANGED: ("with changed external input stay behind",
-                        "destination data differs from the recorded checksum."),
+                        "the data differs from what these results were made from."),
         INPUT_UNKNOWN: ("with unverifiable external input or link stay behind",
-                        "a file is missing, outside the workdir via a link, or lacks a usable checksum."),
+                        "a file is missing, outside the workdir via a link, or changed in the source after these results were made."),
         SIBLING: ("of jobs with another output that stays behind also stay behind",
                   "Snakemake checks a job only when all its outputs have current metadata, so the "
                   "child's run rebuilds them."),
@@ -665,10 +686,7 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
     if probe_error is not None:
         free_bytes = shutil.disk_usage(stage).free
         command = f"restore {parent}" if child == parent else f"derive {parent} {child}"
-        managed = project.workdir(child).parent != project.results_dir and child != parent
-        if managed:
-            command += " --worktree"
-        elif source != project:
+        if source != project:
             command += f" --from {shlex.quote(str(source.root))}"
         raise SnakemoltError(
             f"Cannot {'clone' if method == 'reflink' else 'hard-link'} files from {label} "
@@ -677,7 +695,7 @@ def transfer_results(project: Project, parent: str, child: str, stage: Path, met
             f"'snakemolt {command} --copy'"
             + (
                 ""
-                if method == "hardlink" or managed
+                if method == "hardlink"
                 else ", or share the files with '--hardlink' (in-place writes affect both)"
             )
             + f". 'snakemolt {command} --reuse-results --dry-run' shows what works here."

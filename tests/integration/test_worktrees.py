@@ -135,15 +135,19 @@ def test_restore_changed_older_input_rebuilds_only_affected_jobs(baseline):
     assert not destination_project.git("status", "--porcelain")
 
 
-def test_missing_checksum_leaves_outputs_behind(baseline):
+@pytest.mark.parametrize("change, reused", [("none", True), ("other content", False), ("source newer", False)])
+def test_input_without_checksum_is_compared_with_the_source(baseline, change, reused):
     source_project = baseline
     source_project.snakemake("base", "--max-checksum-file-size", "0")
     destination_project = create_checkout(source_project)
-    command_output = destination_project.snakemolt(
-        "derive", "base", "kid", "--from", str(source_project.root), "--copy"
-    ).stdout
-    assert "unverifiable external input" in command_output
-    assert not (destination_project.root / "results/kid" / TOP_WORDS_OUTPUT).exists()
+    if change == "other content":
+        destination_project.write("data/s1.txt", "other words here\n")
+    elif change == "source newer":
+        (source_project.root / "data/s1.txt").touch()
+    destination_project.snakemolt("derive", "base", "kid", "--from", str(source_project.root), "--copy")
+    counts = destination_project.root / "results/kid/results/count"
+    assert (counts / "s1.counts.tsv").exists() is reused
+    assert (counts / "s2.counts.tsv").exists()
 
 
 def test_reuse_flags_and_preflight_are_atomic(baseline):

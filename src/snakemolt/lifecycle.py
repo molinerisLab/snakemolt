@@ -1,4 +1,4 @@
-"""Lifecycle commands. Each runs inside a :class:`~snakemolt.txn.Transaction` and never commits.
+"""Lifecycle commands. Each runs inside a :class:`~snakemolt.txn.Transaction` and commits nothing.
 
 They return an :class:`Outcome` listing the tracked files they changed and a suggested commit.
 """
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import REPOSITORY, __version__, gitutil, lineage, overrides, scripts, yamlio
 from .errors import SnakemoltError
+from .input_links import link_inputs, main_project
 from .naming import check_name
 from .project import SETTINGS_FILE, Project
 from .resolve import Resolved, read_analysis, resolve
@@ -153,14 +154,19 @@ def files_read_by(project: Project, resolved: Resolved) -> list[Path]:
 # --- restore -----------------------------------------------------------------------------
 
 
-def _worktree_notes(project: Project) -> list[str]:
-    """Best-effort setup after commit. Never replace a local cache or link user data."""
+def worktree_notes(project: Project) -> list[str]:
+    """Best-effort setup after commit. Never replace a local cache; link user data only in workspaces."""
     notes = []
     try:
         main_worktree = gitutil.main_worktree(project.root)
         if main_worktree is None:
             return notes
-        if (main_worktree / "data").is_dir() and not os.path.lexists(project.root / "data"):
+        main = main_project(project)
+        if main is not None:
+            linked = link_inputs(main, project)
+            if linked:
+                notes.append(f"Linked inputs of the main project: {', '.join(linked)}.")
+        elif (main_worktree / "data").is_dir() and not os.path.lexists(project.root / "data"):
             notes.append(
                 f"Inputs in {main_worktree / 'data'} are not linked automatically. "
                 "Make them available at the configured paths if needed."
@@ -172,7 +178,7 @@ def _worktree_notes(project: Project) -> list[str]:
             local.symlink_to(os.path.relpath(shared, local.parent), target_is_directory=True)
             notes.append(f"Linked .snakemolt/envs to {shared}.")
     except (OSError, SnakemoltError, RuntimeError) as e:
-        notes.append(f"Warning: could not share .snakemolt/envs with the main checkout: {e}")
+        notes.append(f"Warning: could not share files with the main checkout: {e}")
     return notes
 
 
@@ -219,7 +225,7 @@ def _restore_results(project: Project, names: list[str] | None, method: str,
                 notes.append("Warning: " + reuse_info["warning"])
     if not wanted:
         return Outcome(_NO_ANALYSES)
-    return Outcome("Restored " + ", ".join(wanted) + ".", notes=notes + _worktree_notes(project))
+    return Outcome("Restored " + ", ".join(wanted) + ".", notes=notes + worktree_notes(project))
 
 
 def restore(project: Project, names: list[str] | None = None, *, method: str | None = None,
@@ -267,7 +273,7 @@ def restore(project: Project, names: list[str] | None = None, *, method: str | N
     if relinked:
         parts.append("Added missing links in " + "; ".join(relinked) + ".")
     return Outcome(" ".join(parts) or "Every analysis already has its working directory.",
-                   notes=_worktree_notes(project))
+                   notes=worktree_notes(project))
 
 
 # --- new / derive ------------------------------------------------------------------------
@@ -288,7 +294,7 @@ def new(project: Project, name: str) -> Outcome:
         f"Created analysis {name!r}: {project.rel(config_path)} and results/{name}/.",
         changed=[config_path],
         commit_message=f"New analysis {name}",
-        notes=_worktree_notes(project),
+        notes=worktree_notes(project),
     )
 
 
@@ -332,7 +338,7 @@ def derive(project: Project, parent: str, child: str, reuse=None) -> Outcome:
         f"Derived {child!r} from {parent!r}{reuse_description}.",
         changed=[config_path, lineage_path],
         commit_message=f"Derive {child} from {parent}",
-        notes=notes + _worktree_notes(project),
+        notes=notes + worktree_notes(project),
     )
 
 

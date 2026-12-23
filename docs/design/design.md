@@ -24,7 +24,7 @@ Legend: **Agreed** = author decision or paper content. **Proposed** = design cho
 | Promote | Explicit command. Conflicts checked against the derivation baseline; live descendants previewed. On success: parent receives approved changes, child freezes at its pre-promotion state, no outputs copied. On failure: neither analysis changes. |
 | Packaging | One pinned Python package containing the CLI, the workflow layer, and the docs generator. |
 | Lineage storage | Tracked under `config/lineage/`. |
-| Git interaction | Lifecycle commands refuse if files they would touch have uncommitted changes; they print a suggested commit but never commit. |
+| Git interaction | Lifecycle commands refuse if files they would touch have uncommitted changes; they print a suggested commit but never commit. Only `save` and `workspace keep` add commits to a branch, and they show the Git commands they run. |
 | Ad hoc CLI config | `--config` / `--configfile` allowed, applied last, stored separately in the run record, run flagged as divergent. |
 | Scope | Core template plus a separate RNA-seq application layer. |
 
@@ -160,7 +160,7 @@ Then, in order:
 
 ## 5. Lifecycle commands
 
-All lifecycle commands: take a project-level lock (**Proposed**); refuse if files they would touch have uncommitted changes; never commit; print a suggested commit message.
+All lifecycle commands: take a project-level lock (**Proposed**); refuse if files they would touch have uncommitted changes; never commit (`save` and `workspace keep` do, see [decisions](decisions.md#workspaces-2026-12-22)); print a suggested commit message.
 
 | Command | Preconditions | Result on success | On failure |
 |---|---|---|---|

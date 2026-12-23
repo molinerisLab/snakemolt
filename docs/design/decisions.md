@@ -265,12 +265,14 @@ docs/design/     # design.md (merged plan), phase0.md (results), paper-deltas.md
 
 ## 9. Worktrees and result reuse (2026-12-15)
 
-For manually managed checkouts, Git owns worktree creation, branch management, merging and removal. Snakemolt reads Git's primary checkout to share the default Conda cache after successful lifecycle commands and to suggest a source when local results are missing. It never links user data automatically.
+For manually managed checkouts, Git owns worktree creation, branch management, merging and removal. Snakemolt reads Git's primary checkout to share the default Conda cache after successful lifecycle commands and to suggest a source when local results are missing. It never links user data automatically, except in [workspaces](#workspaces-2026-12-22).
 
 Manual cross-checkout transfers require an explicit `--from DIR` and a transfer mode on `derive` or `restore`. Definitions and tracked lineage stay local. The producing run's records travel with the outputs. A different checkout may have older, different data under identical paths, so reuse verifies external inputs against recorded checksums and omits unverifiable jobs and their dependents. See [hybrid worktrees](hybrid-worktree.md).
 
 
 ## Managed variants (2026-12-17)
+
+Replaced by [workspaces](#workspaces-2026-12-22).
 
 Explicit `derive --worktree` creates a branch and a sibling checkout from a clean source revision. The primary checkout owns persistent results. Each branch retains its own local inheritance tree. No cross-branch synchronization happens during a run. Reuse applies cross-checkout validation even when the checkout paths share a physical results root. See the [implementation plan](worktree-variants-plan.md).
 
@@ -285,3 +287,16 @@ Full promotion compares each setting with the value the child last promoted sele
 ## No Git submodules (2026-12-22)
 
 A module is an ordinary folder tracked by the project. Commands that record commits, every run and `check` refuse a repository that contains a submodule, anywhere in it: a commit of the project holds only the submodule's commit id, not the files that the run used. Supporting them needed a patch per submodule, a search for the repository that owns each file, and a second set of rules for uncommitted changes. `git add` also turns a folder obtained with `git clone` into a submodule without its files, and `git status` then looks clean. Reading old commits still recognises submodules, so that a missing file is not taken for a deleted one.
+
+## Workspaces (2026-12-22)
+
+`derive --worktree` gave a variant its own code but kept its results in the main project and read the main project's inputs. One working directory then served two definitions: a tracked input changed on the branch was ignored, the analysis stopped working after its branch was merged, and removing the checkout orphaned the results. `snakemolt workspace` replaces it.
+
+- A workspace is a locked Git worktree in `worktrees/<name>/`, on the branch `workspace/<name>`. It is an ordinary, self-contained project with its own tracked inputs and its own `results/`, so commands need no special case for it. Being inside the project folder, it is on the same filesystem, where copy on write and renames work.
+- `workspace add` gives unchanged files the times they have in the main project, and links the inputs that Git ignores with the time of their targets. Otherwise Snakemake reruns finished steps. The marker `.snakemolt/workspace.json` is written last: a workspace without it is unfinished.
+- `workspace keep` moves results by renames instead of copying them, because a rename brings every file, needs no space and is complete or not done at all. The code comes first, with a fast-forward merge, so a conflict can only happen in the workspace. Results that cannot be renamed, because a results folder is a link or on another disk, are copied by the user with the commands that `keep` prints after the merge. Results whose last run did not succeed never replace others. A working directory that holds the only copy of results is never registered as a stage of a `Transaction`, whose rollback deletes its stages.
+- After the merge, only the scripts of the kept analyses get the time of their last edit. Snakemolt compares the contents of scripts, so other analyses still notice the change. Any other file keeps the time of the merge, even under `workflow/`: with an older one, an analysis made from the previous version of an input would count as up to date. The price is that a changed tracked input above 1 MB makes its rules run again for the kept results too.
+- `workspace remove` refuses to delete results or ignored files that the main project lacks. A file counts as the workspace's own if it is missing in the main project, or differs there and was changed after the workspace was created. A difference alone is not enough, because every older copy differs after a rerun in the main project.
+- `save` and `workspace keep` are the exceptions to "Snakemolt never commits". They let a user who does not know Git finish the work, and they show the Git commands they run. Git's messages are translated, so the code uses only exit codes and machine-readable output.
+- An input without a recorded checksum (Snakemake records none above 1 MB) is accepted for reuse if it is the same file or has the same content as the source's input, and that one is not newer than the output. Requiring a checksum meant that nothing was reused with real data.
+- Bringing later commits of the main project into a workspace is left to `git merge`.

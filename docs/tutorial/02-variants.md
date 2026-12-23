@@ -17,7 +17,7 @@ snakemolt derive base long_words
 ```output title="Expected output"
 Derived 'long_words' from 'base', with no outputs.
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add config/long_words.yaml config/lineage/long_words.yaml && git commit -m 'Derive long_words from base'
 ```
 

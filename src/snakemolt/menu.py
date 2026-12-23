@@ -22,7 +22,10 @@ LOGO = r"""
 |___/_| |_|\__,_|_|\_\___|_| |_| |_|\___/|_|\__|
 """.strip("\n")
 
-MIN_WIDTH, MIN_HEIGHT, LOGO_HEIGHT = 70, 20, 24
+_LIST_ROWS = sum(1 + len(group) for group in GROUPS.values())  # a heading, then its commands
+MIN_WIDTH = 70
+MIN_HEIGHT = 1 + _LIST_ROWS + 1  # a one-line title, the list, the footer
+LOGO_HEIGHT = len(LOGO.splitlines()) + _LIST_ROWS + 1
 LIST_WIDTH = 22
 _SEPARATOR_COLUMN = LIST_WIDTH + 1
 _GUIDE_COLUMN = _SEPARATOR_COLUMN + 2

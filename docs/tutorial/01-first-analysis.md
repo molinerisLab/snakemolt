@@ -38,7 +38,7 @@ git commit -qm "Snakemolt project skeleton"
 ```
 
 !!! note "Why commit so often?"
-    A Snakemolt project is a Git repository. Snakemolt never commits for you, but the commands that derive, freeze or delete analyses refuse to work on files with uncommitted changes, and every run records the commit it ran from. So the tutorial commits after each step. `-q` only keeps Git quiet.
+    A Snakemolt project is a Git repository. Snakemolt commits only when you run `snakemolt save`, but the commands that derive, freeze or delete analyses refuse to work on files with uncommitted changes, and every run records the commit it ran from. So the tutorial commits after each step. `-q` only keeps Git quiet.
 
 ## What's in it
 
@@ -137,7 +137,7 @@ snakemolt new base
 ```output title="Expected output"
 Created analysis 'base': config/base.yaml and results/base/.
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add config/base.yaml && git commit -m 'New analysis base'
 ```
 

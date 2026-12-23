@@ -64,7 +64,7 @@ GROUPS: dict[str, dict[str, CommandGuide]] = {
             next_step="snakemolt run base -c1",
         ),
     },
-    "Change an analysis": {
+    "Change and save": {
         "override": CommandGuide(
             purpose=(
                 "Give one analysis its own version of a rule, or with --script its own copy of the rule's "
@@ -102,6 +102,24 @@ GROUPS: dict[str, dict[str, CommandGuide]] = {
             use_when="you no longer need it and no live child follows it.",
             example="snakemolt delete top10",
             next_step="commit the removal",
+        ),
+        "workspace": CommandGuide(
+            purpose=(
+                "Try a change to shared code, such as a script or a module, in a second copy of the project with "
+                "its own results. The main project stays as it is."
+            ),
+            use_when="a change would affect analyses that must not change yet.",
+            example="snakemolt workspace add trial base",
+            next_step="cd worktrees/trial, edit, run, then snakemolt save",
+        ),
+        "save": CommandGuide(
+            purpose=(
+                "List every changed and new file, then commit them all with Git. It stops on files that do not "
+                "belong there, such as very large ones."
+            ),
+            use_when="you want to keep the present state of the project.",
+            example="snakemolt save -m 'Trim adapters before counting'",
+            next_step="git push shares it, if the project has a remote",
         ),
     },
     "Inspect and document": {

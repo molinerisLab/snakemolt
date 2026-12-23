@@ -1,9 +1,10 @@
-"""Thin wrappers around the git command line. Snakemolt reads Git state; it never commits."""
+"""Thin wrappers around the git command line. Only ``save`` and ``workspace`` commands change the repository."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -23,6 +24,12 @@ def git(root: Path, *args: str, check: bool = True, ok_codes: tuple = (0,), stdi
     return git_result.stdout
 
 
+def run_shown(root: Path, *args: str) -> str:
+    """Run a Git command that changes something, after showing it to the user."""
+    print(f"  git {shlex.join(args)}", flush=True)
+    return git(root, *args)
+
+
 def _parse_porcelain_z(out: str) -> list[tuple[str, str]]:
     """Parse ``git status --porcelain -z`` into ``(XY_code, raw_repo_path)`` pairs."""
     tokens = out.split("\0")
@@ -38,6 +45,21 @@ def _parse_porcelain_z(out: str) -> list[tuple[str, str]]:
         if "R" in code or "C" in code:
             token_index += 1  # consume source path of rename/copy
     return entries
+
+
+def changes(root: Path) -> list[tuple[str, str]]:
+    """``(XY_code, repo-relative path)`` of every uncommitted file; a nested repository's path ends in ``/``."""
+    return _parse_porcelain_z(git(root, "status", "--porcelain", "-z", "--untracked-files=all"))
+
+
+def ignored_paths(root: Path, paths: list[str]) -> list[str]:
+    """What exists on disk under ``paths`` and Git ignores, relative to ``root``, its repository's root.
+
+    A folder that an ignore rule matches is listed as a whole, other ignored files one by one.
+    """
+    out = git(root, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all", "--",
+              *(_literal_pathspec(path) for path in paths))
+    return [path.rstrip("/") for code, path in _parse_porcelain_z(out) if code == "!!"]
 
 
 def is_repo(root: Path) -> bool:
@@ -62,27 +84,75 @@ def project_prefix(root: Path) -> str | None:
     return resolved_root.relative_to(top).as_posix()
 
 
+def is_linked_checkout(root: Path) -> bool:
+    """Whether ``root`` was made by ``git worktree add``: its Git folder is inside another checkout's."""
+    git_dir = git(root, "rev-parse", "--absolute-git-dir").removesuffix("\n")
+    common = git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
+    return Path(git_dir).resolve() != (Path(root) / common).resolve()
+
+
+def checkouts(root: Path) -> list[dict[str, str]]:
+    """The fields of each entry of ``git worktree list``, such as ``worktree`` and ``branch``, main one first."""
+    records = git(root, "worktree", "list", "--porcelain", "-z", check=False).split("\0\0")
+    return [dict(field.partition(" ")[::2] for field in record.split("\0") if field) for record in records if record]
+
+
 def main_worktree(root: Path) -> Path | None:
     """Find the corresponding project in Git's primary checkout, regardless of branch."""
     from .project import SETTINGS_FILE
 
-    if not is_repo(root):
-        return None
-    git_dir = git(root, "rev-parse", "--absolute-git-dir").removesuffix("\n")
-    common = git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
-    if Path(git_dir).resolve() == (root / common).resolve():
+    if not is_repo(root) or not is_linked_checkout(root):
         return None
     # Git always lists the main checkout first. Skipping a bare first record
     # would incorrectly elect an arbitrary linked worktree as the cache owner.
-    first = git(root, "worktree", "list", "--porcelain", "-z", check=False).partition("\0\0")[0]
-    fields = first.split("\0")
-    if "bare" in fields or not fields[0].startswith("worktree "):
+    first = next(iter(checkouts(root)), {})
+    if "bare" in first or "worktree" not in first:
         return None
-    main = Path(fields[0].removeprefix("worktree "))
+    main = Path(first["worktree"])
     candidate = main / (project_prefix(root) or "")
     if not in_tree(main, candidate) or not (candidate / SETTINGS_FILE).is_file():
         return None
     return candidate
+
+
+def is_connected(root: Path) -> bool:
+    """False if ``root`` is a linked checkout whose Git folder is missing or belongs to another checkout.
+
+    Git stores absolute paths both ways. After the project is moved, Git finds nothing. After it is
+    copied, the copy's linked checkouts still use the original's Git folder and would commit there.
+    """
+    link = Path(root) / ".git"
+    if not link.is_file():
+        return True
+    git_dir = Path(root) / link.read_text().removeprefix("gitdir:").strip()
+    if not git_dir.is_dir():
+        return False
+    back_link = git_dir / "gitdir"
+    if not back_link.is_file():  # a submodule's Git folder has none
+        return True
+    recorded = git_dir / back_link.read_text().strip()
+    return recorded.exists() and recorded.samefile(link)
+
+
+def require_usable_checkout(root: Path) -> None:
+    """Refuse a checkout in which Snakemolt would record wrong or incomplete commits."""
+    if not is_connected(root):
+        root = Path(root).resolve()
+        if root.parent.name == "worktrees":
+            repair = f"Run 'snakemolt workspace list' in the main project ({root.parent.parent})"
+        else:
+            repair = f"Run 'git worktree repair {shlex.quote(str(root))}' in the main project"
+        raise SnakemoltError(
+            f"Git no longer connects {root} to its project, probably because one of them was moved or copied. "
+            f"{repair} to reconnect it."
+        )
+    if (Path(root) / ".snakemolt/shared-results").is_symlink():
+        raise SnakemoltError(
+            f"{root} was made by 'derive --worktree', which workspaces replace. Its results are already in the main "
+            "project's results/. Commit your changes here, then run "
+            f"'git merge {current_branch(root) or head(root)}' in the main project, and use it there."
+        )
+    refuse_submodules(root)
 
 
 def _safe_resolve(path: Path) -> Path | None:
@@ -115,6 +185,22 @@ def relpath(root: Path, path: Path) -> str:
 def head(root: Path) -> str | None:
     out = git(root, "rev-parse", "--verify", "-q", "HEAD", check=False).strip()
     return out or None
+
+
+def current_branch(root: Path) -> str | None:
+    """Name of the checked-out branch, or None when HEAD points directly at a commit."""
+    return git(root, "symbolic-ref", "-q", "--short", "HEAD", check=False).strip() or None
+
+
+def exclude(root: Path, pattern: str) -> None:
+    """Add ``pattern`` to the repository's untracked ignore file, which all its checkouts share."""
+    exclude_file = Path(root) / git(root, "rev-parse", "--git-path", "info/exclude").removesuffix("\n")
+    text = exclude_file.read_text() if exclude_file.is_file() else ""
+    if pattern in text.splitlines():
+        return
+    exclude_file.parent.mkdir(exist_ok=True)
+    with exclude_file.open("a") as stream:
+        stream.write(("\n" if text and not text.endswith("\n") else "") + pattern + "\n")
 
 
 def _literal_pathspec(rel: str) -> str:

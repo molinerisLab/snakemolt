@@ -84,7 +84,7 @@ snakemolt derive base top10 --copy
 Derived 'top10' from 'base', reusing base's results by copy (10 files, ... kB, 5 metadata records).
 1 file(s) without current Snakemake metadata stay behind (notes.txt): Snakemake could not tell whether they are up to date, so the child's run rebuilds the ones that are outputs.
 
-Suggested commit (snakemolt never commits):
+Suggested commit (or 'snakemolt save -m MESSAGE' to commit every change):
   git add config/top10.yaml config/lineage/top10.yaml && git commit -m 'Derive top10 from base'
 ```
 

@@ -84,6 +84,25 @@ def example(tmp_path):
 
 
 @pytest.fixture
+def base(example):
+    """The example with one analysis, ``base``, created, committed and run."""
+    example.snakemolt("new", "base")
+    example.commit("base")
+    example.snakemolt("run", "base", "-c1")
+    return example
+
+
+def open_workspace(project, name="trial"):
+    return WorkflowProject(project.root / "worktrees" / name)
+
+
+def planned(project, analysis):
+    """What Snakemake would do now for an analysis."""
+    preview = project.snakemolt("run", analysis, "-n")
+    return preview.stdout + preview.stderr
+
+
+@pytest.fixture
 def init_project(tmp_path):
     """``init_project(*flags)``: a fresh ``snakemolt init`` project (not committed)."""
 

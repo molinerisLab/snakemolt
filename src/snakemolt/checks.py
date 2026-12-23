@@ -42,12 +42,14 @@ def _pins_in_environment(text: str) -> dict[str, str]:
     return found
 
 
-def check_submodules(project: Project) -> list[Problem]:
+def check_checkout(project: Project) -> list[Problem]:
     try:
-        gitutil.refuse_submodules(project.root)
+        gitutil.require_usable_checkout(project.root)
     except SnakemoltError as e:
         return [Problem("git", str(e))]
-    return []
+    from .workspaces import problems
+
+    return [Problem("workspaces", message, "warning") for message in problems(project)]
 
 
 def check_settings(project: Project) -> list[Problem]:
@@ -183,12 +185,6 @@ def check_workdirs(project: Project, analyses: list[str]) -> list[Problem]:
         where = project.rel(workdir)
         if workdir.name not in analyses:
             if (workdir / "config.yaml").is_symlink() or (workdir / "workflow").is_symlink():
-                from .variants import checkout_for
-                from .naming import NAME_RE, RESERVED_NAMES
-
-                if (NAME_RE.fullmatch(workdir.name) and workdir.name not in RESERVED_NAMES
-                        and checkout_for(project, workdir.name) != project):
-                    continue
                 problems_found.append(
                     Problem(
                         where,
@@ -354,7 +350,7 @@ def check_ignored(project: Project, analyses: list[str]) -> list[Problem]:
 
 def check(project: Project) -> list[Problem]:
     problems_found = [Problem("project", message) for message in interrupted_operations(project)]
-    problems_found += check_submodules(project)
+    problems_found += check_checkout(project)
     problems_found += check_settings(project)
     composed = None
     try:

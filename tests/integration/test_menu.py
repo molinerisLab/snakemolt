@@ -13,11 +13,15 @@ import time
 
 import pytest
 
+from snakemolt.guide import GUIDES
+from snakemolt.menu import MIN_HEIGHT
+
 from .conftest import command_environment
 
 TIMEOUT_SECONDS = 10
 DOWN, ENTER = b"\x1bOB", b"\r"
 MENU_SHOWN = "up/down move"
+TO_TREE = DOWN * (list(GUIDES).index("tree") - list(GUIDES).index("new"))  # the menu starts on "new"
 
 
 def _set_size(descriptor, width, height):
@@ -101,7 +105,7 @@ def open_menu():
 def test_menu_runs_the_chosen_command(example, open_menu):
     terminal = open_menu(example.root)
     terminal.expect(MENU_SHOWN)
-    terminal.send(DOWN * 8 + ENTER)  # from "new" to "tree"
+    terminal.send(TO_TREE + ENTER)
     terminal.expect("Run it? [y/N]")
     terminal.send(b"y\r")
     terminal.expect("No analyses yet: create one with 'snakemolt new <name>'.")
@@ -112,7 +116,7 @@ def test_project_option_reaches_the_command_and_declining_reopens_the_menu(examp
     terminal = open_menu(tmp_path_factory.mktemp("outside"), "-C", str(example.root))
     terminal.expect(MENU_SHOWN)
     terminal.output = ""
-    terminal.send(DOWN * 8 + ENTER)  # from "new" to "tree"
+    terminal.send(TO_TREE + ENTER)
     terminal.expect("Run it? [y/N]")
     terminal.output = ""
     terminal.send(b"n\r")
@@ -151,7 +155,7 @@ def test_menu_follows_the_window_size(example, open_menu):
     terminal = open_menu(example.root)
     terminal.expect(MENU_SHOWN)
     terminal.resize(60, 15)
-    terminal.expect("Needs 70x20")
+    terminal.expect(f"Needs 70x{MIN_HEIGHT}")
     terminal.resize(80, 24)
     terminal.expect(MENU_SHOWN)
     terminal.send(b"q")

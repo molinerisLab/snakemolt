@@ -131,8 +131,8 @@ head -n 3 results/single/results/stats/top_words.tsv
 ```output title="Expected output"
 s1
 word	count
-the	3
-skin	2
+THE	3
+SKIN	2
 ```
 
 Read just the manifest field from this analysis’s first run record. It contains the same relative path that the counting rule used to open the input.

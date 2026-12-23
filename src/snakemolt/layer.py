@@ -1020,7 +1020,7 @@ def setup(workflow, config: dict, *, input_manifest: Callable | None = None,
         raise SnakemoltError(
             f"{main} is not a Snakemolt project Snakefile (no {project.settings_file})."
         )
-    gitutil.refuse_submodules(project.root)
+    gitutil.require_usable_checkout(project.root)
     versions = check_versions(project)
     name = analysis_from_cwd(project)
     _shared_envs(workflow, project)
